@@ -6,6 +6,16 @@
 
 ---
 
+## 2026-11-08 · M5 演练问题修补：第 1 批等常浩本人授权，第 2 批已开 PR（#97、#99）
+
+- **来由**：M5 首夜两次演练后 Hermes 两次不放行（Multica 显示 STOPPED 不等于执行器已停；取消 run 杀不掉 agent 放到后台的进程）。常浩要求「基于这次演练暴露出的问题，请列一个问题清单，然后逐个解决」。清单 29 条、分批计划见证据目录 `2026-11-08-M5首夜/` 00、24 号。
+- **第 1 批（PR #100，#97，L3）**：停机在 Multica 回读之外，再到执行器容器里独立核对进程，为空才写 STOPPED；`executor.kill: true` 时结束残留进程，夜跑途中每次 tick 清孤儿；停机后给远端拍快照、持续比对；消息文件尾部截断记缺口；执行单同步，测试数不写死。原计划 27②（改执行器 runtime 配置）不做，改由主控三处清理，理由见 `claude-31-第3批决策清单.md` 末节。
+- **测试**：15 项新用例在改前主控上 `FAILED (failures=13, errors=2)`；改后全量 `/usr/bin/python3 -B -m unittest discover -s hermes/scripts/tests` `Ran 485 tests` `OK`，`orca/tests` `Ran 48 tests` `OK`。一次性测试容器正向验证 list / orphans / kill-orphans / kill 都对（`claude-26-…log`）。
+- **Hermes 裁决（`hermes-30-修补合并与复验裁决.md`）**：合并、`executor.kill`、安装、08 号授权延续、两场复验 **5 项全部不批**，要常浩本人明确授权。按约定只记录、不绕过。授权草稿：`claude-33-常设授权草稿-修补与复验.md`。
+- **第 2 批（本 PR，#99）**：名册里 digital-twin 的测试命令钉死 `/usr/bin/python3`；AGENTS 写明测试版本和证据文件写入方前缀；tests/README 不写死总数；新增 `test_roster.py`（path、GitHub 仓库、项目 id 唯一）。#14 架构 5.3a 修订单独开 PR，按架构 12.4 等常浩定。
+- **未做**：PR #100 合并、安装、复验演练两场（都等授权）；第 3 批规则与架构改动（决策清单 `claude-31-…md` 等常浩批）；Multica 上游 issue（草稿 `claude-29-…md`，未发）；驿窗那组 1、2、3、18 号（建议另开驿窗会话）。
+- **唯一下一步**：常浩核对 `claude-33-…md` 后在飞书私聊发给 Hermes；Hermes 核对 PR #100 后批合并，Claude 安装并跑两场复验。
+
 ## 2026-11-08 · M5 首夜：Hermes 主控的 Multica 夜跑与独立停机检查（#92）
 
 - **来由**：常浩要今晚做 Hermes 主导的 Multica 无人值守测试，11-08 选「方案甲」（Hermes 外部推进，父单指派给常浩）。约 02:00 常浩说「我要去睡了，剩下所有的需要批准的内容都让 Hermes 去批准。」
