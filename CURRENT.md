@@ -6,6 +6,16 @@
 
 证据目录：`~/Library/Application Support/DigitalTwin/evidence/<批次目录>/`（备份含密钥，权限 700/600，不进仓库）。
 
+## 安全审计 PR #171 刷新（2026-11-17，Codex，常浩授权变基、验证、推送；待合并）
+
+- 时间：开工 `2026-11-17 18:00`。
+- 改了哪些文件：本轮新增本节交接；保留原审计 dispatch.py 和 test_dispatch_github.py 的修复与回归，无缺失测试需补写。
+- 测试：`python3 -B -m unittest discover -s hermes/scripts/tests` 原样 `Ran 1127 tests in 2178.881s` / `OK` / `EXIT_CODE=0`；ORCA `Ran 48 tests in 22.751s` / `OK` / `EXIT_CODE=0`。当前 Python 3.14，原样 ResourceWarning 保留。main dispatch 对照 20 项中 8 败，修复实现 20 项全过。
+- 验证：变基至最新 main `3478dcd`。两个原提交都只在 CURRENT 冲突，main 最新主线与状态完整保留，审计及返修记录追加保留。代码无文本冲突，现行隔离和授权逻辑逐项核对。证据 `~/Library/Application Support/DigitalTwin/evidence/2026-11-17-refresh/`。
+- 发布与回读：本轮更新指定审计分支和 PR #171，目标运行副本尚未采用。
+- 遗留问题：仓库没有 docs/LESSONS.md，已如实记录；没有合并阻断项。项目整体仍按下方新执行底座主线推进。
+- 本轮新坑：无。
+
 ## 主线：数字分身执行底座改为 fork agent-autoloop（#188）｜完成 3/11
 
 常浩 2026-11-15 定：只有基于 agent-autoloop 框架的这一条主线；常浩会 fork 它自己开发；数字分身、驿窗等已有探索里有价值的 agent 自动化内容融合进来；新结构跑通后只保留这一套。同日先说托管暂停，后改为**秘书代批「选 B」：托管从一开始并入新框架**（猛鬼兽按常浩签的清单代批，工人仍关在 dt-worker 里）。方案 V2.4：`docs/agent-autoloop-底座-方案.md`（PR #189 已合并）；思维评审两轮已收口（决策记录 `docs/reviews/2026-11-15-执行底座改用agent-autoloop-思维评审.md`）。本机已装上游 v1.8.5（`~/.agent-autoloop`，launchd `agent-autoloop`，代理启动脚本在 `~/.agent-autoloop/bin/`），只有试跑规则。
