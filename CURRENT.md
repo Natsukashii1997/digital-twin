@@ -6,6 +6,14 @@
 
 证据目录：`~/Library/Application Support/DigitalTwin/evidence/<批次目录>/`（备份含密钥，权限 700/600，不进仓库）。
 
+## 安全审计 PR #171 再次续跑核验（2026-11-18，Codex，常浩授权继续原简报；计费阻断）
+
+- 时间：核验记录 `2026-11-18 10:38`。
+- 本轮核对：四仓库已交付分支和原始全量结果均有效，复用既有通过结果。收尾跟进 main 的单个 CURRENT 提交 `24e3dde24b32c5265dd8974e02dfcae83060deb2`，变基前后 hermes/orca 完整 tree 哈希相同，证据 `resume-attempt-3-rebase.json`。
+- 测试：本地仍为 Hermes 1158/1158、ORCA 48/48；同一代码树的原样日志见下方。CI 运行 44221659322 已实际重试为 attempt 3，test job 在 2 秒内结束、steps 为空，GitHub 再次返回账户付款失败或支出上限；原样回执 `resume-attempt-3.json`。
+- 交付：仍只更新 codex/audit-fix-1112 和 PR #171；结论仍有问题，当前需账户所有者处理 GitHub Billing & plans 后复跑 CI。
+- 本轮新坑：无。
+
 ## 安全审计 PR #171 二次刷新（2026-11-18，Codex，常浩授权刷新审计分支；待合并）
 
 - 时间：开工 `2026-11-18 09:41`（由 Git reflog 的 09:41:40 变基记录回读核对）。
