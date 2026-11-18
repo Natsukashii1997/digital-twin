@@ -4,9 +4,10 @@
 
 用法：
   multica_night.py plan PLAN.json                     建父单和子单（子单停在 backlog），记为当前夜跑
-  multica_night.py start --approved-by 常浩 [--hours 4] [--max-runs 20]
-                                                      开跑前核对（含执行器 GitHub 身份闸，#172 / #174），记下授权，把第 1 个 stage 移出 backlog
-  multica_night.py approve --by Hermes --start-at 2026-11-08T22:00 [--hours 4] [--max-runs 20]
+  multica_night.py start --approved-by 常浩 [--hours 4] [--max-runs 20] [--custody-wakeups N]
+                                                      开跑前核对（含执行器 GitHub 身份闸，#172 / #174），记下授权，把第 1 个 stage 移出 backlog；
+                                                      --custody-wakeups：这次夜跑允许托管唤醒 blocked 子单几次（#134，默认 0 = 不允许）
+  multica_night.py approve --by Hermes --start-at 2026-11-08T22:00 [--hours 4] [--max-runs 20] [--custody-wakeups N]
                                                       记下“几点开跑”的批准，到点由 tick 执行 start（过了 30 分钟还没开就不开）
   multica_night.py tick                               Hermes 无模型定时任务每 5 分钟调一次（经 multica_night_tick.py，定时任务不能带参数）：
                                                       到点开跑；对账、导出、查上限、推进或停机
@@ -34,10 +35,15 @@
 去掉自动重启），记 UNRECONCILED，打印告警（Hermes 定时任务把输出发到常浩私聊），之后不再推进、不再重试；
 冻结期间每次 tick 发现有 run 在跑就再取消一次并告警，直到常浩 release。
 
+托管（#134，规格 docs/托管模式-设计.md §2、§3.1；ARCHITECTURE 5.7 第 5 条）：只豁免「agent 请求决策而把子单标为 blocked」一项。
+先跑完整的停机检查；停机原因只有子单被标为 blocked、且夜跑授权写了允许托管唤醒（--custody-wakeups）时，才交 custody_night.take_over
+（核实 blocked 来源、托管准入、次数和 run 额度，持本锁交猛鬼兽判断、出口闸、送达闸）；它不接手、出错、超时都按原样停机。
+托管回复预占的 run 在出现之前也计入 run 总数（state.json 的 custody.replies）。
+
 所有计数存在夜跑目录的 state.json，进程或机器重启后从这里恢复，不清零。tick 没事时什么都不打印。
 
 环境变量：DT_NIGHT_ROOT 夜跑根目录（默认 ~/Library/Application Support/DigitalTwin/runs）；DT_MULTICA_CLI 换 multica（自测用）；
-DT_GH_CLI 换 gh；DT_ROSTER_REPO 名册仓库（名册和保护基线从它已合并的 origin/main 读，不读工作区）；DT_NOW（ISO 时间）指定现在；DT_NIGHT_READBACK「次数,间隔秒」停机回读（默认 12,5）；DT_NIGHT_PROCWAIT「次数,间隔秒」
+DT_GH_CLI 换 gh；DT_NIGHT_LOCK_WAIT 人工命令等主控锁的秒数（默认 120，自测用）；DT_ROSTER_REPO 名册仓库（名册和保护基线从它已合并的 origin/main 读，不读工作区）；DT_NOW（ISO 时间）指定现在；DT_NIGHT_READBACK「次数,间隔秒」停机回读（默认 12,5）；DT_NIGHT_PROCWAIT「次数,间隔秒」
 停机后等执行器里 agent 进程自己退出（默认 6,5）。
 """
 import argparse
@@ -140,8 +146,8 @@ def current_id():
 
 # ---------- 外部命令 ----------
 
-def mc(plan, *args, out_json=True, stdin=None):
-    """跑一条 multica 命令，钉死在计划里的工作区（和可选的 profile）上。"""
+def mc(plan, *args, out_json=True, stdin=None, stderr=None):
+    """跑一条 multica 命令，钉死在计划里的工作区（和可选的 profile）上。给了 stderr（列表）就把成功时的标准错误也放进去（截断告警等）。"""
     cmd = [MULTICA, *args]
     if out_json:
         cmd += ["--output", "json"]
@@ -155,6 +161,8 @@ def mc(plan, *args, out_json=True, stdin=None):
         raise Unclear(f"{what}：跑不起来（{type(e).__name__}）")
     if r.returncode:
         raise Unclear(f"{what}：退出码 {r.returncode}，{(r.stderr or r.stdout).strip()[:300]}")
+    if stderr is not None:
+        stderr.append(r.stderr or "")
     if not out_json:
         return r.stdout
     try:
@@ -477,12 +485,21 @@ def identity_drift(night, issues):
     return out
 
 
+CUSTODY_HOLDING = ("reserved", "sent", "unreconciled")   # 托管回复还占着 run 额度的状态（run 出现前）
+
+
+def custody_reserved(st):
+    """托管评论预占、还没出现的 run 数（#134，规格 §3.5：托管不增加 run 预算，评论前在本锁内预占）。"""
+    return sum(1 for r in (st.get("custody") or {}).get("replies", []) if r.get("status") in CUSTODY_HOLDING and not r.get("woke"))
+
+
 def violations(night, snap, t):
     lim, st, why = night.limits, night.state, []
     if t >= parse(st["auth"]["deadline"]):
         why.append(f"到达时长上限（{lim['hours']} 小时）")
-    if len(st.get("runs", {})) >= lim["max_runs"]:
-        why.append(f"run 总数达到上限 {lim['max_runs']}")
+    held = custody_reserved(st)
+    if len(st.get("runs", {})) + held >= lim["max_runs"]:
+        why.append(f"run 总数达到上限 {lim['max_runs']}" + (f"（含托管评论预占、还没出现的 {held} 次）" if held else ""))
     for c in night.children():
         k = c["key"]
         n = fail_streak(night, k)
@@ -1615,7 +1632,7 @@ def preflight(night, expect_digest=None, since=""):
     return why
 
 
-def cmd_start(night, by, hours, max_runs, expect_digest=None, since=""):
+def cmd_start(night, by, hours, max_runs, expect_digest=None, since="", custody_wakeups=0):
     st = night.state
     if st.get("auth"):
         print("这次夜跑已经开跑过，不能再 start。")
@@ -1632,11 +1649,12 @@ def cmd_start(night, by, hours, max_runs, expect_digest=None, since=""):
     t = now()
     limits = {**night.limits, **({"hours": hours} if hours else {}), **({"max_runs": max_runs} if max_runs else {})}
     st["auth"] = {"approved_by": by, "started_at": iso(t), "deadline": iso(t + dt.timedelta(hours=limits["hours"])),
-                  "limits": limits, "mode": "UNATTENDED", "plan_digest": plan_digest(night.plan)}
+                  "limits": limits, "mode": "UNATTENDED", "plan_digest": plan_digest(night.plan),
+                  "custody_wakeups": int(custody_wakeups or 0)}      # 允许托管唤醒 blocked 子单几次（#134，0 = 不允许）
     st["last_tick"] = iso(t)
     night.limits = limits
     night.save()
-    night.log("start", approved_by=by, deadline=st["auth"]["deadline"], limits=limits)
+    night.log("start", approved_by=by, deadline=st["auth"]["deadline"], limits=limits, custody_wakeups=st["auth"]["custody_wakeups"])
     try:
         moved = advance(night, 1, t)
     except Unclear as e:
@@ -1644,7 +1662,8 @@ def cmd_start(night, by, hours, max_runs, expect_digest=None, since=""):
         return 1
     print(f"夜跑 {night.id} 已开跑（{by} 批准，最晚 {bj(st['auth']['deadline'])} 停）。stage 1：{'、'.join(moved)}。"
           f"上限：{limits['hours']} 小时、run {limits['max_runs']} 次、同一子单连续失败 {limits['max_consecutive_failures']} 次、"
-          f"停滞 {limits['stall_minutes']} 分钟。")
+          f"停滞 {limits['stall_minutes']} 分钟。"
+          + (f"允许托管唤醒 blocked 子单 {st['auth']['custody_wakeups']} 次。" if st["auth"]["custody_wakeups"] else ""))
     return 0
 
 
@@ -1721,7 +1740,7 @@ def watch_after(night):
 START_WINDOW = dt.timedelta(minutes=30)   # 定时开跑：过了批准的时刻这么久还没开（比如电脑睡了），就不开
 
 
-def cmd_approve(night, by, start_at, hours, max_runs):
+def cmd_approve(night, by, start_at, hours, max_runs, custody_wakeups=0):
     """记下“几点开跑”的批准，到点由 tick 开跑（定时任务不能带参数，也不在会话里干等，G-12）。"""
     if night.state.get("auth"):
         print("这次夜跑已经开跑过。")
@@ -1729,9 +1748,9 @@ def cmd_approve(night, by, start_at, hours, max_runs):
     t = parse(start_at)
     t = t if t.tzinfo else t.replace(tzinfo=BJ)
     night.state["approval"] = {"by": by, "start_at": iso(t), "hours": hours, "max_runs": max_runs, "at": iso(now()),
-                               "plan_digest": plan_digest(night.plan)}      # 到点开跑时核对计划没被改过（#174）
+                               "plan_digest": plan_digest(night.plan), "custody_wakeups": int(custody_wakeups or 0)}      # 到点开跑时核对计划没被改过（#174）
     night.save()
-    night.log("approve", by=by, start_at=iso(t), hours=hours, max_runs=max_runs)
+    night.log("approve", by=by, start_at=iso(t), hours=hours, max_runs=max_runs, custody_wakeups=int(custody_wakeups or 0))
     print(f"已记下：{by} 批准夜跑 {night.id} 在 {bj(t)} 开跑（过了 {bj(t + START_WINDOW)} 还没开就不开）。")
     return 0
 
@@ -1755,7 +1774,8 @@ def scheduled_start(night, t):
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf):
         if ap.get("plan_digest"):
-            code = cmd_start(night, ap["by"], ap.get("hours"), ap.get("max_runs"), ap["plan_digest"], "批准")
+            code = cmd_start(night, ap["by"], ap.get("hours"), ap.get("max_runs"), ap["plan_digest"], "批准",
+                             ap.get("custody_wakeups") or 0)
         else:
             print("开跑前核对没通过，什么都没动：批准里没记计划摘要，核对不了计划是否被改过（#174），请重新 approve。")
             code = 1
@@ -1813,6 +1833,14 @@ def cmd_tick(night):
     except Unclear as e:      # run 记录核不清：停机，且回读通过也冻结（P0：看不见不等于结束了）
         out.append(stop(night, [f"UNRECONCILED：{e}"], unclear=True))
         return (1 if night.state.get("frozen") else 0), "\n".join(out)
+    cn, held_why, unclear = custody_module(), [], False
+    if (st.get("custody") or {}).get("replies"):     # 托管回复之后：核对唤醒的 run、对账（#134）；模块不在也算核不清
+        try:
+            if cn is None:
+                raise RuntimeError("custody_night 模块导入不了")
+            held_why, unclear = cn.observe(night, snap, t)
+        except Exception as e:      # noqa: BLE001
+            held_why, unclear = [f"托管回复记录核对失败：{type(e).__name__}: {scrub(e)}"], True
     try:
         why = violations(night, snap, t)
     except Unclear as e:
@@ -1823,8 +1851,22 @@ def cmd_tick(night):
             out.append(note)
     except Unclear as e:
         why.append(f"执行器孤儿进程：{e}")
+    why = held_why + why
+    if why and not held_why and cn is not None and st["auth"].get("custody_wakeups"):
+        # 托管只豁免「agent 请求决策而把子单标为 blocked」：take_over 自己核对 why 里只有这一种原因，不接手就原样停机
+        try:
+            res = cn.take_over(night, snap, t, why)
+        except Exception as e:      # noqa: BLE001 —— 托管出任何错都回原停机路径
+            night.log("custody_error", error=traceback.format_exc()[-1500:])
+            res = ("stop", [f"托管接手时出错：{type(e).__name__}: {scrub(e)}"], False)
+        if res and res[0] == "hold":
+            if res[1]:
+                out.append(res[1])
+            return 0, "\n".join(out)
+        if res:
+            why, unclear = why + list(res[1]), bool(res[2])
     if why:
-        out.append(stop(night, why))
+        out.append(stop(night, why, unclear=unclear))
         return (1 if night.state.get("frozen") else 0), "\n".join(out)
     n = st["stage"]
     keys = night.stage_keys(n)
@@ -1857,6 +1899,15 @@ def cmd_tick(night):
         else:
             out.append(stop(night, [f"stage 1–{n} 全部交付"], finished=True))
     return (1 if night.state.get("frozen") else 0), "\n".join(out)
+
+
+def custody_module():
+    """托管接夜跑主控的模块（#134）。导入不了返回 None：blocked 照旧停机。"""
+    try:
+        import custody_night
+    except Exception:          # noqa: BLE001
+        return None
+    return custody_night
 
 
 def cmd_status(night):
@@ -1967,7 +2018,7 @@ def cmd_release(night, by, confirm):
     return 0
 
 
-LOCK_WAIT = 120                          # 人工命令最多等主控 2 分钟
+LOCK_WAIT = int(os.environ.get("DT_NIGHT_LOCK_WAIT") or 120)   # 人工命令最多等主控 2 分钟（自测可调短）
 LOCK_STALE = dt.timedelta(minutes=15)    # tick 持锁超过这么久就告警（多半卡在 multica 超时上）
 _LOCKS = []                              # 持有到进程结束
 
@@ -2047,11 +2098,13 @@ def main(argv=None):
     s.add_argument("--approved-by", required=True)
     s.add_argument("--hours", type=float)
     s.add_argument("--max-runs", type=int)
+    s.add_argument("--custody-wakeups", type=int, default=0, help="允许托管唤醒 blocked 子单几次（#134，默认 0 = 不允许）")
     ap = sub.add_parser("approve")
     ap.add_argument("--by", required=True)
     ap.add_argument("--start-at", required=True, help="开跑时刻，ISO 格式；不写时区按北京时间")
     ap.add_argument("--hours", type=float)
     ap.add_argument("--max-runs", type=int)
+    ap.add_argument("--custody-wakeups", type=int, default=0, help="允许托管唤醒 blocked 子单几次（#134，默认 0 = 不允许）")
     sub.add_parser("tick")
     x = sub.add_parser("stop")
     x.add_argument("--reason", required=True)
@@ -2100,10 +2153,13 @@ def main(argv=None):
         if text:
             print(text)
         return code
+    if a.cmd in ("start", "approve") and not 0 <= a.custody_wakeups <= 20:
+        print("--custody-wakeups 要在 0–20 之间。")
+        return 1
     if a.cmd == "start":
-        return cmd_start(night, a.approved_by, a.hours, a.max_runs)
+        return cmd_start(night, a.approved_by, a.hours, a.max_runs, custody_wakeups=a.custody_wakeups)
     if a.cmd == "approve":
-        return cmd_approve(night, a.by, a.start_at, a.hours, a.max_runs)
+        return cmd_approve(night, a.by, a.start_at, a.hours, a.max_runs, a.custody_wakeups)
     if a.cmd == "stop":
         ap = night.state.get("approval")
         if not night.state.get("auth") and ap and not ap.get("result"):

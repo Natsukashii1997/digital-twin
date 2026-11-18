@@ -135,10 +135,27 @@ class PolicyTemplateTests(Base):
         self.assertIn("〔填〕", filled)                                 # 确实还留在说明里
         fields, errors = C.parse_policy(filled)
         self.assertEqual(errors, [])
-        self.assertEqual(fields, {"version": 3, "valid_days": 30, "drain_minutes": 120,
+        self.assertEqual(fields, {"version": 3, "valid_days": 30, "drain_minutes": 120, "judge_minutes": 8,
                                   "window": {"start": "23:30", "end": "08:00"},
                                   "limits": {"reply": {"allowed": True, "per_issue": 2, "per_session": 10},
                                              "merge": {"allowed": True, "per_session": 5}}})
+
+    def test_judge_minutes(self):
+        """#134：托管判断超时只从第 1 节读，1–10 分钟（判断期间夜跑主控持锁，持锁超过 15 分钟会被应急冻结）；读不出、越界、重复都无效。"""
+        filled = fill(self.template)
+        self.assertEqual(C.parse_policy(filled)[0]["judge_minutes"], 8)
+        line = "托管判断超时：8 分钟"
+        self.assertIn(line, filled)
+        for bad, expect in ((filled.replace(line, "托管判断超时：11 分钟"), "1–10 分钟"),
+                            (filled.replace(line, "托管判断超时：0 分钟"), "1–10 分钟"),
+                            (filled.replace(line, "托管判断超时：半小时"), "托管判断超时"),
+                            (filled.replace(line, line + "\n- 托管判断超时：5 分钟"), "托管判断超时")):
+            with self.subTest(expect=expect):
+                fields, errors = C.parse_policy(bad)
+                self.assertNotIn("judge_minutes", fields)
+                self.assertTrue(any(expect in e for e in errors), errors)
+        quoted = filled.replace("## 1. 默认托管时段", "> 示例：托管判断超时：9 分钟\n\n## 1. 默认托管时段")
+        self.assertEqual(C.parse_policy(quoted)[0]["judge_minutes"], 8)
 
     def test_parse_limits(self):
         """#133：额度上限从第 2 节的表里读，每行恰好一处；读不出、超范围、重复都算策略无效（签署时就拒绝）。"""

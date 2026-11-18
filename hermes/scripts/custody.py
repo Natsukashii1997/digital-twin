@@ -97,6 +97,7 @@ USED_KEEP_DAYS = 30         # 用过的消息 ID 留多久（消息本身 10 分
 EVENTS_KEEP = 50
 MAX_DRAIN_MINUTES = 24 * 60
 MAX_VALID_DAYS = 366
+MAX_JUDGE_MINUTES = 10       # 托管判断超时上限（#134）：夜跑主控判断期间持锁，持锁超过 15 分钟下一次 tick 会应急冻结
 MAX_LIMIT = 100              # 策略里单项额度上限的上限（防笔误写成 1000）
 SOURCE_LABEL = re.compile(r"^[\w\-一-鿿]{1,32}$")
 PUNCT = " \t\r\n　。.!！~～"
@@ -178,7 +179,7 @@ def only_one(lines, pattern, what, errors):
 
 
 def parse_policy(text):
-    """读出托管要用的五项，位置固定：版本、有效期在开头的表里（第一个「## 」之前），默认时段和排空截止在「## 1. 默认托管时段」里，
+    """读出托管要用的六项，位置固定：版本、有效期在开头的表里（第一个「## 」之前），默认时段、排空截止和托管判断超时（#134）在「## 1. 默认托管时段」里，
     额度上限在「## 2. 托管期间允许的动作」的表里（#133）；引用块不参与；每项恰好一处。其余条款归出口闸、合并执行器（#134、#136）。
     返回 (字段, 错误列表)。"""
     errors, out = [], {}
@@ -217,6 +218,12 @@ def parse_policy(text):
             errors.append("默认时段写的是「到次日」，结束时刻要早于开始时刻（例：每晚 23:30 到次日 08:00）")
         else:
             out["window"] = {"start": f"{sh:02d}:{sm:02d}", "end": f"{eh:02d}:{em:02d}"}
+    m = only_one(body, r"托管判断超时[：:]\s*(\d+)\s*分钟", "「托管判断超时：N 分钟」", errors)
+    if m:
+        if 1 <= int(m.group(1)) <= MAX_JUDGE_MINUTES:
+            out["judge_minutes"] = int(m.group(1))
+        else:
+            errors.append(f"「托管判断超时」要在 1–{MAX_JUDGE_MINUTES} 分钟之间（夜跑主控判断期间持锁，持锁超过 15 分钟会被应急冻结）")
     limits = parse_limits(sec, errors)
     if limits:
         out["limits"] = limits
@@ -287,7 +294,8 @@ def verify_policy(doc, now=None, path=None):
         return {**base, "code": "expired", "reason": f"托管策略 v{sig['version']} 已于 {sig['expires_at']} 过期，要续签（换版本）"}
     return {"ok": True, "code": "valid", "path": base["path"], "version": sig["version"], "sha256": sha,
             "signed_at": sig["signed_at"], "expires_at": sig["expires_at"], "drain_minutes": fields["drain_minutes"],
-            "window": fields["window"], "limits": fields["limits"]}
+            "window": fields["window"], "limits": fields["limits"],
+            "judge_minutes": fields["judge_minutes"]}
 
 
 # ---------- 默认时段 ----------
