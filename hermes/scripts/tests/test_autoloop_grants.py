@@ -6,6 +6,7 @@ autoloop_grants.py（任务凭证与派单网关，#195 批 0B-1）：两步批�
 （走真实的 twin_identity.verify_message），发私聊打桩 notify_owner；中台用假的 post。不联网、不碰 ~/Library/Application Support/DigitalTwin。
 """
 import datetime as dt
+import io
 import json
 import os
 import sqlite3
@@ -535,11 +536,18 @@ class Resume(Base):
 class Cli(Base):
     def test_cli_check_and_show(self):
         tid = self.new_task()
-        with mock.patch("sys.stdout") as out:
+        with mock.patch.object(G, "now_tz", return_value=T0), mock.patch("sys.stdout") as out:
             self.assertEqual(G.main(["check", "--task", tid, "--action", "edit", "--generation", "1"]), 0)
             self.assertEqual(G.main(["check", "--task", tid, "--action", "merge", "--generation", "1"]), 1)
             self.assertEqual(G.main(["show", "--task", tid]), 0)
         self.assertTrue(out.write.called)
+
+    def test_cli_check_rejects_expired_grant(self):
+        tid = self.new_task()
+        expired = T0 + dt.timedelta(hours=13)
+        with mock.patch.object(G, "now_tz", return_value=expired), mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+            self.assertEqual(G.main(["check", "--task", tid, "--action", "edit", "--generation", "1"]), 1)
+        self.assertEqual(json.loads(out.getvalue()), {"ok": False, "why": "凭证已过期"})
 
     def test_no_cli_entry_for_resolution(self):
         with self.assertRaises(SystemExit), mock.patch("sys.stderr"):
