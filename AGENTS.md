@@ -61,7 +61,7 @@
 | `sidebar` | 销售 AI 侧边栏固定汇报（亚古兽，11-19 常浩定：需求反馈每天 18:00、进度卡片每周三 18:30 私发确认；功能同步通知说了才出） | Hermes 亚古兽，仅支持 Hermes；核对不过改两轮，再不过报原因，不换家 | Hermes 派单（带模型的定时任务） | 测试反馈群消息和截图、多维表格（功能清单、推进计划、使用反馈）、常浩私聊（亚古兽应用，用户身份）；上一期存档 | 亚古兽私聊常浩；常浩回「发群」后以他本人身份发测试反馈群；DigitalTwin/sidebar/ |
 | `groupdigest` | AI 前沿群每日学习报告（#192，PRD D25：10:00 取数写稿、10:45 发私聊，每天发） | Hermes（主模型 Opus 5.5，思考 high），仅支持 Hermes；核对不过出脚本事实版，不换家 | Hermes 派单（`hermes chat` 单次） | 外部群「Codex重置许愿群」前一天全部消息（猛鬼兽应用，用户身份）、外链源头正文、名册阶段目标、Vault 个人上下文（受限，用而不露） | DigitalTwin/groupdigest/；飞书完整报告云文档；常浩私聊卡片；常浩回「都派 / 派 1 3」后经车间派单交给 Claude（groupdigest-act 技能，点名 Claude，执行方和留痕按 `workshop`） |
 | `secretary` | 秘书代批（#195 批 0B；**2026-12-06 冻结**，从没生效，见 docs/归档/执行底座-2026-12-06.md） | Hermes，仅支持 Hermes（hermes chat 单次、只开待办工具、只跑一轮、不带个人设定和记忆） | Hermes 派单 | 中台只读窗口的卡片快照 | 秘书账本；从没送达 |
-| `proposal-digest` | 每周待决提案的推荐 | Hermes，仅支持 Hermes | Hermes 派单 | 会话复盘提案、牛马之家每周整理、agent-kit 每周汇总的再犯与待提升 | 推荐文件、飞书卡片 |
+| `proposal-digest` | 每周待决提案的推荐 | Hermes，仅支持 Hermes | Hermes 派单 | 会话复盘提案、牛马之家每周整理、agent-kit 每周汇总的再犯与待提升、名册各仓库开着的 PR（gh 只读，已修未合并一栏） | 推荐文件、飞书卡片 |
 | `relay` | ORCA ChatGPT 送审 | ChatGPT 网页，仅支持 ChatGPT 网页（送审就是要另一家独立审） | 网页桥 | 送审包 | 回执、DigitalTwin/relay/；返工时交给 ORCA 终端里的 Claude |
 | `issue-watch` | 跟进 GitHub Issue · 只分析（中台第一条自动规则，常浩 2026-11-27 定；没装，**2026-12-06 随执行底座冻结**） | Codex（gpt-6-luna），仅支持 Codex（issue 正文是别人能写的资料，靠 Codex read-only 沙箱挡写文件和联网） | 本机 CLI（中台派给 dt-worker 的 codex exec） | dt-sandbox 开着的 issue、dt-worker 的只读镜像 | 中台卡片（发常浩私聊）；不改文件、不回 issue |
 
