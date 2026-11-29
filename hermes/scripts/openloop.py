@@ -15,7 +15,7 @@ DigitalTwin/openloop/（ledger.json 当前账本、history/<日期>.json 每天�
              scan()、sift()，按原样调用、不改它；会话在哪个项目、记着哪些 PR，另从会话元数据里读
   驿窗送审   每一次送 ChatGPT 审查的接力：只读驿窗的 handoffs.json（字段以驿窗 handoffs.rs 为准，它改结构这里要跟着改）
   新通道派单 派单网关签出的每张写入任务凭证一行（#195 缺口 3）：凭证库 grants.db、中台库 hub.db 都只读打开（库不在不建库，
-             算「还没装」），PR 按固定分支 <执行方>/<单号> 现查；只收名册里沙盒和活跃项目的单。分支上有 PR 时另出一行 PR，
+             算「还没装」；中台搬进 dt-gate 后主账号的凭证库不在，改读 dt-gate 的凭证镜像和任务单、经只读窗口取轮次，#420），PR 按固定分支 <执行方>/<单号> 现查；只收名册里沙盒和活跃项目的单。分支上有 PR 时另出一行 PR，
              并成一行（PR 的状态照 GitHub 那一列判）
 同一件事并成一行（规格第 7 节）：主线项、会话、接力里明文写的 PR 号，正好指到一个开着的 PR 就并到那个 PR；接力还并到发起它的会话。
 并到一起后状态取最需要人的，其余来源记在 links。提到不止一个开着的 PR 的不并，只在两边的 links 里互相记一笔（related）。
@@ -37,6 +37,7 @@ import sqlite3
 import subprocess
 import sys
 import urllib.parse
+import urllib.request
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -414,11 +415,94 @@ def sandboxes():
     return out
 
 
+def gate_status():
+    """同 autoloop_grants.status_path()：dt-gate 写给工人的凭证镜像，主账号读得到。"""
+    return Path(os.environ.get("DT_GRANTS_STATUS") or "/Users/Shared/dt-gate/grants/status.json").expanduser()
+
+
+def gate_tasks():
+    """同 autoloop_grants.tasks_dir()：每张单的任务单（五要素原文），主账号读得到。"""
+    return Path(os.environ.get("DT_GRANTS_TASKS") or "/Users/Shared/dt-gate/tasks").expanduser()
+
+
+def readonly_url():
+    """同 autoloop_readonly.window_url()：dt-gate 的中台只读窗口。"""
+    return (os.environ.get("DT_READONLY_URL") or "http://127.0.0.1:3352").rstrip("/")
+
+
+def readonly_token():
+    """同 autoloop_readonly.token_file()：只读窗口令牌的本账号副本。"""
+    return Path(os.environ.get("DT_READONLY_TOKEN_FILE")
+                or "~/Library/Application Support/DigitalTwin/autoloop/readonly.token").expanduser()
+
+
+def task_card(tid):
+    """任务单里的（仓库 owner/name，五要素原文，任务单写成的时间）；读不到返回 (None, "", None)。"""
+    f = gate_tasks() / f"{tid}.md"
+    try:
+        text = f.read_text(encoding="utf-8")
+        at = dt.datetime.fromtimestamp(f.stat().st_mtime, TZ).replace(microsecond=0)
+    except OSError:
+        return None, "", None
+    m = re.search(r"^仓库：\s*(\S+/\S+)\s*$", text, re.M)
+    _, _, scope = text.partition("## 五要素")
+    return (m.group(1) if m else None), scope.strip(), at
+
+
+def read_mirror():
+    """中台搬进 dt-gate（0E-2）后主账号读不到凭证库，改读 dt-gate 共享出来的凭证镜像和任务单（#420）。
+    镜像不带派单事件，返回的事件表是空的：派单事件送没送到中台这里看不到。镜像不在返回 None，读坏了抛 Fail。"""
+    f = gate_status()
+    if not f.exists():
+        return None
+    try:
+        doc = json.loads(f.read_text(encoding="utf-8"))
+        tasks, updated = doc["tasks"], doc.get("updated_at")
+        if not isinstance(tasks, dict):
+            raise TypeError("tasks")
+        grants = []
+        for tid, t in tasks.items():
+            github, scope, at = task_card(tid)
+            at = iso(at) if at else updated
+            grants.append({"task_id": tid, "repo": t["repo"], "github": github, "executor": t["executor"], "rule": t["rule"],
+                           "status": t["status"], "generation": t["generation"], "valid_until": t["valid_until"],
+                           "scope_text": scope, "created_at": at, "updated_at": at})
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        raise Fail(f"凭证镜像读不了（{type(e).__name__}）")
+    return sorted(grants, key=lambda g: g["created_at"] or ""), {}
+
+
+def window_runs(task_ids):
+    """经中台只读窗口取轮次（#420）：{单号: [轮次]}。窗口不交出 lane 和回执摘要，单号认这一轮 hermes 事件的对象
+    （一轮里只认正好一张单的）；没有摘要，判不出「停下了」。连不上、回应不对抛 Fail。"""
+    try:
+        token = readonly_token().read_text(encoding="utf-8").strip()
+        req = urllib.request.Request(readonly_url() + "/v1/snapshot", headers={"Authorization": f"Bearer {token}"})
+        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=30) as r:
+            snap = json.loads(r.read().decode("utf-8"))
+        runs = snap["runs"]
+        if not isinstance(runs, list):
+            raise TypeError("runs")
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        raise Fail(f"中台只读窗口读不了（{type(e).__name__}）")
+    out = {t: [] for t in task_ids}
+    for r in sorted((x for x in runs if isinstance(x, dict)), key=lambda x: x.get("id") or 0):
+        subj = {e.get("subject") for e in r.get("events") or [] if isinstance(e, dict) and e.get("source") == "hermes"}
+        if len(subj) != 1 or next(iter(subj)) not in out:
+            continue
+        lane = next(iter(subj))
+        out[lane].append({"id": r.get("id"), "rule": r.get("rule"), "lane": lane, "state": r.get("state"),
+                          "attempts": r.get("attempts") or 0, "created_at": r.get("createdAt"),
+                          "claimed_at": r.get("claimedAt"), "seen_at": None, "finished_at": r.get("finishedAt"), "summary": None})
+    return out
+
+
 def read_grants():
-    """凭证库：(凭证列表, {单号: 派单事件列表})。库不在返回 None。"""
+    """凭证库：(凭证列表, {单号: 派单事件列表}, 读的哪一份)。主账号的凭证库不在就读 dt-gate 的凭证镜像；都不在返回 None。"""
     db = grants_db()
     if not db.exists():
-        return None
+        got = read_mirror()
+        return None if got is None else (*got, "mirror")
     try:
         con = read_only(db)
         try:
@@ -432,7 +516,7 @@ def read_grants():
             con.close()
     except sqlite3.Error as e:
         raise Fail(f"凭证库读不了（{type(e).__name__}）")
-    return grants, events
+    return grants, events, "db"
 
 
 def read_runs(task_ids):
@@ -521,7 +605,8 @@ def carry_task(prev, task_id, with_pr=True):
 def dispatch_row(g, events, runs, prs, now, hub_ok=True, pr_ok=True):
     """一张派单现在是哪种状态（规格第 5 节「新通道派单」一列）。返回 None 表示这张单已经完了、不进账本。
     按下面的顺序，先成立的算数：
-    撤销 / 完成 / 过期：还有开着的 PR → 等你（合并或关掉）；还有活着的轮次 → 卡住；其余不收。
+    撤销 / 完成 / 过期：还有开着的 PR → 等你（合并或关掉）；还有活着的轮次 → 卡住；过期了却没收掉、也没有合并的 PR
+    → 等你（收掉还是重新派）；其余不收。
     冻结 → 等你（恢复还是撤销）；派单事件发出 2 分钟还没确认送到中台 → 卡住；轮次 unknown → 卡住；
     轮次在跑 / 排队 → 在做；分支上的 PR 合并了 → 等你（收掉这张单）；PR 关了没合并 → 等你（续接还是停单）；
     PR 开着 → 在做（照 PR 那一行判，两行并成一行）；最后一轮「停下了」或被取消 → 卡住；
@@ -552,6 +637,13 @@ def dispatch_row(g, events, runs, prs, now, hub_ok=True, pr_ok=True):
             r = live[-1]
             return make(state="卡住", owner=UNKNOWN, at=parse_ts(g["updated_at"]), evidence=f"{word}，中台里轮次 {r['id']} 还是 {r['state']}{note}",
                         next_=f"在电脑上用 agent-autoloop stop {r['id']} 停掉", wait="worker_queue", blocked="停单后轮次还活着", **base)
+        if g["status"] in ("active", "frozen") and not merged:
+            # 过期了却没人收掉、也没有合并的 PR：工人可能做完了、交接包还在，凭证一过期就再没人提（常浩 2026-11-29 定，#420）
+            at = parse_ts(g["valid_until"])
+            left = "，工人交接包还在、没发布" if handed_off(tid) else ""
+            return make(state="等你", owner=OWNER, at=at, evidence=f"凭证过期了，这张单没收掉，也没有合并的 PR{left}{note}",
+                        next_=f"常浩决定收掉（gate_intake.py complete --task {tid}）还是重新派一单", check_at=slip_after(at),
+                        ask="拍板", **base)
         return None
     if g["status"] == "frozen":
         at = parse_ts(g["updated_at"])
@@ -660,12 +752,13 @@ def dispatch_source(projects, hub, rules, reviews=None, known=True, now=None, pr
             raise Fail("凭证库不在了（上一份账本里还读得到）")
         cover["installed"] = False
         return [], cover
-    grants, events = got
+    grants, events, via = got
+    cover["via"] = via
     old, pc = parts_of(prev), ((prev or {}).get("coverage") or {}).get("dispatch") or {}
     allowed = {key_of(p): p.get("github") for p in projects if p.get("github")}
     allowed.update(sandboxes())
-    mine = [g for g in grants if TASK_ID.match(str(g.get("task_id") or "")) and g.get("repo") in allowed
-            and g.get("executor") in DISPATCH_OWNER]
+    mine = [{**g, "github": g.get("github") or allowed[g["repo"]]} for g in grants
+            if TASK_ID.match(str(g.get("task_id") or "")) and g.get("repo") in allowed and g.get("executor") in DISPATCH_OWNER]
     cover["skipped"] = len(grants) - len(mine)
     trust = pc.get("installed") and not pc.get("failed") and "old" in pc   # 上一份是这个版本完整扫出来的，「上一份没有」才说明它完了
     stale = [g for g in mine if trust and f"dispatch:{g['task_id']}" not in old and finished(g, now - DISPATCH_OLD)
@@ -673,7 +766,7 @@ def dispatch_source(projects, hub, rules, reviews=None, known=True, now=None, pr
     cover["old"] = len(stale)
     mine = [g for g in mine if g not in stale]
     try:
-        runs = read_runs([g["task_id"] for g in mine])
+        runs = (window_runs if via == "mirror" else read_runs)([g["task_id"] for g in mine])
     except Fail as e:
         runs, cover["hub"] = None, str(e)
     if runs is None and cover["hub"] == "ok":   # 装过又不在了按读坏了办，同凭证库
