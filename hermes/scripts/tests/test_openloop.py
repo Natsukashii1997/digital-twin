@@ -1216,7 +1216,10 @@ class Dispatch(Base):
         self.hub_home = self.root / "hub"
         self.outbox = self.root / "outbox"
         p = mock.patch.dict(os.environ, {"DT_GRANTS_DB": str(self.grants), "AGENT_AUTOLOOP_HOME": str(self.hub_home),
-                                         "DT_PUBLISH_OUTBOX": str(self.outbox)})
+                                         "DT_PUBLISH_OUTBOX": str(self.outbox),
+                                         "DT_GRANTS_STATUS": str(self.root / "gate/grants/status.json"),
+                                         "DT_GRANTS_TASKS": str(self.root / "gate/tasks"),
+                                         "DT_READONLY_TOKEN_FILE": str(self.root / "no-token")})
         p.start()
         self.addCleanup(p.stop)
         f = self.root / "projects.json"
@@ -1380,6 +1383,110 @@ class Dispatch(Base):
         r = self.row(led)
         self.assertTrue(r["carried"])
         self.assertTrue(any(g.startswith("新通道派单：凭证库读不了") for g in ol.gaps(led)), ol.gaps(led))
+
+    # ---------- #420 中台搬进 dt-gate 后读凭证镜像和只读窗口 ----------
+
+    def mirror(self, tid=TID, status="active", until="2026-11-21T04:00:00+08:00", task_at=None, repo_line="o/dt-sandbox"):
+        """dt-gate 写给工人的凭证镜像和任务单；主账号的凭证库不在。"""
+        f = Path(os.environ["DT_GRANTS_STATUS"])
+        f.parent.mkdir(parents=True, exist_ok=True)
+        doc = json.loads(f.read_text()) if f.exists() else {"schema": 1, "tasks": {}, "updated_at": "2026-11-20T15:40:00+08:00"}
+        doc["tasks"][tid] = {"actions": ["edit", "push_branch", "open_pr"], "executor": "claude", "generation": 1,
+                             "repo": "dt-sandbox", "rule": "dispatch-dt-sandbox-claude", "scope_hash": "h" * 64,
+                             "status": status, "valid_until": until, "voided_generations": []}
+        f.write_text(json.dumps(doc), encoding="utf-8")
+        t = Path(os.environ["DT_GRANTS_TASKS"]) / f"{tid}.md"
+        t.parent.mkdir(parents=True, exist_ok=True)
+        t.write_text(f"# 任务 {tid}\n\n仓库：{repo_line}\n执行方：claude\n\n## 五要素\n\n目标：给 README 加一节\n交付物：只改 README.md\n",
+                     encoding="utf-8")
+        at = task_at or dt.datetime(2026, 11, 20, 15, 0, tzinfo=ol.TZ)
+        os.utime(t, (at.timestamp(), at.timestamp()))
+
+    def window(self, runs, token="t" * 40):
+        """假的中台只读窗口：只认 GET /v1/snapshot 带对令牌；返回 (地址, 收到的请求)。"""
+        import http.server
+        import threading
+        seen = []
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                seen.append((self.path, self.headers.get("Authorization")))
+                ok = self.path == "/v1/snapshot" and self.headers.get("Authorization") == f"Bearer {token}"
+                body = json.dumps({"now": "x", "cards": [], "runs": runs} if ok else {"error": "no"}).encode()
+                self.send_response(200 if ok else 401)
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *a):
+                pass
+
+        srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        tf = self.root / "readonly.token"
+        tf.write_text(token + "\n")
+        p = mock.patch.dict(os.environ, {"DT_READONLY_URL": f"http://127.0.0.1:{srv.server_port}", "DT_READONLY_TOKEN_FILE": str(tf)})
+        p.start()
+        self.addCleanup(p.stop)
+        return seen
+
+    def wrun(self, id_, state, subject=TID, created="2026-11-20T07:01:00.000Z", claimed=None, finished=None, typ="dispatch.dt-sandbox.claude.write"):
+        return {"id": id_, "rule": "dispatch-dt-sandbox-claude", "agent": "dt-claude", "state": state, "attempts": 0,
+                "createdAt": created, "claimedAt": claimed, "finishedAt": finished, "stopping": False, "manual": False,
+                "events": [{"source": "hermes", "type": typ, "subject": subject}]}
+
+    def test_mirror_is_read_when_the_grants_db_moved_into_dt_gate(self):
+        self.mirror()
+        seen = self.window([self.wrun(7, "claimed", claimed="2026-11-20T07:02:00.000Z"),
+                            self.wrun(8, "claimed", subject=TID2),                      # 不是账本里的单
+                            {**self.wrun(9, "claimed"), "events": [{"source": "local", "type": "try.start", "subject": TID}]}])
+        led = self.scan()
+        r = self.row(led)
+        self.assertEqual((r["state"], r["owner"], r["project"]), ("在做", "Claude", "dt-sandbox"))
+        self.assertIn("中台轮次 7 在跑", r["evidence"])
+        self.assertTrue(r["what"].startswith(f"{TID}（Claude）：目标：给 README 加一节"))
+        self.assertEqual((led["coverage"]["dispatch"]["installed"], led["coverage"]["dispatch"]["via"]), (True, "mirror"))
+        self.assertEqual(seen, [("/v1/snapshot", "Bearer " + "t" * 40)])
+        self.assertFalse(self.grants.exists())                                   # 不建主账号的凭证库
+
+    def test_mirror_finished_turn_with_handoff_waits_for_publishing(self):
+        self.mirror()
+        self.window([self.wrun(5, "done", claimed="2026-11-20T07:05:00.000Z", finished="2026-11-20T07:20:00.000Z")])
+        self.handoff(at=dt.datetime(2026, 11, 20, 15, 18, tzinfo=ol.TZ))
+        r = self.row(self.scan())
+        self.assertEqual((r["state"], r["owner"]), ("等外部", "受信发布"))
+
+    def test_mirror_repo_falls_back_to_the_roster_and_open_pr_is_found(self):
+        self.mirror(repo_line="")                                                # 任务单里没写仓库：按名册认
+        self.window([])
+        hub = self.branch(self.open_pr())
+        r = self.row(self.scan(hub))
+        self.assertEqual(r["id"], "pr:dt-sandbox#5")
+        self.assertIn(("o/dt-sandbox", "branches"), hub.calls)
+
+    def test_mirror_window_down_says_so_instead_of_dropping_the_task(self):
+        self.mirror()                                                            # 窗口令牌都没有：连不上
+        led = self.scan()
+        r = self.row(led)
+        self.assertIn("中台库这次没读到", r["evidence"])
+        self.assertTrue(any("中台只读窗口读不了" in g for g in ol.gaps(led)), ol.gaps(led))
+
+    def test_broken_mirror_is_a_gap_not_silence(self):
+        f = Path(os.environ["DT_GRANTS_STATUS"])
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text("{not json")
+        led = self.scan()
+        self.assertTrue(any("凭证镜像读不了" in g for g in ol.gaps(led)), ol.gaps(led))
+
+    def test_gate_paths_match_the_gateway_and_readonly_window(self):
+        import autoloop_grants as G
+        import autoloop_readonly as R
+        self.assertEqual((ol.gate_status(), ol.gate_tasks(), ol.readonly_url(), ol.readonly_token()),
+                         (G.status_path(), G.tasks_dir(), R.window_url(), R.token_file()))
+        with mock.patch.dict(os.environ, {"DT_GRANTS_STATUS": "", "DT_GRANTS_TASKS": "", "DT_READONLY_URL": "", "DT_READONLY_TOKEN_FILE": ""}):
+            self.assertEqual((ol.gate_status(), ol.gate_tasks(), ol.readonly_url(), ol.readonly_token()),
+                             (G.status_path(), G.tasks_dir(), R.window_url(), R.token_file()))
 
     def test_paths_match_the_gateway_and_publisher(self):
         import autoloop_grants as G

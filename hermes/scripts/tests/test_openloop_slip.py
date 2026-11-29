@@ -92,6 +92,18 @@ class Card(unittest.TestCase):
         self.assertEqual(sl.build_card(ledger([MERGE], at="2026-11-21T12:25:00+08:00"), at(NOON), REPOS)["header"]["title"]["content"], "🧾 午间单 · 11-21")
         self.assertIsNone(sl.build_card(ledger([DECIDE, GONE, BUSY]), at(EVENING), REPOS))
 
+    def test_job_slot_follows_when_the_job_started(self):
+        """#420：机器睡着时 21:00 那次拖过半夜、12:30 那次拖过 17 点，都不能占下一档。"""
+        cases = {"2026-11-29T00:39:29+08:00": "2026-11-28T21:00:00+08:00",   # 前一天 21:00 那次
+                 "2026-11-29T11:59:00+08:00": "2026-11-28T21:00:00+08:00",
+                 "2026-11-29T12:30:00+08:00": "2026-11-29T12:30:00+08:00",
+                 "2026-11-29T18:50:15+08:00": "2026-11-29T12:30:00+08:00",   # 12:30 那次拖到傍晚
+                 "2026-11-29T21:27:25+08:00": "2026-11-29T21:00:00+08:00"}
+        for started, want in cases.items():
+            self.assertEqual(ol.iso(sl.job_slot(at(started))), want, started)
+        card = sl.build_card(ledger([MERGE]), at("2026-11-29T00:39:00+08:00"), REPOS, sl.job_slot(at("2026-11-29T00:39:00+08:00")))
+        self.assertEqual(card["header"]["title"]["content"], "🧾 晚间单 · 11-28")
+
     def test_at_most_seven_rows_the_rest_fold(self):
         many = [row(f"pr:dt#{i}", f"第 {i} 个", ol.MERGE_NEXT, source="pr", at=f"2026-11-{i:02d}T09:00:00+08:00") for i in range(1, 11)]
         card = sl.build_card(ledger(many), at(EVENING), REPOS)

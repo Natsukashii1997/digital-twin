@@ -20,7 +20,8 @@ import openloop_slip as sl  # noqa: E402
 
 def main():
     now = ol.current()
-    title = sl.slot(now)[0]
+    at = sl.job_slot(now)   # 按开跑时刻定这一档：等网络、扫描拖到半夜或 17 点后也不占下一档（#420）
+    title = sl.slot(at)[0]
     netwait.guard("openloop-slip", ("feishu", "github"), f"这一档的{title}")
     try:
         ol.scan(now)
@@ -28,7 +29,7 @@ def main():
         why = str(e) if isinstance(e, ol.Fail) else f"{type(e).__name__}：{e}"
         print(f"⚠️ {title}没发：账本没扫成（{why}），没拿旧账本发单；下一档照常再跑，等不及可以手动跑 openloop_job.py")
         return 1
-    return sl.main(["send"])
+    return sl.main(["send"], slot_at=at)
 
 
 if __name__ == "__main__":
