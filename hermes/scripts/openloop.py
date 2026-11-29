@@ -605,7 +605,8 @@ def carry_task(prev, task_id, with_pr=True):
 def dispatch_row(g, events, runs, prs, now, hub_ok=True, pr_ok=True):
     """一张派单现在是哪种状态（规格第 5 节「新通道派单」一列）。返回 None 表示这张单已经完了、不进账本。
     按下面的顺序，先成立的算数：
-    撤销 / 完成 / 过期：还有开着的 PR → 等你（合并或关掉）；还有活着的轮次 → 卡住；其余不收。
+    撤销 / 完成 / 过期：还有开着的 PR → 等你（合并或关掉）；还有活着的轮次 → 卡住；过期了却没收掉、也没有合并的 PR
+    → 等你（收掉还是重新派）；其余不收。
     冻结 → 等你（恢复还是撤销）；派单事件发出 2 分钟还没确认送到中台 → 卡住；轮次 unknown → 卡住；
     轮次在跑 / 排队 → 在做；分支上的 PR 合并了 → 等你（收掉这张单）；PR 关了没合并 → 等你（续接还是停单）；
     PR 开着 → 在做（照 PR 那一行判，两行并成一行）；最后一轮「停下了」或被取消 → 卡住；
@@ -636,6 +637,13 @@ def dispatch_row(g, events, runs, prs, now, hub_ok=True, pr_ok=True):
             r = live[-1]
             return make(state="卡住", owner=UNKNOWN, at=parse_ts(g["updated_at"]), evidence=f"{word}，中台里轮次 {r['id']} 还是 {r['state']}{note}",
                         next_=f"在电脑上用 agent-autoloop stop {r['id']} 停掉", wait="worker_queue", blocked="停单后轮次还活着", **base)
+        if g["status"] in ("active", "frozen") and not merged:
+            # 过期了却没人收掉、也没有合并的 PR：工人可能做完了、交接包还在，凭证一过期就再没人提（常浩 2026-11-29 定，#420）
+            at = parse_ts(g["valid_until"])
+            left = "，工人交接包还在、没发布" if handed_off(tid) else ""
+            return make(state="等你", owner=OWNER, at=at, evidence=f"凭证过期了，这张单没收掉，也没有合并的 PR{left}{note}",
+                        next_=f"常浩决定收掉（gate_intake.py complete --task {tid}）还是重新派一单", check_at=slip_after(at),
+                        ask="拍板", **base)
         return None
     if g["status"] == "frozen":
         at = parse_ts(g["updated_at"])

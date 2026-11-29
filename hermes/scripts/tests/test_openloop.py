@@ -1359,10 +1359,26 @@ class Dispatch(Base):
         self.assertEqual((r["state"], r["blocked"]), ("卡住", "停单后轮次还活着"))
         self.assertIn("agent-autoloop stop 9", r["next"])
 
-    def test_expired_grant_without_pr_is_done(self):
+    def test_expired_grant_nobody_closed_waits_for_him(self):
+        """#420（常浩 2026-11-29 定「改」）：过期了却没收掉、也没有合并的 PR，留一行等常浩定收掉还是重派。"""
         self.grant(until="2026-11-20T15:30:00+08:00")
-        self.runs({"id": 7, "state": "done", "finished_at": "2026-11-20T15:20:00+08:00", "summary": "改好了"})
-        self.assertIsNone(self.row(self.scan()))
+        self.runs({"id": 7, "state": "done", "claimed_at": "2026-11-20T15:05:00+08:00", "finished_at": "2026-11-20T15:20:00+08:00",
+                   "summary": "改好了"})
+        r = self.row(self.scan())
+        self.assertEqual((r["state"], r["owner"], ol.ask_kind(r)), ("等你", "常浩", "拍板"))
+        self.assertIn("11-20 15:30 凭证过期了，这张单没收掉，也没有合并的 PR", r["evidence"])
+        self.assertIn(f"gate_intake.py complete --task {TID}", r["next"])
+        self.handoff(at=dt.datetime(2026, 11, 20, 15, 18, tzinfo=ol.TZ))
+        self.assertIn("工人交接包还在、没发布", self.row(self.scan())["evidence"])
+        closed = {**pr(5, branch=f"claude/{TID}"), "state": "CLOSED", "closedAt": "2026-11-20T07:00:00Z"}
+        self.assertEqual(self.row(self.scan(self.branch(closed)))["state"], "等你")          # PR 关了没合也算没收尾
+        merged = {**pr(5, branch=f"claude/{TID}"), "state": "MERGED", "mergedAt": "2026-11-20T07:00:00Z"}
+        self.assertIsNone(self.row(self.scan(self.branch(merged))))                         # 合并了：做完了，不收
+        con = sqlite3.connect(self.grants)
+        con.execute("UPDATE grants SET status = 'done'")
+        con.commit()
+        con.close()
+        self.assertIsNone(self.row(self.scan()))                                            # 收掉了：不收
 
     def test_hub_or_github_missing_still_lists_the_task_and_says_so(self):
         self.grant()
@@ -1596,10 +1612,13 @@ class Dispatch(Base):
         self.assertEqual((r["state"], r["owner"]), ("在做", "Claude"))
         self.assertIn("没跑成 1 次", r["evidence"])
 
-    def test_expired_frozen_grant_is_done(self):
+    def test_expired_frozen_grant_asks_to_close_not_to_unfreeze(self):
         self.grant(status="frozen", until="2026-11-20T15:40:00+08:00")
         self.runs()
-        self.assertIsNone(self.row(self.scan()))                            # 过期后恢复一律被拒：不再问恢复还是撤销
+        r = self.row(self.scan())                                           # 过期后恢复一律被拒：不再问恢复还是撤销，问收不收掉
+        self.assertEqual((r["state"], ol.ask_kind(r)), ("等你", "拍板"))
+        self.assertIn("收掉", r["next"])
+        self.assertNotIn("恢复", r["next"])
 
     def test_handoff_must_belong_to_the_last_turn(self):
         self.grant()
