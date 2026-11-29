@@ -433,7 +433,7 @@ def section_prs(title, prs):
 
 def ref_lines(pr):
     """PR 标题和正文里写了「名字#编号」的原句：给 1c 找跨项目引用用，不带整段正文。
-    只收编号前紧挨着字母、数字或「名字 #」的（niuma-home#31、github-center #83、PR #5），本仓库「（#12）」这种不收；
+    只收编号前紧挨着字母、数字或「名字 #」的（niuma-home#31、github-tidings #83、PR #5），本仓库「（#12）」这种不收；
     不设句数上限（一个 PR 正文的行数有限，设了上限会把跨仓库那句挤掉）。长句只留每个编号前后各 100 字，截掉的地方标出来。"""
     out = []
     for x in [pr.get("title") or "", *(pr.get("body") or "").splitlines()]:
