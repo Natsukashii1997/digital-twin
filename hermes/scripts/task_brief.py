@@ -8,9 +8,10 @@
 两个入口共用：dispatch.py new（旧车间开单）核五要素和「交给谁」是否就是实际派的那家；autoloop_grants.propose（新底座，
 任务单给 dt-worker 看）另核不许夹带受限内容（疑似密钥、Vault 路径、sensitivity 标记），门卫点卡批准时（_decide）再核一遍，
 升级前登记的旧提议也过这道检查。受限内容只认得出明显的写法，挡的是误抄，不是完整的敏感信息识别。
-不 import 别的模块；门卫目录是手工装的一份副本，重装门卫时要连这个文件一起装（AGENTS 结构表 gatekeeper 一行）。
+只用标准库、不 import 本仓库别的模块；门卫目录是手工装的一份副本，重装门卫时要连这个文件一起装（AGENTS 结构表 gatekeeper 一行）。
 """
 import re
+import unicodedata
 
 FIELDS = ("目标", "交付物", "验收", "边界", "交给谁")
 ALIASES = {"验收标准": "验收", "范围": "边界"}
@@ -51,12 +52,18 @@ def missing(text):
     return [f for f in FIELDS if f not in got]
 
 
+def _plain(s):
+    """比对前先归一：全角 / 兼容字符折成普通写法（NFKC），去掉零宽等看不见的格式字符（#405 第 4 轮 P2-01）。"""
+    s = unicodedata.normalize("NFKC", s or "")
+    return "".join(c for c in s if unicodedata.category(c) != "Cf")
+
+
 def leaks(text):
-    """夹带的受限内容，给出一句说明（不回显原文）。"""
-    out = []
-    if _SECRET.search(text or ""):
+    """夹带的受限内容，给出一句说明（不回显原文）。原文和归一后的都查，全角、夹零宽字符的写法也认得出。"""
+    out, texts = [], (text or "", _plain(text))
+    if any(_SECRET.search(t) for t in texts):
         out.append("有疑似密钥或令牌")
-    if _RESTRICTED.search(text or ""):
+    if any(_RESTRICTED.search(t) for t in texts):
         out.append("有 Vault 路径或 sensitivity 标记（受限内容不进工人的任务单）")
     return out
 
@@ -65,19 +72,19 @@ def leaks(text):
 # 值是派给谁：claude / codex；None = 不限哪家，按派单参数（新底座 --executor）或车间默认执行方。
 WHO = {"claude": "claude", "claude code": "claude", "codex": "codex",
        "跟随默认执行方": None, "车间默认执行方": None, "按派单参数里的执行方": None, "claude 或 codex": None}
-WHO_FORMS = "Claude、Codex、跟随默认执行方、车间默认执行方、按派单参数里的执行方、Claude 或 Codex"
+WHO_FORMS = "Claude、Claude Code、Codex、跟随默认执行方、车间默认执行方、按派单参数里的执行方、Claude 或 Codex"
 _NOTE = re.compile(r"\s*[（(]([^（）()]*)[）)]\s*$")   # 结尾可以带一段括号说明，比如「Claude（常浩点名）」
 
 
 def who_of(value):
     """「交给谁」的值 → (认得, 派给谁)。认得时派给谁是 claude / codex / None（不限）；认不得返回 (False, None)。"""
-    v = (value or "").strip().rstrip("。.；;，, ")
+    v = _plain(value).strip().rstrip("。.；;，, ")   # 归一后全角句号、括号也成了半角
     note = _NOTE.search(v)
     if note:
-        if any(k in note.group(1).lower() for k in ("claude", "codex")):
+        if any(k in note.group(1).casefold() for k in ("claude", "codex")):
             return False, None                      # 括号里又提执行方：说法不唯一
         v = v[:note.start()]
-    key = " ".join(v.lower().split())
+    key = " ".join(v.casefold().split())
     return (True, WHO[key]) if key in WHO else (False, None)
 
 

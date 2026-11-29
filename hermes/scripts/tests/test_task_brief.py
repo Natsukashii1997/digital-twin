@@ -76,7 +76,8 @@ class Leaks(unittest.TestCase):
                 self.assertNotIn(key, msg)
 
     def test_sensitivity_marker_with_list_or_bold_prefix(self):
-        for line in ("- sensitivity: 受限", "**sensitivity**: restricted", "> sensitivity：受限", "sensitivity: 受限"):
+        for line in ("- sensitivity: 受限", "**sensitivity**: restricted", "> sensitivity：受限", "sensitivity: 受限",
+                     "ｓｅｎｓｉｔｉｖｉｔｙ: 受限", "见 Ｏｂｓｉｄｉａｎ Ｖａｕｌｔ/a.md", "见 Obsidian\u200b Vault/a.md"):   # 第 4 轮：全角、零宽
             with self.subTest(line):
                 self.assertEqual(len(B.leaks(FULL + "\n" + line)), 1)
 
@@ -96,13 +97,17 @@ class Leaks(unittest.TestCase):
         """#405 第 3 轮 P2-01：「交给谁」只认固定写法；否定、未定、先后顺序、两家并列一律不认，不再猜自由文本。"""
         ok = (("Claude", "claude"), ("claude code", "claude"), ("Codex", "codex"), ("Claude 或 Codex", None),
               ("跟随默认执行方", None), ("车间默认执行方。", None), ("按派单参数里的执行方", None), ("Claude（常浩点名）", "claude"),
-              ("Codex (日报推荐)", "codex"), ("Claude。", "claude"))
+              ("Codex (日报推荐)", "codex"), ("Claude。", "claude"),
+              # 第 4 轮：全角写的固定写法、全角括号里的普通说明照样认
+              ("Ｃｌａｕｄｅ", "claude"), ("Ｃｏｄｅｘ（常浩点名）", "codex"), ("Claude（PR 405 返修）", "claude"))
         for who, want in ok:
             with self.subTest(who=who):
                 self.assertEqual(B.who_of(who), (True, want))
         bad = ("不要 Claude，给 Codex", "不要用 Claude", "不要给 Claude", "不让 Claude", "不要 Claude 或 Codex",
                "Claude 或 Codex 都不行", "Claude / Codex 不确定", "Claude 和 Codex，先后顺序随便", "非常适合 Claude",
-               "Claude（不是 Codex）", "随便", "Claude Codex", "Claude？")
+               "Claude（不是 Codex）", "随便", "Claude Codex", "Claude？",
+               # 第 4 轮：括号里的执行方用全角大写、全角小写、半全角混写、夹零宽字符
+               "Claude（ＣＯＤＥＸ）", "Claude（ｃｏｄｅｘ）", "Claude（Ｃodｅx）", "Claude (Co\u200bdex)", "Codex（ｃｌａｕｄｅ 也行）")
         for who in bad:
             with self.subTest(who=who):
                 self.assertEqual(B.who_of(who), (False, None))
