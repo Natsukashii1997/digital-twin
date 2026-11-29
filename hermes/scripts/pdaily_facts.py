@@ -204,7 +204,7 @@ def from_ledger(day, w, dec, projects, notes):
                 return True
         return False
 
-    DECIDE_WHY = {"dispatch": "账本里等常浩拍板（新通道派单：冻结了恢复还是撤销、PR 合并了收不收掉、PR 关了续接还是停单）",
+    DECIDE_WHY = {"dispatch": "账本里等常浩拍板（新通道派单：冻结了恢复还是撤销、PR 合并了收不收掉、PR 关了续接还是停单、凭证过期没收尾的收掉还是重派）",
                   None: "账本里等常浩拍板（会话停在〔等你决定〕，或主线清单的 ❓）"}
 
     def title(r):   # 主线清单的项常常只有几个字（「常浩决定」），带上是哪条主线
