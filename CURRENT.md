@@ -28,6 +28,7 @@
 - **已安装**（`cmp` 一致，旧版备份在 `~/.hermes/backups/2026-11-30-naming/`）：`tidings_weekly.py`、`pdaily_data.py`、`pdaily_facts.py`、`self_check.py`、`~/.hermes/prompts/project_vocab.md`、`merge_rules.json`、merge-officer 技能（网关已重启）。`tidings_weekly.py --dry-run` 读的是 `work/github-tidings`；装之前 `tidings_weekly.py` 装着的是 #255 之前的旧版，这次一起换成 main。
 - **待常浩**：合并规则 `act.repos` 键改了，自动合并现在关着，要常浩在猛鬼兽私聊发「开自动合并 8cf7665d834a」重签；签好后合 agent-kit#178（《工程流程》里的仓库名单）。
 - dt-gate 里 root 持有的名册副本要等下次跑 `dt_gate_hub.py stage` 才更新，旧名只影响那边的显示。
+- **项目卡**：知识库 `10 项目/` 8 张卡按新名字改了文件名（Vault 提交「结构：项目卡统一命名」），名册 `card` 跟上（PR #429 `fb6480f` 已合并），8 个路径都核对过存在。
 
 ## 2026-11-29：周度梳理查出账本两处漏洞，已修（#420）
 
