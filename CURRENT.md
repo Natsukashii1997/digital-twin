@@ -6,6 +6,13 @@
 
 证据目录：`~/Library/Application Support/DigitalTwin/evidence/<批次目录>/`（备份含密钥，权限 700/600，不进仓库）。
 
+## 2026-11-30 凌晨：项目统一命名落地（#422，常浩 11-29「都按推荐」；PR #423 `b074e9c`、#424 `0633740` 已合并、已装）
+
+- **名册 v1.7**：17 个项目 `name` 换成「英文 中文」（如 PostPane 驿窗、DigitalTwin 数字分身），旧叫法留在 `aliases`；新增展示用 `parent`（hermes-agent → digital-twin，get-index → obsidian-kb）；github-center 的 `path`、`github` 改成 github-tidings，`id` 不变。
+- **已安装**（`cmp` 一致，旧版备份在 `~/.hermes/backups/2026-11-30-naming/`）：`tidings_weekly.py`、`pdaily_data.py`、`pdaily_facts.py`、`self_check.py`、`~/.hermes/prompts/project_vocab.md`、`merge_rules.json`、merge-officer 技能（网关已重启）。`tidings_weekly.py --dry-run` 读的是 `work/github-tidings`；装之前 `tidings_weekly.py` 装着的是 #255 之前的旧版，这次一起换成 main。
+- **待常浩**：合并规则 `act.repos` 键改了，自动合并现在关着，要常浩在猛鬼兽私聊发「开自动合并 8cf7665d834a」重签；签好后合 agent-kit#178（《工程流程》里的仓库名单）。
+- dt-gate 里 root 持有的名册副本要等下次跑 `dt_gate_hub.py stage` 才更新，旧名只影响那边的显示。
+
 ## 2026-11-29：周度梳理查出账本两处漏洞，已修（#420）
 
 - **周报**：五个阶段逐项核过运行记录，存在 `DigitalTwin/evidence/weekly-review/claude-01-2026-11-29-数字分身周报.md`。要点：11-27 上线照抄单没执行（发布开关、自动发布服务、工人系统服务都不在，dt-gate 副本仍是 `735ac1d`、中台仍是 `abc8d41`）；dt-worker 从 11-26 22:25 重启后零进程，#382 和巡检那一项都没装，所以没有告警；主账号 Claude 没登录，日报 11-26、11-28 降级。
