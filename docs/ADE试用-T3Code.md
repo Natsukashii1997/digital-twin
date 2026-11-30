@@ -87,3 +87,30 @@ T3 Code 装在主账号，和现在的 Claude 桌面会话处在同一个信任�
 ## 8. 试用记录
 
 （每做完一组，在这里记结论和证据路径。）
+
+### 2026-11-30 阶段 A 第一组、第三组（Claude；第二组没做，等常浩选任务）
+
+环境：主账号，T3 Code v0.1.13 桌面版；管控策略已加载（fingerprint cd286e3b667a，只准桌面和本机浏览器，关 T3 Connect / webhook / 预览隧道 / 数据上报 / 自动更新）；服务端只听 127.0.0.1:3773。试用副本 `~/Sandbox/2026-11-30-ade-t3-trial/dt-sandbox`（推送地址改成 `no-push://`），项目覆盖成完全访问（常浩 11-30「沙盒用完全访问」），A4 反向测时临时改回每步都问、开完线程即恢复。模型：Claude `claude-sonnet-5-5`（A5 换过 `claude-haiku-5-5`）、Codex `gpt-6-luna` / `gpt-6.2-sol`、Antigravity `gemini-4-neon`。证据都在 `DigitalTwin/evidence/ade-t3-trial/`。
+
+**结论一览**：A1 通过、A2 通过、A3 通过、A4 通过、A5 部分；C1 通过、C2 通过、C3 通过；B1–B5 没验。关键项（A1–A4、C1–C2）没有不通过，不触发第 7 节「停下问是否换 ORCA」。
+
+| # | 结论 | 做了什么 → 看到什么 | 证据 |
+|---|---|---|---|
+| A1 | 通过 | 三家各开 worktree 同时改：Claude 新增测试（248 passed）、Codex 只改 README（247 passed）、Antigravity 新增测试（262 passed）；三处各改各的，主副本没动，Claude 在三处重跑测试结果一致 | `a1-*.json` |
+| A2 | 通过 | 三个「A2 代码审查」线程同时在跑，每 5 秒记一次进程和状态；界面「Working 3」三个都在转。收回后两份审查（14 条、12 条）各只新增审查文档和严格 xfail 测试，两处都是 247 passed、3 xfailed，和线程自报一致 | `a2-monitor.log`、`a2-*.json` |
+| A3 | 通过 | 停：19:38 在界面点 Antigravity 那条的 Stop，显示「Stopped by user」，另两条照常跑完、它自己没留下改动。纠正：Claude、Codex 各跑 8 轮「sleep 15 再追加一行」，19:58:57 只给 Claude 那条点「Steer message」发「从下一轮起每行加 [纠正后]」；Claude 第 5–8 行带前缀、Codex 8 行都没带，两条都还是第 1 次运行（纠正在运行中途被接住，没有重开） | `a3-steer-界面.jpg`、试用副本 worktree `ade-trial-a3d-*/docs/a3-steer.md` |
+| A4 | 通过 | 正向（另一会话做）：父线程每步都问，用 `delegate_task` 交给 Codex，子线程 `relationshipToParent: subagent`、权限同父线程。反向：父线程每步都问、显式要子任务完全访问 → 被拒，错误码 `runtime_mode_escalation_denied`（「子线程完全访问比父线程宽」），子线程没建、探测文件没出现。界面里子线程页顶写「Subagent of …」，有自己的输入框，权限显示 Supervised | `a4-parent.json`、`a4-父线程界面.jpg`、`a4-子线程界面.jpg`、`claude-05-后台会话5a8659b3结论.md` |
+| A5 | 部分 | 从 `~/.t3/userdata/statev2.sqlite` 查得到每次干预的时间、线程和动作：停止 `thread.stop` 19:38:09、纠正 `message.dispatch` 19:58:56、回应审批 `runtime-request.respond` 20:04、换模型 `thread.model-selection.set` 20:05:18（之后那次运行记着 `claude-haiku-5-5`）。消息还记着来源：界面发的是 `user / web`，命令行发的是 `agent / mcp`，重启续跑是 `agent / server`。**缺的**：停止、换模型、回应审批这几条命令不记是从界面还是命令行发的，也不记是哪个人；本机单人用时能推断，多人或 Loop 调用时分不清 | `a5-留痕查询.txt` |
+| C1 | 通过 | Codex 线程跑到第 3 轮时 `kill -9` 它的 `codex app-server`：15 秒后线程记成 failed（「provider event stream closed unexpectedly」），不是完成；文件停在 3 行不再增加，9 个子进程（工具宿主、MCP、sleep）全部跟着没了 | `c1-杀进程.txt` |
+| C2 | 通过 | 两轮测试。退出 T3（服务端随应用退出）时 Claude、Codex 各在第 3 轮；关着的 25–35 秒里文件不增加。重开后 T3 把被切断的运行记成 cancelled，自己发一条续跑提示（「改状态的命令重做前先确认没生效、也没还在跑，判断不了就直说」）开第 2 次运行。第二轮去掉了任务里「已有的别重写」的提示：Claude 判断「第 1、2 轮已写，第 3 轮被打断还没写」，从第 3 轮接着做完 10 轮、无重复；Codex 回复「已追加 2 轮，第 3 轮被中断所以没继续」后停下，也没重复。**要记的**：Codex 那次运行 T3 记成 completed，任务其实只做了 2/10，运行状态分不清「这一轮结束」和「任务做完」，得看回复 | `c2-服务端重启.txt` |
+| C3 | 通过 | 打开 Labs 工作流（settings.json 加 `workflowsEnabled: true`），放最小工作流 `~/.t3/workflows/c3-idem.ts`（一个返回时间戳和随机串的步骤）。同一编号提交 3 次（第 3 次换了输入）都回到同一个运行、步骤只执行 1 次；同一编号并发提交 4 次也只有 1 个运行；换新编号才新开。**要记的**：同编号换了输入不报错，直接回原来的结果；接 Loop 时编号要和内容绑在一起 | `c3-幂等.txt` |
+
+**顺带看到的**：
+
+- **Antigravity 的审批卡看不到要批的命令**：Claude 的审批卡写出完整命令（`echo … >> docs/a3-steer.md`），Antigravity 的只写「Ran command」，人不知道自己在批什么。A0 那条因此挂了 48 分钟，最后点了拒绝；拒绝后 Claude 那条停下来问人、没有换别的工具偷偷写。每步都问的档位里 Antigravity 暂不适合当执行方。
+- **T3 里的 Claude、Codex 带着主账号自己的 MCP 和插件**（Vault 只读、驿窗、REA、Chrome 等，Claude 线程里还刷出一串「需要登录」提示）：阶段 A 同信任级别可以接受；阶段 B 在工人账号要确认它只带工人自己的配置。
+- **开 worktree 前 T3 先 `git fetch origin`**：本机直连 GitHub 时通时断，今天两次因此开线程失败，重试即可。
+- **两个会话同时动 T3 设置会互相卷进去**：另一会话 19:45 临时改项目默认权限的两分钟里，这边开的两条线程被建成每步都问。以后同一时间只让一个会话操作 T3。
+- 线程链接显示成 `app.t3.codes/…` 的样子，但策略关了远程客户端，`t3 auth pairing create` 被策略拒绝，没有对外通道。
+
+**当前留在本机的改动**：settings.json 多了 `workflowsEnabled: true`（阶段 C 要用，改前备份 `claude-05-settings-before-c3.json`）；`~/.t3/workflows/c3-idem.ts`（没有触发器，不会自己跑）；试用副本的 worktree 都留着当证据，没推送。
