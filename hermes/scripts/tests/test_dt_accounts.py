@@ -18,6 +18,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 from pathlib import Path
 
 OPS = Path(__file__).parents[3] / "ops"
@@ -1831,8 +1832,10 @@ while :; do sleep 0.05; done
 
     def test_main_unexpected_error_is_incomplete(self):
         """没预料到的异常按「不完整」（2）报，不能落到 Python 默认的退出码 1（会被读成「有漏过」）。"""
-        self.v.os.geteuid = lambda: 0
-        self.addCleanup(setattr, self.v.os, "geteuid", os.geteuid)
+        # self.v.os 就是标准库 os：必须用 patch 记住原值，先赋值再登记清理会把假函数当成原值留给后面的测试（#400）
+        patcher = mock.patch.object(self.v.os, "geteuid", return_value=0)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.v.verify = lambda: 1 / 0
         old = sys.argv
         sys.argv = ["x"]
