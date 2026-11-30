@@ -11,7 +11,8 @@
 - **线上现在**（15:51 核对）：中台 dt-gate 里跑新版引擎 `a270604`（合入上游 v1.10.4），副本是本仓库 `f83a826`；真发布开关开着（只放 dt-sandbox，走代理 8086）；受信发布常驻、门卫、只读窗口 3352、窄窗口 3353 都在跑；工人接单服务 `cn.digital-twin.worker-up` 在跑（系统服务，不用登录 dt-worker），工人 Claude 长期令牌已存；派单规则 `dispatch-dt-sandbox-claude`、`dispatch-dt-sandbox-codex` 都没暂停；第一条自动规则「看新 issue / 分析 issue · dt-sandbox」已装，15:50 已跑过一轮。工人启动脚本、issue 轮询脚本已换成 main 版。
 - **路上踩到并修了**（PR #448 `f83a826`，常浩回「合并」）：① `dt_gate_hub update` 只等中台 60 秒，真机中台起来要几十秒（旧版实测 29 秒），新版没等到就被退回 → 改等 5 分钟；② 退回旧副本后受信发布常驻跑没有 watch 的旧代码、每 30 秒报错 → 退回时卸掉；③ `setup-dt-worker.sh` 里 `$变量` 紧跟全角括号，macOS bash 3.2 当成变量名、`set -u` 退出 → 改 `${变量}`，加检查 `test_shell_varnames.py`。
 - **另外记下**：dt-worker 只能经 8090 上网，`claude setup-token` 要用走代理的 Chrome 拿「手动登录」那条网址（自动那条会跳回 localhost、被门卫挡）：共享目录 `/Users/Shared/dt-autoloop/chrome.sh`；本机直连 GitHub 11-30 下午时通时断，上线脚本改走代理。上线脚本和续跑脚本在 `DigitalTwin/evidence/2026-11-30-上线/`。
-- **还没做**：在飞书真派第一单（批 2 五单验收）；开一张 dt-sandbox issue 看自动分析卡片会不会到；主账号 `claude auth status` 仍是没登录（猛鬼兽主模型会退到备用模型）；#448 改了高风险路径、没送独立审查，已按规定加进待补验清单（现 14 项）。
+- **第一单整条链路跑通**（16:07）：飞书私聊猛鬼兽一句话 → 网关登记提议 → 卫士发确认卡 → 常浩点批准 → 任务单 `t-20261130-dbd4d5` 签发 → 工人 dt-claude 接单做完 → 受信发布以 shanhao1997 推分支 `claude/t-20261130-dbd4d5`、开 [dt-sandbox#26](https://github.com/Natsukashii1997/dt-sandbox/pull/26)（只改 README.md 一行，和五要素一致），前后约 12 分钟。中途踩到：门卫装的还是 11-24 的旧脚本，中台副本换新后凭证库升到第 4 版、旧门卫读不了，确认卡发不出；已把门卫 6 个脚本换成 main 版并重启（22 个全部和 main 一致）。**以后 `dt_gate_hub update` 换副本时，门卫目录要一起换**（门卫脚本是另装的 root 副本，update 不碰它）。
+- **还没做**：批 2 五单验收的其余几单；开一张 dt-sandbox issue 看自动分析卡片会不会到；主账号 `claude auth status` 仍是没登录（猛鬼兽主模型会退到备用模型）；#448 改了高风险路径、没送独立审查，已按规定加进待补验清单（现 14 项）。
 
 ## 2026-11-30：《个人 AI 底层架构总纲 v2.3》冻结，定为项目底层框架（#425，常浩「都按推荐」）
 
