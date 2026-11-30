@@ -20,7 +20,8 @@
 - **另外记下**：dt-worker 只能经 8090 上网，`claude setup-token` 要用走代理的 Chrome 拿「手动登录」那条网址（自动那条会跳回 localhost、被门卫挡）：共享目录 `/Users/Shared/dt-autoloop/chrome.sh`；本机直连 GitHub 11-30 下午时通时断，上线脚本改走代理。上线脚本和续跑脚本在 `DigitalTwin/evidence/2026-11-30-上线/`。
 - **第一单整条链路跑通**（16:07）：飞书私聊猛鬼兽一句话 → 网关登记提议 → 卫士发确认卡 → 常浩点批准 → 任务单 `t-20261130-dbd4d5` 签发 → 工人 dt-claude 接单做完 → 受信发布以 shanhao1997 推分支 `claude/t-20261130-dbd4d5`、开 [dt-sandbox#26](https://github.com/Natsukashii1997/dt-sandbox/pull/26)（只改 README.md 一行，和五要素一致），前后约 12 分钟。中途踩到：门卫装的还是 11-24 的旧脚本，中台副本换新后凭证库升到第 4 版、旧门卫读不了，确认卡发不出；已把门卫 6 个脚本换成 main 版并重启（22 个全部和 main 一致）。门卫脚本是另装的 root 副本，原来 update 不碰它；PR #451 起 update 换副本成功后门卫脚本跟着换、重启门卫。
 - **Codex 共用凭证的一年冷却（17:31 修好）**：亚古兽主模型 `gpt-6.2-sol`，Hermes 那份 Codex 登录从 11-27 起被拒（账号当时没有这个模型的权限），每被拒一次 Hermes 就给共用凭证挂一年冷却，猛鬼兽辅助任务（压缩上下文等）跟着拿不到凭证、亚古兽实际退到 deepseek。常浩充值会员后：备份 `auth.json`（`evidence/2026-11-30-上线/claude-07-…`）→ `hermes auth reset openai-codex` 清冷却 → `hermes auth refresh openai-codex` → 实测 `hermes -p agumon chat` 走 `gpt-6.2-sol` 成功、冷却没再出现。本机主账号 Claude 也已带代理重新登录（到 12-29）。
-- **还没做**：批 2 五单验收的其余几单；开一张 dt-sandbox issue 看自动分析卡片会不会到；主账号 `claude auth status` 仍是没登录（猛鬼兽主模型会退到备用模型）；#448 改了高风险路径、没送独立审查，已按规定加进待补验清单（现 14 项）。
+- **门卫 18:04 起不领卡（18:30 修好）**：下午手工换门卫脚本时只换了门卫目录里原有的 22 个，新版 `autoloop_exits` 在函数里导入 `gate_github`，门卫目录没有，门卫每 10 秒报 `No module named 'gate_github'`、中台显示飞书通道不在线，卡片都发不出（16:07 那单走的是没碰到这个导入的路径）。已把 `gate_github.py` 补进门卫目录、重启门卫，18:30 起飞书通道在线；PR（本条）起 `dt_gate_hub update` 换门卫时按 `gatekeeper.py` 的导入链补齐新增的脚本（真仓库算出 23 个，和修好后的门卫目录一致）。同一时段 issue 巡视连 GitHub 连续失败（git 取代码报 SSL_ERROR_SYSCALL，网络时通时断），中台按退避重试；测试 issue 是 [dt-sandbox#27](https://github.com/Natsukashii1997/dt-sandbox/issues/27)。
+- **还没做**：批 2 五单验收的其余几单；dt-sandbox#27 的自动分析卡片到没到；#448 改了高风险路径、没送独立审查，已按规定加进待补验清单（现 14 项）。
 
 ## 2026-11-30：《个人 AI 底层架构总纲 v2.3》冻结，定为项目底层框架（#425，常浩「都按推荐」）
 

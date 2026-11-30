@@ -468,6 +468,26 @@ class ChecksTest(unittest.TestCase):
         with mock.patch.dict(os.environ, {"DT_GATE_GATEKEEPER": str(self.d / "none")}), mock.patch("sys.stdout", io.StringIO()):
             self.assertFalse(H.sync_gatekeeper(self.host, copy))          # 没装门卫：跳过
 
+    def test_update_adds_new_gatekeeper_deps(self):
+        """2026-11-30 真机：新版 autoloop_exits 在函数里导入 gate_github，门卫目录原来没有，只换已有文件就漏了。"""
+        gk = self.d / "gatekeeper"
+        gk.mkdir()
+        src = self.d / "copy/hermes/scripts"
+        src.mkdir(parents=True)
+        (src / "gatekeeper.py").write_text("import json, exits\nfrom feishu import Bot\n")
+        (src / "exits.py").write_text("def readback():\n    import gate_github\n")
+        (src / "feishu.py").write_text("x = 1\n")
+        (src / "gate_github.py").write_text("y = 2\n")
+        (src / "unrelated.py").write_text("z = 3\n")
+        for n in ("gatekeeper.py", "exits.py", "feishu.py"):
+            (gk / n).write_text((src / n).read_text())
+        copy = {"repo": {"dir": str(self.d / "copy")}}
+        self.assertEqual(H.gatekeeper_deps(src), {"gatekeeper.py", "exits.py", "feishu.py", "gate_github.py"})
+        with mock.patch.dict(os.environ, {"DT_GATE_GATEKEEPER": str(gk)}), mock.patch("sys.stdout", io.StringIO()):
+            self.assertTrue(H.sync_gatekeeper(self.host, copy))
+        self.assertEqual((gk / "gate_github.py").read_text(), "y = 2\n")
+        self.assertFalse((gk / "unrelated.py").exists())
+
     def test_all_good(self):
         r = self.run_checks(self.snap())
         self.assertTrue(all(r.values()), [m for m, ok in r.items() if not ok])
