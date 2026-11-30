@@ -142,6 +142,14 @@ def daemons():
     return env_path("DT_GATE_DAEMONS", "/Library/LaunchDaemons")
 
 
+def gatekeeper_dir():
+    """门卫脚本的 root 副本（ops/dt_gatekeeper.sh 写死的 GATE_DIR），门卫服务只跑这里的脚本。"""
+    return env_path("DT_GATE_GATEKEEPER", "/Library/Application Support/DigitalTwin/gatekeeper")
+
+
+GATEKEEPER_LABEL = "cn.digital-twin.gate.gatekeeper"
+
+
 def gate_account():
     return os.environ.get("DT_GATE_ACCOUNT") or "dt-gate"
 
@@ -1515,7 +1523,44 @@ def cmd_update(host, a):
         raise Stop(f"新副本没起来，已退回上一份（引擎 {old['engine']['commit'][:12]}、本仓库 {old['repo']['commit'][:12]}）")
     for which in which_list:
         say(f"{LABEL[which]} 换到新副本并重启了")
+    sync_gatekeeper(host, current)
     return 0
+
+
+def sync_gatekeeper(host, current):
+    """门卫脚本跟着新副本换（2026-11-30 真机：update 换了中台副本、凭证库升到第 4 版，门卫还跑 11-24 的旧
+    autoloop_grants，读不了新库，派单确认卡发不出）。门卫目录里有哪些 .py 就换哪些，新副本里缺一个就一个都不换、
+    停下；有改动且门卫服务装着才重启它。没装门卫就跳过。"""
+    gk = gatekeeper_dir()
+    if not gk.exists() and not gk.is_symlink():
+        say("门卫没装，跳过门卫脚本")
+        return False
+    root_dir(host, gk, make=False)
+    src_dir = Path(current["repo"]["dir"]) / "hermes/scripts"
+    names = sorted(p.name for p in gk.iterdir() if p.suffix == ".py")
+    missing = [n for n in names if not (src_dir / n).is_file()]
+    if missing:
+        raise Stop(f"新副本里没有门卫要的 {'、'.join(missing)}：门卫脚本一个都没换，请人工查看")
+    changed = []
+    for n in names:
+        data = (src_dir / n).read_bytes()
+        try:
+            same = (gk / n).read_bytes() == data
+        except OSError:
+            same = False
+        if not same:
+            write_root_file(gk / n, data, 0o644)
+            changed.append(n)
+    if not changed:
+        say(f"门卫脚本已和新副本一致（{len(names)} 个），不用重启")
+        return False
+    say(f"门卫脚本换成新副本的：{'、'.join(changed)}")
+    if os.path.lexists(daemons() / f"{GATEKEEPER_LABEL}.plist"):
+        code, out = host.launchctl("kickstart", "-k", f"system/{GATEKEEPER_LABEL}")
+        if code != 0:
+            raise Stop(f"门卫脚本换好了，但重启门卫没成（{str(out)[:200]}）：请人工 sudo launchctl kickstart -k system/{GATEKEEPER_LABEL}")
+        say("门卫已重启")
+    return True
 
 
 def as_gate_tool(host, current, tool, args, timeout=3600):
