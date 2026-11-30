@@ -59,7 +59,7 @@ say "安装 Claude 命令行"
 command -v claude >/dev/null || npm install -g @anthropic-ai/claude-code >/dev/null
 CLAUDE=$(command -v claude)
 CODEX=/opt/homebrew/bin/codex
-[ -x "$CODEX" ] || stop "找不到 Codex 命令行（$CODEX），请回到 Claude 会话说一声。"
+[ -x "$CODEX" ] || stop "找不到 Codex 命令行（${CODEX}），请回到 Claude 会话说一声。"
 
 # 4. 登录（会弹浏览器，点确认即可；用的是你同一个会员账号）
 say "登录 Claude：浏览器里点确认"
@@ -82,7 +82,7 @@ else
 fi
 { [ -d "$TOKEN_DIR" ] && [ ! -L "$TOKEN_DIR" ] && [ -O "$TOKEN_DIR" ]; } || stop "$TOKEN_DIR 不是本账号的目录；删掉后重跑这个脚本。"
 chmod 700 "$TOKEN_DIR"
-{ [ -L "$TOKEN_FILE" ] || [ -L "$TOKEN_FILE.tmp" ]; } && stop "$TOKEN_FILE（或 .tmp）是链接，不对；删掉后重跑这个脚本。"
+{ [ -L "$TOKEN_FILE" ] || [ -L "$TOKEN_FILE.tmp" ]; } && stop "${TOKEN_FILE}（或 .tmp）是链接，不对；删掉后重跑这个脚本。"
 { [ ! -e "$TOKEN_FILE" ] || [ -f "$TOKEN_FILE" ]; } || stop "$TOKEN_FILE 不是普通文件；删掉后重跑这个脚本。"
 if [ -s "$TOKEN_FILE" ]; then
   echo "Claude 长期令牌已经有了，跳过（过期或要换就删掉 $TOKEN_FILE 再跑）。"
@@ -103,7 +103,7 @@ else
   unset tok
   chmod 600 "$TOKEN_FILE.tmp"
   mv -f "$TOKEN_FILE.tmp" "$TOKEN_FILE"
-  echo "已存到 $TOKEN_FILE（只有本账号能读）"
+  echo "已存到 ${TOKEN_FILE}（只有本账号能读）"
 fi
 # 每次都重核（已有的文件也核，第 1 轮 P2-04）：令牌是普通文件、不是链接，文件 600
 { [ -f "$TOKEN_FILE" ] && [ ! -L "$TOKEN_FILE" ]; } || stop "$TOKEN_FILE 不是普通文件；删掉后重跑这个脚本。"
