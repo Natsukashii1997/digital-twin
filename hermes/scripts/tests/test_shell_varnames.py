@@ -4,6 +4,7 @@ macOS 自带的 bash 3.2 会把「（」「，」这类全角字符的头一个�
 set -u 下直接报 unbound variable 退出（2026-11-30 setup-dt-worker.sh 存完令牌后在这一行退出）。
 要紧跟中文时写成 ${变量}。
 """
+import _isolation  # noqa: F401  统一测试隔离（#212），必须是第一句
 import re
 import subprocess
 import unittest
