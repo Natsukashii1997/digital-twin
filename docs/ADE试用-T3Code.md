@@ -13,7 +13,8 @@ T3 Code 能不能当总纲里的 ADE：人在场时能不能带着 Claude Code�
 - 不接进中台（Loop），不改中台规则、派单网关、出口账本、受信发布。
 - 不改门卫规则、不改工人账号的系统服务。要改的地方在第 5 节阶段 B 列出，到时单独做改动确认。
 - 不自研 ADE，不把 T3 Code、ORCA、Multica 拼在一起用。
-- 不开 T3 Connect（云端远程通道）、不开手机端、不开 T3 的定时 / webhook / issue 触发（这些是 Loop 的活）。
+- 不开 T3 Connect（云端远程通道）、不开 T3 的定时 / webhook / issue 触发（这些是 Loop 的活）。
+- 手机端只走同一 Wi-Fi 直连（2026-11-30 常浩回「只开同一 Wi-Fi」，原来是不开手机端）：管控文件放行电脑之外的客户端，云端通道、预览隧道照旧关；手机的权限只给看环境、操作任务、看诊断、看终端、读文件、看访问权限和中继状态，不给写文件、终端输入、改版本控制、管访问权限、改设置。
 - T3 不当出口：试用期间不用它的「推送 + 开 PR」按钮；需要推送、开 PR、合并的，照现在的流程走。
 
 ## 3. 版本和配置
@@ -21,7 +22,7 @@ T3 Code 能不能当总纲里的 ADE：人在场时能不能带着 Claude Code�
 - 版本：固定稳定版 **v0.1.13**（2026-11-26）。不跟 nightly。唯一的例外是「Antigravity 当协调者」这一项：修复（pingdotgg/t3code#39362，11-27 合并）不在 0.1.13 里，等下一个稳定版带上再测，测不了就记「没验」。
 - 数据上报：关。用 T3 的管控策略文件 `/Library/Application Support/T3Code/policy.json`（只有管理员能写，T3 启动时读，读不了或写法不对就拒绝启动）：
   - `limits.telemetry: false`
-  - `limits.clients: ["desktop", "local-browser"]`（不放手机和远程客户端）
+  - `limits.clients: ["desktop", "local-browser", "remote"]`（11-30 加 `remote`，放行同一 Wi-Fi 的手机配对；`limits.connect: false` 保持，云端通道不开）
   - 不锁最高权限档（第一组要测各档的区别），新线程默认权限设成「Supervised」（每次改文件、跑命令都问），不用出厂的「完全访问」
   - 放这个文件要 sudo，由常浩在终端里跑一次
 - 协调者：Claude Code 或 Codex。Antigravity 只当执行方（见上）。

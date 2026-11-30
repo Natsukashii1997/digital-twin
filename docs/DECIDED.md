@@ -6,6 +6,14 @@
 
 ---
 
+## 2026-11-30 · T3 Code 手机端只走同一 Wi-Fi
+
+- **在哪定的**：Claude 会话「T3 Code 中文设置与移动端下载」。常浩要手机看到电脑上的消息；AI 指出这会改当天定的试用边界「不开手机端」，给了「只开同一 Wi-Fi」和「开云端通道」两种，常浩回：「只开同一 Wi-Fi」。
+- **定了什么**：
+  1. 手机端可以用，只走同一 Wi-Fi 直连：管控文件 `limits.clients` 加 `remote`，`connect`（T3 Connect 云端通道）、`previewTunnel` 照旧关。
+  2. 电脑端开「网络访问」，手机扫一次性配对码连上。
+- **定稿文件**：`docs/ADE试用-T3Code.md` 第 2、3 节；装上的管控文件和改前备份在 `DigitalTwin/evidence/2026-11-30-t3-mobile/`。
+
 ## 2026-11-30 · ADE 选 T3 Code 当首选候选，开始试用
 
 - **在哪定的**：Claude 会话「ADE 选型｜三方独立调研」。常浩点名让 Claude、ChatGPT、Gemini 各自独立调研（只给背景），三家结论都是 T3 Code 首选、ORCA 第二、Multica 不当 ADE；AI 出了三方对比页（https://claude.ai/artifact/VnL9CdExu4tXX77Ecg5bD4），常浩回：「定 T3，开始试用」。
