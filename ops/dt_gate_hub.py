@@ -943,7 +943,12 @@ def listened_by(host, port_no, uid):
     return bool(uids) and all(u == uid for u in uids)
 
 
-def wait_health(host, url, commit, uid, seconds=60):
+# 中台从 launchd 拉起到开始接受连接要几十秒（2026-11-30 真机：旧版 abc8d41 用了 29 秒，新版 a270604 在 60 秒内没起来，
+# update 被判失败退回）：等足 5 分钟，起不来再退回。
+HUB_START_SECONDS = 300
+
+
+def wait_health(host, url, commit, uid, seconds=HUB_START_SECONDS):
     last = ""
     p = urllib.parse.urlsplit(url).port
     for _ in range(int(seconds * 2)):
@@ -1500,6 +1505,11 @@ def cmd_update(host, a):
         say(f"新副本没起来（{e}），退回上一份副本")
         old = read_json(prev)
         close_switch_unless_boundary(old, "退回到")
+        if "publisher" in which_list and not has_watch(old):
+            # 上一份副本的受信发布没有 watch：装上只会每 30 秒报错重起（2026-11-30 真机），卸掉，换回有 watch 的副本时再装
+            remove_daemon(host, "publisher")
+            which_list = [w for w in which_list if w != "publisher"]
+            say("  受信发布常驻已卸掉：上一份副本的受信发布没有 watch")
         _install_all(host, old, s, which_list)
         write_json(gate_root() / "current.json", old)
         raise Stop(f"新副本没起来，已退回上一份（引擎 {old['engine']['commit'][:12]}、本仓库 {old['repo']['commit'][:12]}）")
@@ -1552,6 +1562,15 @@ def has_boundary(copy):
     pub = Path(copy["repo"]["dir"]) / "hermes/scripts/autoloop_publish.py"
     try:
         return pub.is_file() and bool(BOUNDARY_MARK.search(pub.read_text(encoding="utf-8")))
+    except (OSError, UnicodeDecodeError):
+        return False
+
+
+def has_watch(copy):
+    """这份副本的受信发布有没有 watch（常驻自动发布，cn.digital-twin.gate.publisher 跑的就是它）。"""
+    pub = Path(copy["repo"]["dir"]) / "hermes/scripts/autoloop_publish.py"
+    try:
+        return pub.is_file() and "def watch_once(" in pub.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError):
         return False
 

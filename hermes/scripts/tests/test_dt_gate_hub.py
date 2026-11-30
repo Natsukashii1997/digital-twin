@@ -1908,5 +1908,25 @@ class MigrateEndToEndTest(unittest.TestCase):
         self.assertEqual(self.main("preflight"), 0, self.out.getvalue())   # 回滚后可以重新搬
 
 
+class StartupWaitAndWatch(unittest.TestCase):
+    """2026-11-30 真机：中台从拉起到能连要几十秒，update 只等 60 秒被判失败；退回的旧副本没有 watch，受信发布常驻一直报错。"""
+
+    def test_hub_start_wait_is_long_enough(self):
+        self.assertGreaterEqual(H.HUB_START_SECONDS, 180)
+        import inspect
+        self.assertEqual(inspect.signature(H.wait_health).parameters["seconds"].default, H.HUB_START_SECONDS)
+
+    def test_has_watch(self):
+        with tempfile.TemporaryDirectory() as d:
+            pub = Path(d) / "hermes/scripts/autoloop_publish.py"
+            pub.parent.mkdir(parents=True)
+            copy = {"repo": {"dir": d}}
+            self.assertFalse(H.has_watch(copy))
+            pub.write_text("def publish():\n    pass\n", encoding="utf-8")
+            self.assertFalse(H.has_watch(copy))
+            pub.write_text("def watch_once(now=None):\n    pass\n", encoding="utf-8")
+            self.assertTrue(H.has_watch(copy))
+
+
 if __name__ == "__main__":
     unittest.main()
