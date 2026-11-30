@@ -30,6 +30,34 @@ GUARD = OPS / "dt_root_guard.sh"
 HAVE_ACCOUNTS = all(subprocess.run(["id", u], capture_output=True).returncode == 0 for u in ("dt-worker", "dt-secretary"))
 
 
+# ---- 防回归：测试里换掉标准库 os 的函数却没还原，会污染同进程后面的测试（#400：geteuid 被永久换成返回 0） ----
+_OS_ORIGINALS = {n: v for n, v in vars(os).items() if callable(v)}
+_MISSING = object()
+
+
+def os_leaks():
+    """现在的 os 里，和本模块导入时不一样的可调用属性：{名字: (原值, 现值)}；被删掉的现值是 _MISSING。"""
+    return {n: (v, getattr(os, n, _MISSING)) for n, v in _OS_ORIGINALS.items() if getattr(os, n, _MISSING) is not v}
+
+
+class OsGuardedCase(unittest.TestCase):
+    """本文件所有测试类的共同基类：每条测试连同它的全部清理跑完后，核对 os 的函数有没有被换掉没还原；
+    有就当场还原（免得连累后面的测试）并让这一条测试失败，报错写明是哪个属性。
+    检查登记在最先，清理后进先出，所以它排在这条测试自己的所有清理之后。"""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.addCleanup(self._assert_os_restored)
+
+    def _assert_os_restored(self):
+        leaks = os_leaks()
+        for name, (orig, _now) in leaks.items():
+            setattr(os, name, orig)
+        if leaks:
+            self.fail("测试结束后标准库 os 的函数没有还原（已替它还原）：" + "、".join(f"os.{n}" for n in sorted(leaks))
+                      + "。用 mock.patch.object(os, ...)，或在换之前先取原值再 addCleanup 还原。")
+
+
 def func(path, name):
     """从 shell 脚本里抽出一个函数的定义。"""
     return re.search(rf"^{name}\(\) \{{\n.*?^\}}", path.read_text(), re.M | re.S).group(0)
@@ -45,7 +73,7 @@ def allowed_ports(text, user):
     return {int(p) for p in m.group(1).split(",")} if m else None
 
 
-class PfRules(unittest.TestCase):
+class PfRules(OsGuardedCase):
     def assert_whitelist(self, text, user):
         """白名单、默认拒绝（L3 P1-02）：先放行准连的本机端口，紧接着一条不分地址族、不分目标的 TCP / UDP 全拒。"""
         lines = [l for l in text.splitlines() if l.endswith(f"user {user}")]
@@ -128,7 +156,7 @@ class PfRules(unittest.TestCase):
 
 
 @unittest.skipUnless(sys.platform == "darwin", "探针用 macOS 的 stat -f、dscl、security，只在 Mac 上测")
-class Probe(unittest.TestCase):
+class Probe(OsGuardedCase):
     def run_probe(self, secret_text=None):
         d = tempfile.TemporaryDirectory()
         self.addCleanup(d.cleanup)
@@ -233,7 +261,7 @@ class Probe(unittest.TestCase):
             self.assertRegex(line, r"^[a-z0-9_]+=")
 
 
-class Setup(unittest.TestCase):
+class Setup(OsGuardedCase):
     def test_syntax(self):
         for p in (PF, PROBE, SETUP, GUARD, OPS / "dt_account_init_user.sh"):
             r = subprocess.run(["bash", "-n", str(p)], capture_output=True, text=True)
@@ -267,7 +295,7 @@ def code(path):
     return "\n".join(l for l in (re.sub(r"(^|\s)#.*", "", x) for x in path.read_text().splitlines()) if l.strip())
 
 
-class RootNeverTouchesAccountFiles(unittest.TestCase):
+class RootNeverTouchesAccountFiles(OsGuardedCase):
     """L3 P1-01：root 不按路径碰账号能改的任何文件。账号目录里的写入一律以账号身份做（sudo -u），
     这样账号同时偷换链接、硬链接、目录，能改坏的也只有它本来就能改的东西。"""
 
@@ -348,7 +376,7 @@ class RootNeverTouchesAccountFiles(unittest.TestCase):
         self.assertFalse(self.root_dir("/private/tmp", acl="user:dt-gate allow delete_child", name="sticky_dir"))
 
 
-class HomePath(unittest.TestCase):
+class HomePath(OsGuardedCase):
     """L3 P1-01：家目录只认正好等于 /Users/<账号>，不认 ..、多一层、结尾斜杠；不过就不 chown / chmod。"""
 
     def harden(self, home):
@@ -378,7 +406,7 @@ class HomePath(unittest.TestCase):
             self.assertNotIn(word, r.stdout)
 
 
-class AccountGuards(unittest.TestCase):
+class AccountGuards(OsGuardedCase):
     """L3 P2-02（第 3 轮）：账号核对里任何一项查不清（目录服务、dseditgroup、ps 出错）都当成「不过」；远程管理开着时要核权限。"""
 
     MEMBER = {True: 'echo "yes $3 is a member of $5"; return 0', False: 'echo "no $3 is NOT a member of $5"; return 67',
@@ -562,7 +590,7 @@ class AccountGuards(unittest.TestCase):
         self.assertLess(c.index('root_path "$DIR" ||'), c.index('write_status "state=applying"'))
 
 
-class ProbeResult(unittest.TestCase):
+class ProbeResult(OsGuardedCase):
     """L3 P1-04、P2-01：读到的测试凭据要和 root 记下的 SHA-256 一致；结果要带本次编号、写完整、进程退出码 0。"""
 
     def verdict(self, want, got_lines):
@@ -594,7 +622,7 @@ class ProbeResult(unittest.TestCase):
 
 
 @unittest.skipUnless(sys.platform == "darwin" and HAVE_ACCOUNTS, "要 macOS 的 pfctl 和本机的两个账号")
-class PfApply(unittest.TestCase):
+class PfApply(OsGuardedCase):
     """L3 P1-03 故障注入：apply 换上假 pfctl（加载、主规则集、别的锚点、开关、回读都可控），核对不过就写 state=failed；
     规则没变不重新加载（L3 第 3 轮 P1-02）。root 动手前的核对（dt_root_guard.sh）换成桩，按场景放行或不放行。"""
 
@@ -962,7 +990,7 @@ def load_verify():
     return m
 
 
-class Verify(unittest.TestCase):
+class Verify(OsGuardedCase):
     """真机越权测试（ops/dt_pf_verify.py）的判定和探测本身；真正以各账号身份跑要 sudo，在 Mac 上由常浩跑。"""
 
     def setUp(self):
@@ -1851,7 +1879,7 @@ while :; do sleep 0.05; done
         self.assertIn("dt_pf_verify.py", PF.read_text())
 
 
-class InitAsAccount(unittest.TestCase):
+class InitAsAccount(OsGuardedCase):
     """dt_account_init_user.sh：以账号身份经标准输入跑（和 setup 里一样），可重复跑。"""
     MARK = "# umask（测试标记）"
 
@@ -1884,6 +1912,39 @@ class InitAsAccount(unittest.TestCase):
         (home / ".zprofile").write_text("export A=1\n")
         self.assertEqual(self.run_init(home).returncode, 0)
         self.assertTrue((home / ".zprofile").read_text().startswith("export A=1\n"))
+
+
+
+class OsGuardSelfTest(OsGuardedCase):
+    """证明上面的检查真能抓到漏还原。"""
+
+    def test_leaked_os_function_fails_the_test_and_is_restored(self):
+        real = os.geteuid
+
+        class Leaky(OsGuardedCase):
+            def test_leak(self):
+                os.geteuid = lambda: 0
+                self.addCleanup(setattr, os, "geteuid", os.geteuid)   # #400 的写法：登记的「原值」已是假函数
+
+            def test_clean(self):
+                pass
+
+        result = unittest.TestResult()
+        try:
+            unittest.defaultTestLoader.loadTestsFromTestCase(Leaky).run(result)
+            leaked_after = os.geteuid is not real
+        finally:
+            os.geteuid = real                                          # 检查万一失效，也别连累后面的测试
+        self.assertEqual(result.testsRun, 2)
+        self.assertEqual(len(result.failures), 1)
+        self.assertEqual(len(result.errors), 0)
+        failed, text = result.failures[0]
+        self.assertIn("test_leak", str(failed))
+        self.assertIn("os.geteuid", text)
+        self.assertFalse(leaked_after)                                 # 抓到后 os 已被还原
+
+    def test_unchanged_os_passes(self):
+        self.assertEqual(os_leaks(), {})
 
 
 if __name__ == "__main__":
