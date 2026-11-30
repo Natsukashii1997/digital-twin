@@ -1527,9 +1527,26 @@ def cmd_update(host, a):
     return 0
 
 
+def gatekeeper_deps(src_dir):
+    """新副本里 gatekeeper.py 连同它直接、间接导入的同目录脚本（函数里临时导入的也算）。2026-11-30 真机：
+    新版 autoloop_exits 要 gate_github，门卫目录原来没有，只换已有文件就漏了，门卫每 10 秒报错、不领卡。"""
+    out, todo = set(), ["gatekeeper"]
+    while todo:
+        name = todo.pop()
+        path = src_dir / f"{name}.py"
+        if name in out or not path.is_file():
+            continue
+        out.add(name)
+        text = path.read_text(encoding="utf-8", errors="replace")
+        todo += re.findall(r"^\s*from\s+([A-Za-z_]\w*)", text, re.M)
+        for names in re.findall(r"^\s*import\s+([\w ,]+)", text, re.M):
+            todo += [n.split()[0] for n in names.split(",") if n.strip()]
+    return {f"{n}.py" for n in out}
+
+
 def sync_gatekeeper(host, current):
     """门卫脚本跟着新副本换（2026-11-30 真机：update 换了中台副本、凭证库升到第 4 版，门卫还跑 11-24 的旧
-    autoloop_grants，读不了新库，派单确认卡发不出）。门卫目录里有哪些 .py 就换哪些，新副本里缺一个就一个都不换、
+    autoloop_grants，读不了新库，派单确认卡发不出）。门卫目录里已有的 .py 加上门卫依赖链上新增的（gatekeeper_deps）都换，新副本里缺一个就一个都不换、
     停下；有改动且门卫服务装着才重启它。没装门卫就跳过。"""
     gk = gatekeeper_dir()
     if not gk.exists() and not gk.is_symlink():
@@ -1537,7 +1554,7 @@ def sync_gatekeeper(host, current):
         return False
     root_dir(host, gk, make=False)
     src_dir = Path(current["repo"]["dir"]) / "hermes/scripts"
-    names = sorted(p.name for p in gk.iterdir() if p.suffix == ".py")
+    names = sorted({p.name for p in gk.iterdir() if p.suffix == ".py"} | gatekeeper_deps(src_dir))
     missing = [n for n in names if not (src_dir / n).is_file()]
     if missing:
         raise Stop(f"新副本里没有门卫要的 {'、'.join(missing)}：门卫脚本一个都没换，请人工查看")
