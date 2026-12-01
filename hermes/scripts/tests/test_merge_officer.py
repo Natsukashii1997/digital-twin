@@ -77,27 +77,28 @@ class Evaluate(unittest.TestCase):
         self.assertIn("ops/health_check.py", why[0])
 
     def test_repo_specific_sensitive(self):
-        self.assertEqual(mo.evaluate(facts(["hermes/scripts/merge_act.py"], repo="o/digital-twin"), RULES)[:2], ("L3", mo.ASK))
-        self.assertEqual(mo.evaluate(facts(["hermes/scripts/merge_act.py"], repo="o/other"), RULES)[:2], ("L1", mo.MERGE))
+        self.assertEqual(mo.evaluate(facts(["hermes/scripts/custody_ledger.py"], repo="o/digital-twin"), RULES)[:2], ("L3", mo.ASK))
+        self.assertEqual(mo.evaluate(facts(["hermes/scripts/custody_ledger.py"], repo="o/other"), RULES)[:2], ("L1", mo.MERGE))
+        # v4：合并、授权、派单这类路径不再算敏感路径
+        self.assertEqual(mo.evaluate(facts(["hermes/scripts/merge_act.py"], repo="o/digital-twin"), RULES)[:2], ("L1", mo.MERGE))
 
-    def test_digital_twin_sensitive_is_narrowed_not_whole_hermes(self):
-        """#257（常浩 11-20「都按推荐」）：数字分身不再整个 hermes/ 算 L3。留下的是授权、合并、派单、凭据、身份、对外发言、
-        安装相关的，以及合并后不用装机就生效的文件；日报、取数、推送这类脚本按 L1 / L2。"""
+    def test_v4_merge_only_keeps_credential_paths(self):
+        """ADR-016 修订 3（常浩 2026-12-02「开工并放开例外」）：合并只留凭据、密钥相关路径算 L3；授权、合并、派单、
+        执行方设置、项目名册、CI 工作流、保护基线这些按路径的例外全部放开。v2、v3 的整张表见 test_v4_keeps_shared_sensitive_lists。"""
         def tier(path):
             return mo.tier_of("o/digital-twin", [path], RULES)
+        for path in ("ops/self_check.py", "a/b.plist", "src/tokens.css", ".env.local", "x/id.pem", "a/secret_store.py",
+                     "a/credentials.json", "a/password_reset.py", "hermes/scripts/custody_ledger.py"):
+            self.assertEqual(tier(path), "L3", path)
         for path in ("hermes/scripts/merge_officer.py", "hermes/scripts/merge_policy.py", "hermes/scripts/merge_rules.json",
-                     "hermes/scripts/custody_ledger.py", "hermes/scripts/secretary_gate.py", "hermes/scripts/autoloop_grants.py",
+                     "hermes/scripts/autoloop_grants.py",
                      "hermes/scripts/twin_identity.py", "hermes/scripts/twin_state.py", "hermes/scripts/run_worker.py",
                      "hermes/scripts/dispatch.py", "hermes/scripts/ai_access.py", "hermes/scripts/multica_night_tick.py",
                      "hermes/scripts/pdaily_act.py", "hermes/scripts/sidebar_reports.py", "hermes/scripts/tests/_isolation/__init__.py",
                      "hermes/plugins/merge-buttons/__init__.py", "hermes/workspace/HERMES.md", "hermes/baselines/dt-sandbox-github.json",
                      "hermes/skills/merge-officer/SKILL.md", "hermes/skills/workshop/SKILL.md", "hermes/install_hold.txt",
-                     "ai_access.json", "projects.json", "ops/self_check.py", ".github/workflows/ci.yml"):
-            self.assertEqual(tier(path), "L3", path)
-        for path in ("hermes/scripts/pdaily_publish.py", "hermes/scripts/pdaily_facts.py", "hermes/scripts/actions.py",
-                     "hermes/scripts/aihot_hot.py", "hermes/scripts/memdaily_data.py", "hermes/scripts/netwait.py",
-                     "hermes/scripts/tests/test_merge_act.py", "hermes/prompts/pdaily_report.md", "hermes/skills/progress/SKILL.md",
-                     "hermes/samples/x.json"):
+                     "ai_access.json", "projects.json", ".github/workflows/ci.yml",
+                     "hermes/scripts/pdaily_publish.py", "hermes/scripts/actions.py", "hermes/prompts/pdaily_report.md"):
             self.assertNotEqual(tier(path), "L3", path)
 
     def test_hard_problem_beats_ask(self):
@@ -119,19 +120,23 @@ class Evaluate(unittest.TestCase):
         self.assertEqual(mo.evaluate(facts(["docs/a.md"], labels=["needs-info"]), RULES)[1], mo.ASK)
 
     def test_direction_docs_ask_owner(self):
-        """#257：改定方向文档的 PR 仍然问常浩，风险档不因此上调。"""
-        for path in ("PRD.md", "docs/DT-ORC/ARCHITECTURE.md", "docs/DT-ORC/adr/ADR-016.md", "docs/常设授权清单.md"):
-            tier, sug, why = mo.evaluate(facts([path, "src/a.py"]), RULES)
-            self.assertEqual((tier, sug), ("L1", mo.ASK), path)
-            self.assertIn(path, why[0])
-        for path in ("AGENTS.md", "CLAUDE.md", "docs/LESSONS.md", "CURRENT.md", "docs/adr-notes.md", "myglobal/claude/x.md",
-                     "global/claude/CLAUDE.md", "global/codex/AGENTS.md", "工程流程.md"):   # v3（#412）起全局规则、《工程流程》放开
+        """#257 原来改定方向文档问常浩；v4（ADR-016 修订 3，常浩 2026-12-02）起 direction_docs 清空，全部放开。
+        没有这一项的旧规则文件照样不报错。"""
+        self.assertEqual(RULES["direction_docs"], [])
+        for path in ("PRD.md", "docs/DT-ORC/ARCHITECTURE.md", "docs/DT-ORC/adr/ADR-016.md", "docs/常设授权清单.md",
+                     "AGENTS.md", "CLAUDE.md", "docs/LESSONS.md", "CURRENT.md", "docs/adr-notes.md", "myglobal/claude/x.md",
+                     "global/claude/CLAUDE.md", "global/codex/AGENTS.md", "工程流程.md"):
             self.assertEqual(mo.evaluate(facts([path], deleting=[path]), RULES)[1], mo.MERGE, path)
 
-    def test_v3_keeps_shared_sensitive_lists(self):
-        """#412：sensitive、repo_sensitive 不动——执行底座发布边界（autoloop_publish）和托管合并共用这两张表。"""
-        for path in ("ops/health_check.py", "ops/self_check.py", "a/b.plist", "src/tokens.css", "projects.json"):
-            self.assertEqual(mo.tier_of("o/digital-twin", [path], RULES), "L3", path)
+    def test_v4_keeps_shared_sensitive_lists(self):
+        """ADR-016 修订 3：sensitive、repo_sensitive 原样不动——执行底座发布边界（autoloop_publish）和托管合并共用这两张表；
+        合并只读 merge_sensitive、merge_repo_sensitive。"""
+        import autoloop_publish as AP
+        pats = [p.pattern for p in AP.sensitive_patterns("digital-twin")]
+        for must in ("^\\.github/", "^ops/", "token", "^hermes/scripts/(merge_|custody|secretary|autoloop_|twin_|run_worker|dispatch|ai_access|multica_night|pdaily_act|button_probe|sidebar_reports)", "^projects\\.json$"):
+            self.assertIn(must, pats)
+        for rx in RULES["merge_sensitive"] + RULES["merge_repo_sensitive"]["digital-twin"]:
+            self.assertTrue(rx in pats or rx.startswith("^hermes/scripts/custody"), rx)   # 合并那份只是共用表的子集
 
     def decided(self, *files):
         """按 gh 的 files 格式造 PR，走 facts_of，再判例外。"""
@@ -165,9 +170,13 @@ class Evaluate(unittest.TestCase):
         self.assertEqual(mo.exception_reasons(facts(["docs/a.md"]), RULES), [])
         self.assertEqual(mo.exception_reasons(facts(["docs/a.md"], closes=False, draft=True), RULES), [])   # 退回理由不是例外
         why = mo.exception_reasons(facts(["ops/x.sh", "PRD.md"], labels=["needs-info"]), RULES)
-        self.assertEqual([w.split("：")[0].split(" ")[0] for w in why], ["改动敏感路径", "改动定方向文档", "标签"])
+        self.assertEqual([w.split("：")[0].split(" ")[0] for w in why], ["改动敏感路径", "标签"])       # v4：PRD 不再是定方向文档
         old = {k: v for k, v in RULES.items() if k != "direction_docs"}                  # 旧规则文件没有这一项：不报错
         self.assertEqual(mo.exception_reasons(facts(["PRD.md"]), old), [])
+        v3 = dict(RULES, direction_docs=["(^|/)PRD\\.md$"])                              # 规则里写了定方向文档，判定函数照样认
+        self.assertEqual([w.split("：")[0] for w in mo.exception_reasons(facts(["PRD.md"]), v3)], ["改动定方向文档"])
+        legacy = {k: v for k, v in RULES.items() if not k.startswith("merge_")}          # 旧规则文件没有 merge_ 两张表：照旧读 sensitive
+        self.assertEqual(mo.tier_of("o/app", [".github/workflows/ci.yml"], legacy), "L3")
 
     def test_malformed(self):
         self.assertEqual(mo.malformed(facts(["docs/a.md"])), [])
@@ -231,7 +240,7 @@ class Replay(unittest.TestCase):
                 {"repo": "o/app", "pr": "3", "head_sha": A, "source": "live", "outcome": mo.MERGED, "outcome_head": A}]
         fx = {("o/app", "1", A): f1, ("o/app", "2", A): f2}          # 第 3 条没记状态，跳过
         new = json.loads(json.dumps(RULES))
-        new["version"] = "4"
+        new["version"] = "5"
         new["return_when"]["missing_closes"] = False
         before, after, changed = mo.replay(rows, fx, RULES, new)
         self.assertEqual((before["L0"]["live"]["agree"], before["L0"]["live"]["n"]), (1, 2))
@@ -279,7 +288,7 @@ class Cli(unittest.TestCase):
         self.assertEqual((r.returncode, r.stdout), (0, ""), r.stderr)       # 成功不输出
         rows = self.ledger()
         self.assertEqual([(x["pr"], x["tier"], x["suggestion"], x["rules_version"]) for x in rows],
-                         [("1", "L0", mo.MERGE, "3"), ("2", "L3", mo.ASK, "3")])
+                         [("1", "L0", mo.MERGE, "4"), ("2", "L3", mo.ASK, "4")])
         self.assertEqual(self.run_cli("scan").returncode, 0)
         self.assertEqual(len(self.ledger()), 2)                               # 同一个 HEAD 不重复判
         self.prs({"o/app": [pr(1, B), pr(2, A, paths=("ops/x.sh",))]})       # PR 1 又推了提交
@@ -338,13 +347,13 @@ class Cli(unittest.TestCase):
         self.prs({"o/app": [pr(1, A, state="MERGED", body="")]})
         self.run_cli("backfill")
         new = json.loads((HERE.parent / "merge_rules.json").read_text(encoding="utf-8"))
-        new["version"] = "4"
+        new["version"] = "5"
         new["return_when"]["missing_closes"] = False
         p = self.tmp / "v4.json"
         p.write_text(json.dumps(new, ensure_ascii=False), encoding="utf-8")
         r = self.run_cli("replay", "--rules", str(p))
         self.assertEqual(r.returncode, 0, r.stdout)
-        self.assertIn("v3 → v4", r.stdout)
+        self.assertIn("v4 → v5", r.stdout)
         self.assertIn("0/1（0%） | 1/1（100%）", r.stdout)
         self.assertIn("o/app#1（合并）：L0 退回 → L0 建议合并", r.stdout)
         self.assertEqual(len(self.ledger()), 1)                              # 回放只读，不改记录
