@@ -84,6 +84,7 @@ class Classify(unittest.TestCase):
             "门卫规则没装（没有状态文件），工人不开工": "env",
             "本轮被中台取消，改动已提交在本地分支，没有交接": "worker_exit", "提交或交接失败（OSError），没有交接": "worker_exit",
             "这张单的分支不见了": "worker_exit", "被取消": "worker_exit",
+            "本轮被中台取消；交接清单在取消前已写出，这一轮不算交接": "worker_exit",
             "这张单累计用时到了 120 分钟上限，本轮已停，没有交接": "timeout",
         }
         for reason, want in table.items():
