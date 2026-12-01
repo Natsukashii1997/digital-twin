@@ -31,15 +31,15 @@
 
 ## 个人项目
 
-和 `projects.json` 一致，日报第五段「项目进展」也按这个名单逐个写一行。
+和 `projects.json` 一致（2026-11-29 起项目名一律「英文 中文」，旧叫法在名册 aliases 里），日报第五段「项目进展」也按这个名单逐个写一行。
 
 | 名称 | 仓库 |
 |---|---|
-| 牛马之家 | work-desk |
-| 数码世界 | personal-ai-workbench |
-| agent-kit | agent-kit |
-| GitHub 快速中心 | github-center |
-| 数字分身 | digital-twin（Hermes） |
+| NiumaHome 牛马之家 | work-desk |
+| DigiWorld 数码世界 | personal-ai-workbench |
+| Agent Kit 协作底座 | agent-kit |
+| GitHub Tidings 快速中心 | github-center（文件夹与仓库 github-tidings） |
+| DigitalTwin 数字分身 | digital-twin（Hermes） |
 | 知识库 | Obsidian Vault（不在名册里，日报里出现时用这个名字） |
 
 注意：公司里的「数字人 / 销售侧边栏」归 AI协同 或 中台，不要写成「数字分身」。

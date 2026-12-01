@@ -411,7 +411,8 @@ class Readers(Base):
         t = {"remote": "https://github.com/o/r.git", "github": "o/r", "branch": "claude/t-20261118-abcdef",
              "head": "h", "number": 3}
         with mock.patch.dict(os.environ, {"DT_GH": str(root / "nope")}), mock.patch.object(GG, "home", return_value=home), \
-                mock.patch.object(GG, "GH", str(gh)), mock.patch.object(GG, "TRUSTED_UIDS", (0, os.geteuid())):
+                mock.patch.object(GG, "GH", str(gh)), mock.patch.object(GG, "TRUSTED_UIDS", (0, os.geteuid())), \
+                mock.patch.object(GG, "SWITCH", str(root / "no-switch.json")):   # 不读真机开关（11-30 上线后真机有了）
             for reader in (E.read_pr, E.read_merge):
                 with self.subTest(reader=reader.__name__), self.assertRaises(E.Unreachable) as c:
                     reader(t, {}, None)

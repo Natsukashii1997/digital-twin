@@ -142,6 +142,14 @@ def daemons():
     return env_path("DT_GATE_DAEMONS", "/Library/LaunchDaemons")
 
 
+def gatekeeper_dir():
+    """门卫脚本的 root 副本（ops/dt_gatekeeper.sh 写死的 GATE_DIR），门卫服务只跑这里的脚本。"""
+    return env_path("DT_GATE_GATEKEEPER", "/Library/Application Support/DigitalTwin/gatekeeper")
+
+
+GATEKEEPER_LABEL = "cn.digital-twin.gate.gatekeeper"
+
+
 def gate_account():
     return os.environ.get("DT_GATE_ACCOUNT") or "dt-gate"
 
@@ -943,7 +951,12 @@ def listened_by(host, port_no, uid):
     return bool(uids) and all(u == uid for u in uids)
 
 
-def wait_health(host, url, commit, uid, seconds=60):
+# 中台从 launchd 拉起到开始接受连接要几十秒（2026-11-30 真机：旧版 abc8d41 用了 29 秒，新版 a270604 在 60 秒内没起来，
+# update 被判失败退回）：等足 5 分钟，起不来再退回。
+HUB_START_SECONDS = 300
+
+
+def wait_health(host, url, commit, uid, seconds=HUB_START_SECONDS):
     last = ""
     p = urllib.parse.urlsplit(url).port
     for _ in range(int(seconds * 2)):
@@ -1500,12 +1513,71 @@ def cmd_update(host, a):
         say(f"新副本没起来（{e}），退回上一份副本")
         old = read_json(prev)
         close_switch_unless_boundary(old, "退回到")
+        if "publisher" in which_list and not has_watch(old):
+            # 上一份副本的受信发布没有 watch：装上只会每 30 秒报错重起（2026-11-30 真机），卸掉，换回有 watch 的副本时再装
+            remove_daemon(host, "publisher")
+            which_list = [w for w in which_list if w != "publisher"]
+            say("  受信发布常驻已卸掉：上一份副本的受信发布没有 watch")
         _install_all(host, old, s, which_list)
         write_json(gate_root() / "current.json", old)
         raise Stop(f"新副本没起来，已退回上一份（引擎 {old['engine']['commit'][:12]}、本仓库 {old['repo']['commit'][:12]}）")
     for which in which_list:
         say(f"{LABEL[which]} 换到新副本并重启了")
+    sync_gatekeeper(host, current)
     return 0
+
+
+def gatekeeper_deps(src_dir):
+    """新副本里 gatekeeper.py 连同它直接、间接导入的同目录脚本（函数里临时导入的也算）。2026-11-30 真机：
+    新版 autoloop_exits 要 gate_github，门卫目录原来没有，只换已有文件就漏了，门卫每 10 秒报错、不领卡。"""
+    out, todo = set(), ["gatekeeper"]
+    while todo:
+        name = todo.pop()
+        path = src_dir / f"{name}.py"
+        if name in out or not path.is_file():
+            continue
+        out.add(name)
+        text = path.read_text(encoding="utf-8", errors="replace")
+        todo += re.findall(r"^\s*from\s+([A-Za-z_]\w*)", text, re.M)
+        for names in re.findall(r"^\s*import\s+([\w ,]+)", text, re.M):
+            todo += [n.split()[0] for n in names.split(",") if n.strip()]
+    return {f"{n}.py" for n in out}
+
+
+def sync_gatekeeper(host, current):
+    """门卫脚本跟着新副本换（2026-11-30 真机：update 换了中台副本、凭证库升到第 4 版，门卫还跑 11-24 的旧
+    autoloop_grants，读不了新库，派单确认卡发不出）。门卫目录里已有的 .py 加上门卫依赖链上新增的（gatekeeper_deps）都换，新副本里缺一个就一个都不换、
+    停下；有改动且门卫服务装着才重启它。没装门卫就跳过。"""
+    gk = gatekeeper_dir()
+    if not gk.exists() and not gk.is_symlink():
+        say("门卫没装，跳过门卫脚本")
+        return False
+    root_dir(host, gk, make=False)
+    src_dir = Path(current["repo"]["dir"]) / "hermes/scripts"
+    names = sorted({p.name for p in gk.iterdir() if p.suffix == ".py"} | gatekeeper_deps(src_dir))
+    missing = [n for n in names if not (src_dir / n).is_file()]
+    if missing:
+        raise Stop(f"新副本里没有门卫要的 {'、'.join(missing)}：门卫脚本一个都没换，请人工查看")
+    changed = []
+    for n in names:
+        data = (src_dir / n).read_bytes()
+        try:
+            same = (gk / n).read_bytes() == data
+        except OSError:
+            same = False
+        if not same:
+            write_root_file(gk / n, data, 0o644)
+            changed.append(n)
+    if not changed:
+        say(f"门卫脚本已和新副本一致（{len(names)} 个），不用重启")
+        return False
+    say(f"门卫脚本换成新副本的：{'、'.join(changed)}")
+    if os.path.lexists(daemons() / f"{GATEKEEPER_LABEL}.plist"):
+        code, out = host.launchctl("kickstart", "-k", f"system/{GATEKEEPER_LABEL}")
+        if code != 0:
+            raise Stop(f"门卫脚本换好了，但重启门卫没成（{str(out)[:200]}）：请人工 sudo launchctl kickstart -k system/{GATEKEEPER_LABEL}")
+        say("门卫已重启")
+    return True
 
 
 def as_gate_tool(host, current, tool, args, timeout=3600):
@@ -1552,6 +1624,15 @@ def has_boundary(copy):
     pub = Path(copy["repo"]["dir"]) / "hermes/scripts/autoloop_publish.py"
     try:
         return pub.is_file() and bool(BOUNDARY_MARK.search(pub.read_text(encoding="utf-8")))
+    except (OSError, UnicodeDecodeError):
+        return False
+
+
+def has_watch(copy):
+    """这份副本的受信发布有没有 watch（常驻自动发布，cn.digital-twin.gate.publisher 跑的就是它）。"""
+    pub = Path(copy["repo"]["dir"]) / "hermes/scripts/autoloop_publish.py"
+    try:
+        return pub.is_file() and "def watch_once(" in pub.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError):
         return False
 
