@@ -52,10 +52,15 @@ def missing(text):
     return [f for f in FIELDS if f not in got]
 
 
+# 看不见、不占位的字符：除了格式字符（Cf）和组合符号（Mn、Me，含变体选择符、组合字素连接符），
+# 还有几个归为普通字母却显示成空白的填充字（韩文、高棉文），它们看着像空格，换成空格。换行、制表这些控制字符（Cc）不动，按行匹配要用。
+_FILLERS = {0x115F, 0x1160, 0x3164, 0xFFA0, 0x17B4, 0x17B5}
+
+
 def _plain(s):
-    """比对前先归一：全角 / 兼容字符折成普通写法（NFKC），去掉零宽等看不见的格式字符（#405 第 4 轮 P2-01）。"""
+    """比对前先归一：全角 / 兼容字符折成普通写法（NFKC），去掉看不见的字符（#405 第 4、5 轮 P2-01）。"""
     s = unicodedata.normalize("NFKC", s or "")
-    return "".join(c for c in s if unicodedata.category(c) != "Cf")
+    return "".join(" " if ord(c) in _FILLERS else c for c in s if unicodedata.category(c) not in ("Cf", "Mn", "Me"))
 
 
 def leaks(text):
@@ -74,6 +79,9 @@ WHO = {"claude": "claude", "claude code": "claude", "codex": "codex",
        "跟随默认执行方": None, "车间默认执行方": None, "按派单参数里的执行方": None, "claude 或 codex": None}
 WHO_FORMS = "Claude、Claude Code、Codex、跟随默认执行方、车间默认执行方、按派单参数里的执行方、Claude 或 Codex"
 _NOTE = re.compile(r"\s*[（(]([^（）()]*)[）)]\s*$")   # 结尾可以带一段括号说明，比如「Claude（常浩点名）」
+# 括号说明只许写中文、数字、空格和常见标点（#405 第 5 轮 P2-01）：里面有任何字母（拉丁、希腊、西里尔……）
+# 或 Markdown 符号都不认，不再猜括号里是不是换了个写法提执行方。判的是 NFKC 之后的样子（全角标点已成半角）。
+_NOTE_OK = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff0-9 、。“”‘’《》〈〉「」『』【】—·,.:;!?'\"/-]*")
 
 
 def who_of(value):
@@ -81,8 +89,8 @@ def who_of(value):
     v = _plain(value).strip().rstrip("。.；;，, ")   # 归一后全角句号、括号也成了半角
     note = _NOTE.search(v)
     if note:
-        if any(k in note.group(1).casefold() for k in ("claude", "codex")):
-            return False, None                      # 括号里又提执行方：说法不唯一
+        if not _NOTE_OK.fullmatch(note.group(1)):
+            return False, None                      # 括号里有字母或格式符号：可能又提了执行方，说法不唯一
         v = v[:note.start()]
     key = " ".join(v.casefold().split())
     return (True, WHO[key]) if key in WHO else (False, None)
@@ -98,7 +106,7 @@ def mismatch(text, executor):
     known, who = who_of(value)
     if not known:
         shown = value if len(value) <= 30 else value[:30] + "…"
-        return f"任务说明的交给谁只能写 {WHO_FORMS} 之一（后面可以加括号说明，括号里不再写执行方），现在是「{shown}」"
+        return f"任务说明的交给谁只能写 {WHO_FORMS} 之一（后面可以加一段括号说明，括号里只写中文、数字和标点），现在是「{shown}」"
     if who and who != executor:
         return f"任务说明写交给 {_WORKERS[who]}，实际要派给 {_WORKERS[executor]}"
     return None

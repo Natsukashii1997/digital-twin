@@ -77,7 +77,9 @@ class Leaks(unittest.TestCase):
 
     def test_sensitivity_marker_with_list_or_bold_prefix(self):
         for line in ("- sensitivity: 受限", "**sensitivity**: restricted", "> sensitivity：受限", "sensitivity: 受限",
-                     "ｓｅｎｓｉｔｉｖｉｔｙ: 受限", "见 Ｏｂｓｉｄｉａｎ Ｖａｕｌｔ/a.md", "见 Obsidian\u200b Vault/a.md"):   # 第 4 轮：全角、零宽
+                     "ｓｅｎｓｉｔｉｖｉｔｙ: 受限", "见 Ｏｂｓｉｄｉａｎ Ｖａｕｌｔ/a.md", "见 Obsidian\u200b Vault/a.md",   # 第 4 轮：全角、零宽
+                     "sensi\ufe0ftivity: 受限", "见 Obsidian\ufe0f Vault/a.md", "见 Obsidian\u3164Vault/a.md",          # 第 5 轮：变体选择符、韩文填充字
+                     "sensi\u034ftivity: 受限"):
             with self.subTest(line):
                 self.assertEqual(len(B.leaks(FULL + "\n" + line)), 1)
 
@@ -99,7 +101,9 @@ class Leaks(unittest.TestCase):
               ("跟随默认执行方", None), ("车间默认执行方。", None), ("按派单参数里的执行方", None), ("Claude（常浩点名）", "claude"),
               ("Codex (日报推荐)", "codex"), ("Claude。", "claude"),
               # 第 4 轮：全角写的固定写法、全角括号里的普通说明照样认
-              ("Ｃｌａｕｄｅ", "claude"), ("Ｃｏｄｅｘ（常浩点名）", "codex"), ("Claude（PR 405 返修）", "claude"))
+              ("Ｃｌａｕｄｅ", "claude"), ("Ｃｏｄｅｘ（常浩点名）", "codex"),
+              # 第 5 轮：括号说明只许中文、数字、空格、常见标点；NFKC 兼容写法的固定写法本身照认（同一个名字，见 task-brief.md 第 2 节）
+              ("Claude（11-27 私聊，常浩说的）", "claude"), ("Codex（日报 ② 推荐）", "codex"), ("Ⓒⓛⓐⓤⓓⓔ", "claude"))
         for who, want in ok:
             with self.subTest(who=who):
                 self.assertEqual(B.who_of(who), (True, want))
@@ -107,7 +111,10 @@ class Leaks(unittest.TestCase):
                "Claude 或 Codex 都不行", "Claude / Codex 不确定", "Claude 和 Codex，先后顺序随便", "非常适合 Claude",
                "Claude（不是 Codex）", "随便", "Claude Codex", "Claude？",
                # 第 4 轮：括号里的执行方用全角大写、全角小写、半全角混写、夹零宽字符
-               "Claude（ＣＯＤＥＸ）", "Claude（ｃｏｄｅｘ）", "Claude（Ｃodｅx）", "Claude (Co\u200bdex)", "Codex（ｃｌａｕｄｅ 也行）")
+               "Claude（ＣＯＤＥＸ）", "Claude（ｃｏｄｅｘ）", "Claude（Ｃodｅx）", "Claude (Co\u200bdex)", "Codex（ｃｌａｕｄｅ 也行）",
+               # 第 5 轮：变体选择符、组合字素连接符、韩文填充字、Markdown 符号、西里尔形近字；括号里有任何字母都不认
+               "Claude（Co\ufe0fdex）", "Claude（Co\u034fdex）", "Claude（C\u3164odex）", "Claude（Co**dex**）", "Claude（C\u043edex）",
+               "Claude（PR 405 返修）", "Clau\u3164de")
         for who in bad:
             with self.subTest(who=who):
                 self.assertEqual(B.who_of(who), (False, None))
@@ -164,12 +171,18 @@ class DispatchNew(DispatchBase):
         mark, release = self.root / "checked", self.root / "release"
         p = self.spawn("new", "--project", "fixture", "--tool", "claude", "--mode", "read", "--task-file", str(self.task),
                        H_PRELOCK_MARK=mark, H_PRELOCK_RELEASE=release)   # 读完、核完，拿派单锁之前留记号、等放行
-        deadline = time.monotonic() + 60
-        while not mark.exists():                     # 按握手排先后，不靠睡眠（12-01 全量在负载高时，睡 1 秒不够读完）
-            self.assertLess(time.monotonic(), deadline, "派单进程一直没走到拿锁之前")
-            time.sleep(0.01)
-        self.task.write_text("目标：被换掉的内容\n", encoding="utf-8")   # 这时已经核完：把源文件换掉
-        release.touch()
+        try:
+            deadline = time.monotonic() + 60
+            while not mark.exists():                 # 按握手排先后，不靠睡眠（12-01 全量在负载高时，睡 1 秒不够读完）
+                self.assertIsNone(p.poll(), "派单进程没走到拿锁之前就退出了")
+                self.assertLess(time.monotonic(), deadline, "派单进程一直没走到拿锁之前")
+                time.sleep(0.01)
+            self.task.write_text("目标：被换掉的内容\n", encoding="utf-8")   # 这时已经核完：把源文件换掉
+        finally:
+            release.touch()                          # 失败了也放行，不留一个永远等着的子进程（#405 第 5 轮 P3-01）
+            if p.poll() is None and not mark.exists():
+                p.terminate()
+                p.wait(10)
         code, out = self.result(p)
         self.assertEqual(code, 0, out)
         saved = self.ledger / out["order"]["no"] / "task.md"
