@@ -71,40 +71,75 @@ class Classify(unittest.TestCase):
                 self.assertTrue(got["evidence"] and all(e["text"] for e in got["evidence"]))
                 self.assertIn(ft.HOW[want].split("（")[0], got["how"])
 
-    def test_real_upstream_reasons(self):
-        """DT463-P2-01：dt_worktree 里真实的拒绝原文逐条对表；凭证和范围对不上的一律是授权不足，不落到可续接的工人退出。"""
-        table = {
-            "凭证状态不对": "auth", "凭证的有效期读不懂": "auth", "凭证的执行方、仓库或规则对不上": "auth",
-            "任务单的五要素和凭证记的范围对不上": "auth", "任务单的仓库或执行方对不上": "auth",
-            "续接时范围、仓库或执行方和第一轮不一样": "auth", "凭证不允许改文件": "auth", "第 3 代已作废": "auth",
-            "代次不对（凭证现在是第 4 代，这一轮是第 3 代）": "auth", "第 2 代比这张单上次跑的旧": "auth",
-            "凭证镜像里没有这张单": "auth", "任务已完成": "auth", "凭证镜像格式不对": "auth",
-            "派单事件的单号或代次不对": "env", "读不到任务单": "env", "任务单格式不对": "env",
-            "第 2 代没记下起点，接不上（旧版启动脚本跑过换代）": "env", "这一轮没有派单事件": "env",
-            "门卫规则没装（没有状态文件），工人不开工": "env",
-            "本轮被中台取消，改动已提交在本地分支，没有交接": "worker_exit", "提交或交接失败（OSError），没有交接": "worker_exit",
-            "这张单的分支不见了": "worker_exit", "被取消": "worker_exit",
-            "本轮被中台取消；交接清单在取消前已写出，这一轮不算交接": "worker_exit",
-            "这张单累计用时到了 120 分钟上限，本轮已停，没有交接": "timeout",
-        }
-        for reason, want in table.items():
-            with self.subTest(reason=reason):
-                self.assertEqual(ft.classify(stopped(reason), AT)["kind"], want)
+    # dt_worktree.py 里全部原因原话（占位符换成 X）→ 预期（类别, 换掉处理办法的那句）。DT463-P2-01：不只认得出，还要分对
+    UPSTREAM = {
+        "CLI 的进程没清干净，本轮没提交、没交接": ("worker_exit", None),
+        "X，工人不开工": ("env", None),
+        "不认识的事件类型 X": ("auth", "INTEGRITY"),
+        "事件对象不是任务单号": ("auth", "INTEGRITY"),
+        "五要素原文里有分隔标记，放不进提示词": ("auth", None),
+        "代次不对（凭证现在是第 X 代，这一轮是第 X 代）": ("auth", None),
+        "代次边界不在本单分支上（不是从基线长出来的，或不是分支头的祖先）": ("env", "STATE"),
+        "代次边界的提交不在本单的仓库里": ("env", "STATE"),
+        "任务单格式不对": ("env", None),
+        "任务单的五要素和凭证记的范围对不上": ("auth", None),
+        "任务单的仓库或执行方对不上": ("auth", None),
+        "凭证不允许改文件": ("auth", None),
+        "凭证已过期": ("auth", None),
+        "凭证的执行方、仓库或规则对不上": ("auth", None),
+        "凭证的有效期读不懂": ("auth", None),
+        "凭证镜像格式不对": ("env", None),
+        "凭证镜像里没有这张单": ("auth", None),
+        "凭证镜像里的代次边界不合格式": ("env", None),
+        "工作目录不在本单分支上": ("env", "STATE"),
+        "提交或交接失败（X），没有交接": ("worker_exit", None),
+        "本轮被中台取消，X没有交接": ("worker_exit", None),
+        "本轮被中台取消；交接清单在取消前已写出，这一轮不算交接": ("worker_exit", None),
+        "没有派单记录，回答或复查接不上": ("env", "STATE"),
+        "派单事件的内容读不懂": ("auth", "INTEGRITY"),
+        "派单事件的单号或代次不对": ("auth", "INTEGRITY"),
+        "派单目录不对（应在 X/<仓库>）": ("env", "STATE"),
+        "第 X 代已作废": ("auth", None),
+        "第 X 代比这张单上次跑的旧": ("auth", None),
+        "第 X 代没记下起点，接不上（旧版启动脚本跑过换代）": ("env", "STATE"),
+        "第一轮却已有同名分支或工作目录": ("env", "STATE"),
+        "续接时范围、仓库或执行方和第一轮不一样": ("auth", None),
+        "认不出提示词的位置，五要素放不进去": ("env", None),
+        "读不到X": ("env", None),
+        "读不到任务单": ("env", None),
+        "这一轮有不是派单网关发来的事件": ("auth", "INTEGRITY"),
+        "这一轮没有派单事件": ("auth", "INTEGRITY"),
+        "这一轮的事件不属于同一张任务单": ("auth", "INTEGRITY"),
+        "这张单的分支不见了": ("env", "STATE"),
+        "这张单累计已跑 X 分钟，到了 X 分钟上限": ("timeout", None),
+        "这张单累计用时到了 X 分钟上限，本轮已停，X没有交接": ("timeout", None),
+        "这张单记下的工作目录或分支对不上": ("env", "STATE"),
+    }
 
-    def test_every_upstream_reason_is_recognized(self):
-        """从 ops/dt_worktree.py 源码抽出全部 Refused / after_run / check_grant 的原因原文，每条都要认得出：
-        那边加了新原因而这里没跟上，就红。f-string 取最长的一段字面文字。"""
+    def test_every_upstream_reason_classified_as_expected(self):
+        """从 ops/dt_worktree.py 源码抽出全部 Refused / after_run / check_grant 的原因原文，和上表一一对上（多了少了都红），
+        逐条断言类别和处理办法：事件来源和身份对不上、工作目录和分支对不上的都不给续接建议。"""
         src = (REPO / "ops/dt_worktree.py").read_text(encoding="utf-8")
         found = re.findall(r'Refused\(f?"([^"]+)"', src) + re.findall(r'return "(?:stopped|cancelled)", f?"([^"]+)"', src)
         grant = src[src.index("def check_grant"):]
         found += re.findall(r'return f?"([^"]+)"', grant[:grant.index("\ndef ", 1)])
-        self.assertGreater(len(found), 30)
-        for text in found:
-            if text.startswith("{e.reason}"):   # 交接前重核没过：前半句就是上面某条 Refused 的原因，按那条认
-                continue
-            filled = re.sub(r"\{[^}]*\}", "X", text)
-            with self.subTest(text=text):
-                self.assertIsNotNone(ft.reason_kind(filled), f"认不出：{text}")
+        filled = {re.sub(r"\{[^}]*\}", "X", t) for t in found} - {"X，X没有交接"}   # 交接前重核：前半句是上面某条原因
+        self.assertEqual(filled, set(self.UPSTREAM))
+        for reason, (kind, how) in self.UPSTREAM.items():
+            with self.subTest(reason=reason):
+                got = ft.classify(stopped(reason), AT)
+                self.assertEqual(got["kind"], kind)
+                if how:
+                    self.assertEqual(got["how"], getattr(ft, how))
+                    self.assertNotIn("续接命令由常浩", got["how"])
+                else:
+                    self.assertTrue(got["how"].startswith(ft.HOW[kind].split("（")[0]))
+
+    def test_grant_rejections_outside_dt_worktree(self):
+        """check_grant 用字典取的几句（不在 return 里）和交接前重核的包装句。"""
+        for reason in ("凭证状态不对", "凭证已冻结", "凭证已撤销", "任务已完成", "凭证已过期，改动已提交在本地分支，没有交接"):
+            with self.subTest(reason=reason):
+                self.assertEqual(ft.classify(stopped(reason), AT)["kind"], "auth")
 
     def test_unrecognized_reason_is_not_resumable(self):
         got = ft.classify(stopped("某种以后才加的新原因"), AT)
@@ -218,6 +253,12 @@ class Diagnose(unittest.TestCase):
         (self.dir / "merge").mkdir()
         self.merge_lines([self.intent("m-7", 7)])
         (self.dir / "pf.status").write_text("state=ok enabled=yes users=dt-worker boot=111\n", encoding="utf-8")
+        roster = {"projects": [{"id": p, "github": f"Natsukashii1997/{p}", "category": "活跃", "path": f"/x/{p}"}
+                               for p in ("digital-twin", "my-skills")]}
+        (self.dir / "projects.json").write_text(json.dumps(roster), encoding="utf-8")
+        self.roster = mock.patch.object(ft.openloop.progress_data, "ROSTER", self.dir / "projects.json")
+        self.roster.start()
+        self.addCleanup(self.roster.stop)
         self.env = mock.patch.dict(os.environ, {"DT_OPENLOOP_DIR": str(self.dir / "openloop"), "DT_MERGE_DIR": str(self.dir / "merge"),
                                                 "DT_PF_STATUS": str(self.dir / "pf.status"), "DT_BOOT_TIME": "111",
                                                 "DT_NETWAIT_LOG": str(self.dir / "netwait.jsonl")})
@@ -233,7 +274,7 @@ class Diagnose(unittest.TestCase):
                                                                   ensure_ascii=False), encoding="utf-8")
 
     @staticmethod
-    def intent(id_, pr, repo="digital-twin"):
+    def intent(id_, pr, repo="Natsukashii1997/digital-twin"):
         return json.dumps({"schema": "dt-merge-auto/1", "at": AT, "event": "intent", "id": id_, "repo": repo, "pr": pr, "head": "abc"})
 
     def merge_lines(self, lines):
@@ -251,7 +292,7 @@ class Diagnose(unittest.TestCase):
 
     def test_unsettled_merge_without_ledger_row_and_no_duplicates(self):
         """PR 已合并或关闭、账本里没这一行，照样单出一条；同一个 PR 几条记录并成一条；多个都要出。"""
-        self.merge_lines([self.intent("m-7", 7), self.intent("m-9a", 9), self.intent("m-9b", 9), self.intent("m-11", 11, "my-skills")])
+        self.merge_lines([self.intent("m-7", 7), self.intent("m-9a", 9), self.intent("m-9b", 9), self.intent("m-11", 11, "Natsukashii1997/my-skills")])
         r = ft.diagnose(now=NOW)
         k = self.kinds(r)
         self.assertEqual([k[i] for i in ("pr:digital-twin#7", "pr:digital-twin#9", "pr:my-skills#11")], ["unknown_result"] * 3)
@@ -276,6 +317,62 @@ class Diagnose(unittest.TestCase):
                 self.assertTrue(test_fail["how"].startswith("合并账本不完整"))      # PR 的恢复建议先停
                 mm = next(x for x in r["items"] if x["kind"] == "mismatch")
                 self.assertFalse(mm["how"].startswith("合并账本不完整"))
+
+    def test_semantic_bad_records_are_not_ok(self):
+        """DT463-P1-01 第 2 轮：语法对、内容坏的记录（merge_policy.merges 会静默跳过）也不算完整。"""
+        cases = {
+            "要合记录缺 id": json.dumps({"event": "intent", "repo": "Natsukashii1997/digital-twin", "pr": "8", "head": "a"}),
+            "要合记录缺仓库": json.dumps({"event": "intent", "id": "m-8", "pr": "8", "head": "a"}),
+            "要合记录缺 PR": json.dumps({"event": "intent", "id": "m-8", "repo": "Natsukashii1997/digital-twin", "head": "a"}),
+            "结果找不到要合": json.dumps({"event": "merged", "id": "m-nope"}),
+            "结果缺 id": json.dumps({"event": "unsure"}),
+            "认不得的事件": json.dumps({"event": "merge_maybe", "id": "m-7"}),
+        }
+        for name, line in cases.items():
+            with self.subTest(name=name):
+                self.merge_lines([self.intent("m-7", 7), line])
+                r = ft.diagnose(now=NOW)
+                self.assertNotEqual(r["merge_ledger"], "ok")
+                self.assertEqual(r["items"][0]["id"], "merge-ledger")
+
+    def test_merge_events_match_writers(self):
+        """认得的事件就是 merge_policy.py、merge_act.py 会写的全部（那边加了新事件，这里要跟着加）。"""
+        written = set()
+        for f in ("merge_policy.py", "merge_act.py"):
+            written |= set(re.findall(r'"event": "([a-z_]+)"', (SCRIPTS / f).read_text(encoding="utf-8")))
+        self.assertEqual(written, set(ft.MERGE_EVENTS))
+
+    def test_real_repo_names_map_to_ledger_ids(self):
+        """DT463-P1-02 第 2 轮：合并账本写完整仓库名，账本 PR 编号用短名；按名册对上，默认巡检、--id、已在故障里的行都不重复。"""
+        self.write_ledger([row("pr:digital-twin#7", state="等你", source="pr"),
+                           row("pr:digital-twin#8", evidence="检查失败：test", source="pr")], [])
+        self.merge_lines([self.intent("m-7", 7), self.intent("m-8", 8)])
+        r = ft.diagnose(now=NOW)
+        self.assertEqual(self.kinds(r), {"pr:digital-twin#7": "unknown_result", "pr:digital-twin#8": "unknown_result"})
+        self.assertEqual(len(r["items"]), 2)
+        self.assertEqual(self.kinds(ft.diagnose(["pr:digital-twin#7"], now=NOW)), {"pr:digital-twin#7": "unknown_result"})
+
+    def test_other_owner_same_name_not_merged_in(self):
+        """别的账号下的同名仓库不并到名册里的那个：按完整仓库名单出一条。"""
+        self.merge_lines([self.intent("m-x", 7, "someone/digital-twin")])
+        r = ft.diagnose(now=NOW)
+        self.assertNotIn("pr:digital-twin#7", self.kinds(r))                      # 等你、没到点：没被别人的记录拉进来
+        self.assertEqual(self.kinds(r)["pr:someone/digital-twin#7"], "unknown_result")
+        self.assertEqual(self.kinds(ft.diagnose(["pr:digital-twin#7"], now=NOW)), {"pr:digital-twin#7": "none"})
+
+    def test_roster_unreadable_holds(self):
+        os.remove(self.dir / "projects.json")
+        r = ft.diagnose(now=NOW)
+        self.assertIn("名册读不了", r["merge_ledger"])
+        self.assertEqual(r["items"][0]["id"], "merge-ledger")
+
+    def test_hold_with_known_pending_and_targeted(self):
+        """坏行 + 已知的结果不明 + 定向诊断：合并账本那条照出，这个 PR 的建议也带「先核」。"""
+        self.merge_lines([self.intent("m-7", 7), "{bad"])
+        r = ft.diagnose(["pr:digital-twin#7"], now=NOW)
+        self.assertEqual([x["id"] for x in r["items"]], ["merge-ledger", "pr:digital-twin#7"])
+        self.assertTrue(r["items"][1]["how"].startswith("合并账本不完整"))
+        self.assertEqual(r["items"][1]["kind"], "unknown_result")
 
     def test_merge_ledger_unreadable(self):
         with mock.patch.object(ft.merge_policy, "lines", side_effect=PermissionError("x")):

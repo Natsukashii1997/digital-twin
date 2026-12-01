@@ -72,28 +72,52 @@ HOW = {
 UNRECOGNIZED = "停下的原因没认出来：不准备续接，把原话交常浩看，等他定"
 CARRIED = "这一行沿用 {} 那次的数据，这次没取到新的：先现查真实状态再判"
 MERGE_HOLD = "合并账本不完整（{}），先 gh pr view 核这个 PR 合过没有，再按下面办："
-# 「停下了」的原因怎么归类，按顺序先命中的算（ops/dt_worktree.py 的 Refused、after_run，和 check_grant / autoloop_grants.check_row
-# 的拒绝原因）。测试从 dt_worktree.py 源码里把这些原因全抽出来，每条都要认得出；那边加了新原因，这里要跟着加
+# 「停下了」的原因怎么归类，按顺序先命中的算（ops/dt_worktree.py 的 Refused、after_run 和 check_grant，同 autoloop_grants.check_row）。
+# 第三项是换掉这一类处理办法的那句：事件来源或身份对不上、工作目录和分支对不上，都不给续接建议。
+# 测试从 dt_worktree.py 源码把全部原因抽出来，逐条对预期分类；那边加了新原因，这里和测试的表都要跟着加
+INTEGRITY = ("派单事件的来源或身份对不上：不准备续接，先查这一轮的事件是谁发的（autoloop_readonly.py fetch 看事件来源），"
+             "按拍板请求把原话交常浩定")
+STATE = ("工作目录、分支或代次边界和记录对不上：不准备续接，请常浩在电脑上只读核对 dt-worker 里这张单的工作目录和分支，"
+         "把原话交他定")
 REASONS = (
-    # 先放会和后面撞词的：派单事件本身的问题是环境，不是凭证代次
-    ("派单事件的单号或代次不对", "env"),
-    ("凭证", "auth"), ("已作废", "auth"), ("代次不对", "auth"), ("比这张单上次跑的旧", "auth"), ("任务已完成", "auth"),
-    ("和凭证记的范围对不上", "auth"), ("任务单的仓库或执行方对不上", "auth"), ("续接时范围、仓库或执行方和第一轮不一样", "auth"),
-    ("分钟上限", "timeout"),
-    ("门卫规则", "env"), ("工人不开工", "env"), ("读不到", "env"), ("格式不对", "env"), ("不合格式", "env"), ("派单目录不对", "env"),
-    ("准备工作目录失败", "env"), ("提示词", "env"), ("派单事件", "env"), ("这一轮没有派单事件", "env"), ("这一轮的事件不属于同一张任务单", "env"), ("这一轮有不是派单网关发来的事件", "env"), ("事件对象不是任务单号", "env"),
-    ("不认识的事件类型", "env"), ("没有派单记录", "env"), ("没记下起点", "env"), ("取不到", "env"),
-    ("进程没清干净", "worker_exit"), ("被中台取消", "worker_exit"), ("被取消", "worker_exit"), ("提交或交接失败", "worker_exit"),
-    ("分支不见了", "worker_exit"), ("工作目录", "worker_exit"), ("代次边界", "worker_exit"),
+    # 派单事件本身不可信或对不上：按授权不足停下，不续接
+    ("派单事件的单号或代次不对", "auth", INTEGRITY), ("派单事件的内容读不懂", "auth", INTEGRITY),
+    ("这一轮有不是派单网关发来的事件", "auth", INTEGRITY), ("这一轮的事件不属于同一张任务单", "auth", INTEGRITY),
+    ("事件对象不是任务单号", "auth", INTEGRITY), ("不认识的事件类型", "auth", INTEGRITY), ("这一轮没有派单事件", "auth", INTEGRITY),
+    # dt-gate 写的文件读不了、格式坏了：环境
+    ("凭证镜像格式不对", "env", None), ("不合格式", "env", None),
+    ("凭证", "auth", None), ("已作废", "auth", None), ("代次不对", "auth", None), ("比这张单上次跑的旧", "auth", None),
+    ("任务已完成", "auth", None), ("和凭证记的范围对不上", "auth", None), ("任务单的仓库或执行方对不上", "auth", None),
+    ("续接时范围、仓库或执行方和第一轮不一样", "auth", None), ("五要素原文里有分隔标记", "auth", None),
+    ("分钟上限", "timeout", None),
+    # 工作目录、分支、代次边界和记录对不上：准入拒绝，不是工人退出
+    ("工作目录或分支对不上", "env", STATE), ("同名分支或工作目录", "env", STATE), ("工作目录不在本单分支上", "env", STATE),
+    ("分支不见了", "env", STATE), ("代次边界", "env", STATE), ("没记下起点", "env", STATE), ("没有派单记录", "env", STATE),
+    ("派单目录不对", "env", STATE),
+    ("门卫规则", "env", None), ("工人不开工", "env", None), ("读不到", "env", None), ("格式不对", "env", None),
+    ("准备工作目录失败", "env", None), ("认不出提示词的位置", "env", None), ("取不到", "env", None),
+    # 真正的工人中途退出
+    ("进程没清干净", "worker_exit", None), ("被中台取消", "worker_exit", None), ("被取消", "worker_exit", None),
+    ("提交或交接失败", "worker_exit", None),
 )
+# 合并账本里认得的事件（merge_policy.py、merge_act.py 写的全部；测试按源码核），和各自少不了的字段
+MERGE_EVENTS = {"intent": ("id", "repo", "pr"), "started": ("id",), "merged": ("id",), "failed": ("id",), "unsure": ("id",),
+                "merged_unknown": ("id",), "not_merged": ("id",), "bypass": ("repo", "pr"), "revert_intent": ("id",),
+                "revert_opened": ("id",), "revert_checked": ("id",), "revert_unsure": ("id",), "revert_quiet": ("id",)}
+MERGE_NEEDS_INTENT = ("started", "merged", "failed", "unsure", "merged_unknown", "not_merged")
+
+
+def reason_rule(reason):
+    """「停下了」的原因归哪一类、要不要换掉处理办法：(类, 换的那句或 None)；认不出返回 None。"""
+    for word, kind, how in REASONS:
+        if word in reason:
+            return kind, how
+    return None
 
 
 def reason_kind(reason):
-    """「停下了」的原因归哪一类；认不出返回 None。「第 N 代…」几种按后半句认（已作废 / 比上次旧 / 没记下起点）。"""
-    for word, kind in REASONS:
-        if word in reason:
-            return kind
-    return None
+    rule = reason_rule(reason)
+    return rule[0] if rule else None
 
 
 # 账本里几句固定的「卡住」原因（openloop.py dispatch_row、relay_row 的 blocked 和 evidence）
@@ -152,19 +176,20 @@ def classify(row, ledger_at, unsettled=(), env=None, mismatch=False, hold=None):
     if unsettled:
         return verdict(row, "unknown_result",
                        base + [ev("合并账本", m.get("at"), f"合并请求结果不明（版本 {str(m.get('head'))[:7]}，记录 {m.get('id')}）")
-                               for m in unsettled])
+                               for m in unsettled], hold=hold)
     if any(w in blocked for w in UNKNOWN_BLOCKED):
         return verdict(row, "unknown_result", base, "轮次可能还在跑，重派会重复做")
     reason = stop_reason(row)
     if reason is not None or any(w in blocked for w in AUTH_BLOCKED + ENV_BLOCKED):
         extra = [ev(e["source"], e["at"], e["text"]) for e in env.get("problems", [])]
-        kind = "auth" if any(w in blocked for w in AUTH_BLOCKED) else "env" if any(w in blocked for w in ENV_BLOCKED) \
-            else reason_kind(reason)
-        if kind is None:   # 认不出：不当成可以续接的工人退出
+        rule = ("auth", None) if any(w in blocked for w in AUTH_BLOCKED) else ("env", None) \
+            if any(w in blocked for w in ENV_BLOCKED) else reason_rule(reason)
+        if rule is None:   # 认不出：不当成可以续接的工人退出
             return verdict(row, "worker_exit", base + extra, how=UNRECOGNIZED)
+        kind, how = rule
         if kind == "timeout":
             return verdict(row, "timeout", base, "这张单的时限用完了，接着做要重新派")
-        return verdict(row, kind, base + (extra if kind in ("env", "worker_exit") else []))
+        return verdict(row, kind, base + (extra if kind in ("env", "worker_exit") else []), how=how)
     if CHECK_FAILED in evidence:
         return verdict(row, "test_fail", base, hold=hold)
     if row.get("source") == "relay" and row.get("state") == "卡住" or any(w in evidence or w in blocked for w in RELAY_STUCK):
@@ -242,14 +267,43 @@ def pr_key(row):
     return (m.group(1), m.group(2)) if m else None
 
 
+def merge_problems(records):
+    """合并账本里语法对、内容坏的记录有几条：认不得的事件、缺少关联字段、结果记录找不到它的要合记录。
+    merge_policy.merges() 会把这些静默跳过，所以这里单独数，不当成账本完整。"""
+    intents = {r.get("id") for r in records if r.get("event") == "intent" and r.get("id")}
+    bad = 0
+    for r in records:
+        need = MERGE_EVENTS.get(r.get("event"))
+        if need is None or any(not r.get(k) for k in need) or (r["event"] in MERGE_NEEDS_INTENT and r.get("id") not in intents):
+            bad += 1
+    return bad
+
+
 def merge_ledger():
-    """（结果不明的合并, 有问题时的说明或 None）。坏行可能正好是某次合并的要合或结果记录，有坏行就不算完整。"""
+    """（结果不明的合并, 有问题时的说明或 None）。坏行、内容坏的记录都可能正好是某次合并的要合或结果记录，有就不算完整。"""
     try:
-        bad = merge_policy.lines()[1]
+        records, bad = merge_policy.lines()
+        broken = merge_problems(records)
         pending = merge_policy.unsettled()
     except Exception as e:   # 读不了：不当成没有结果不明的
         return [], f"读不了：{type(e).__name__}"
-    return pending, (f"有 {bad} 行坏的，可能漏了结果不明的合并" if bad else None)
+    why = [f"有 {bad} 行读不出" if bad else "", f"有 {broken} 条记录缺字段、事件认不得或对不上要合记录" if broken else ""]
+    why = "，".join(w for w in why if w)
+    return pending, (why + "，可能漏了结果不明的合并" if why else None)
+
+
+def repo_names():
+    """合并账本写完整仓库名（Natsukashii1997/digital-twin），账本的 PR 编号用短名（pr:digital-twin#N，openloop.key_of）。
+    只按名册里登记的完整仓库名一一对应，不靠截掉 owner 去猜（别的账号下的同名仓库不会被并过来）。名册读不了返回 None。"""
+    try:
+        return {p["github"]: openloop.key_of(p) for p in openloop.roster() if p.get("github")}
+    except Exception:
+        return None
+
+
+def merge_key(m, names):
+    repo = str(m.get("repo"))
+    return ((names or {}).get(repo, repo), str(m.get("pr")))
 
 
 def diagnose(ids=None, folder=None, now=None):
@@ -259,9 +313,12 @@ def diagnose(ids=None, folder=None, now=None):
     at = ledger.get("generated_at")
     rows = [(r, False) for r in ledger.get("rows", [])] + [(m, True) for m in ledger.get("mismatches", [])]
     pending, hold = merge_ledger()
+    names = repo_names()
+    if pending and names is None:
+        hold = "；".join(x for x in (hold, "名册读不了，结果不明的合并对不上账本里的 PR") if x)
     by_pr = {}
     for m in pending:
-        by_pr.setdefault((str(m.get("repo")), str(m.get("pr"))), []).append(m)
+        by_pr.setdefault(merge_key(m, names), []).append(m)
     known = {r.get("id") for r, _ in rows}
     if ids:
         picked = [(r, mm) for r, mm in rows if r.get("id") in ids]
@@ -273,15 +330,16 @@ def diagnose(ids=None, folder=None, now=None):
     for r, mm in picked:
         k = pr_key(r)
         out.append(classify(r, at, by_pr.get(k, []) if k else [], env, mm, hold if k else None))
-    # 合并账本里结果不明、账本里却没有这个 PR 的（已合并、已关闭，或这次没扫到）：照样单出一条
+    # 合并账本里结果不明、账本里却没有这个 PR 的（已合并、已关闭，或这次没扫到）：照样单出一条，编号和账本同一种写法
     for (repo, pr), ms in sorted(by_pr.items()):
         id_ = f"pr:{repo}#{pr}"
         if id_ in known or (ids and id_ not in ids):
             continue
         out.append(verdict({"id": id_, "what": f"合并记录 {', '.join(str(m.get('id')) for m in ms)}", "project": repo},
-                           "unknown_result", [ev("合并账本", m.get("at"), f"合并请求结果不明（版本 {str(m.get('head'))[:7]}，记录 {m.get('id')}）；"
-                                                 "账本里没有这个 PR（可能已合并或关闭）") for m in ms]))
-    if hold and not ids:
+                           "unknown_result", [ev("合并账本", m.get("at"), f"合并请求结果不明（{m.get('repo')}#{m.get('pr')}，"
+                                                 f"版本 {str(m.get('head'))[:7]}，记录 {m.get('id')}）；账本里没有这个 PR（可能已合并或关闭）")
+                                              for m in ms], hold=hold))
+    if hold:   # 定向诊断也放：合并账本不完整这件事不随 --id 消失
         out.insert(0, {"id": "merge-ledger", "what": "合并账本", "project": None, "state": None, "stalled": False, "carried": False,
                        "carried_from": None, "kind": "unknown_result", "name": KINDS["unknown_result"],
                        "evidence": [ev(f"合并账本 {merge_policy.ledger_path()}", None, hold)],
