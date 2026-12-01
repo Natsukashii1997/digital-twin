@@ -1,3 +1,5 @@
+"""安装冒烟脚本 scripts/install_smoke.py 的单测（#414）。"""
+import _isolation  # noqa: F401  必须先设置测试隔离
 import os
 import sys
 import unittest
