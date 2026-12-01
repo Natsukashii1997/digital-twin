@@ -7,8 +7,16 @@
 只丢同时满足这几条的消息：飞书、单聊、不是机器人发的、不在话题里；聊天号就是本机配置的常浩私聊号
 （DigitalTwin/owner_chat_id）；发送人如果给的是 open_id，要等于 DigitalTwin/owner_open_id；引用的消息号是
 托管单账本里发在这个私聊的某张单子（已经结束的也算）的卡片或提醒（away_sheet.muted_ids）。
-其余一律照常交给猛鬼兽。任何一步出错（脚本没装、身份文件不对、账本读不了）都照常放行并记一条警告：
-最坏就是回到没装插件的样子，不会吞掉别的消息。在话题里回的不丢，和 replies 不读话题回复一致，猛鬼兽会照规程说一声。
+其余一律照常交给猛鬼兽。任何一步出错（脚本没装、身份文件不对、账本目录读不了）都照常放行并记一条警告：
+最坏就是回到没装插件的样子，不会吞掉别的消息；某一张单子读不了只跳过那一张（记警告），别的单子照常认。
+在话题里回的不丢，和 replies 不读话题回复一致，猛鬼兽会照规程说一声。
+
+已知边界（#344 审查，2026-12-01 定接受）：
+- 只认账本里已经落盘的消息号。发卡片或提醒时飞书那边发出去了、本机没拿到消息号（结果不明），要等托管会话
+  下一次 push 对账认领后才认得出；这段时间里引用那一句回的话照常交给猛鬼兽。
+- 每条符合前置条件的引用消息都在网关的事件循环里同步扫一遍账本（不缓存）。2026-12-01 真实账本 1 张单子，
+  扫一遍约 0.3 毫秒；单子攒到上百张再改成索引或放到线程里。
+- 只看引用的是哪条消息，不看正文：引用托管单回的话，哪怕是写给猛鬼兽的，也不交给它（常浩选甲的路由规则）。
 """
 import importlib.util
 import logging
@@ -52,7 +60,11 @@ def _drop(event=None, **kwargs):
         user = getattr(source, "user_id", None) or ""
         if user.startswith("ou_") and user != who:
             return None
-        if quoted in away.muted_ids(chat):
+        skipped = []
+        muted = away.muted_ids(chat, skipped)
+        for name, why in skipped:
+            logger.warning("away-sheet-mute: 托管单 %s 读不了，跳过（%s）", name, why[:120])
+        if quoted in muted:
             return dict(SKIP)
     except Exception as e:                       # noqa: BLE001  放行，不吞消息
         logger.warning("away-sheet-mute: 判断出错，照常交给猛鬼兽（%s）", type(e).__name__)

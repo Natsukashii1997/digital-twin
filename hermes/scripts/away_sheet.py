@@ -973,13 +973,15 @@ def sheet_ids(sheet):
     return mine
 
 
-def muted_ids(chat):
+def muted_ids(chat, skipped=None):
     """账本里每张发在这个私聊里的单子（已经结束的也算）的卡片和提醒消息号。引用这些消息的话是回给托管会话的，
     网关插件 away-sheet-mute 据此在交给猛鬼兽之前丢掉（#305，常浩 11-22 选甲）。
-    只读、不拿锁（写单子都是临时文件加原子替换）；读不了、讲不通的单子跳过，引用它的话照常交给猛鬼兽。"""
+    只读、不拿锁（写单子都是临时文件加原子替换）。还没有账本目录（从没开过单）返回空集；目录读不了抛 OSError，
+    由插件记警告、放行。读不了、讲不通的单子跳过，引用它的话照常交给猛鬼兽，跳过的单号和原因记进 skipped（给了列表时）。
+    只认已经落盘的消息号：发卡片或提醒结果不明、还没对账认领的那几句，要等下一次 push 认领后才认得出。"""
     try:
         names = sorted(os.listdir(base()))
-    except OSError:
+    except FileNotFoundError:
         return set()
     ids = set()
     for name in names:
@@ -987,7 +989,9 @@ def muted_ids(chat):
             continue
         try:
             sheet = load(name)
-        except Fail:
+        except Fail as e:
+            if skipped is not None:
+                skipped.append((name, str(e)))
             continue
         if sheet["chat_id"] == chat:
             ids |= sheet_ids(sheet)

@@ -118,8 +118,11 @@ class Mute(unittest.TestCase):
         second = A.load()["message_id"]
         first = A.base() / "2026-11-21-1200" / "sheet.json"
         first.write_text("{坏了", encoding="utf-8")
-        self.assertIsNone(self.drop(event(card)))                      # 坏掉那张的回话照常交给猛鬼兽
-        self.assertIsNotNone(self.drop(event(second)))                 # 别的单子不受影响
+        with self.assertLogs(self.plugin.logger, "WARNING") as logs:
+            self.assertIsNone(self.drop(event(card)))                  # 坏掉那张的回话照常交给猛鬼兽
+        self.assertIn("托管单 2026-11-21-1200 读不了", logs.output[0])
+        with self.assertLogs(self.plugin.logger, "WARNING"):
+            self.assertIsNotNone(self.drop(event(second)))             # 别的单子不受影响，坏的那张照样记警告
 
     def test_failures_let_the_message_through_and_warn(self):
         card, _ = self.sheet_with_reminder()
@@ -129,7 +132,11 @@ class Mute(unittest.TestCase):
         self.assertIn("照常交给猛鬼兽", logs.output[0])
         (A.OWNER_DIR / "owner_chat_id").chmod(0o600)
         with mock.patch.object(A, "AWAY_DIR", self.tmp / "nowhere"):
-            self.assertIsNone(self.drop(event(card)))                  # 没有账本：什么都不丢
+            self.assertIsNone(self.drop(event(card)))                  # 从没开过单：什么都不丢，也不算出错
+        with mock.patch.object(A.os, "listdir", side_effect=PermissionError("没权限")):
+            with self.assertLogs(self.plugin.logger, "WARNING") as logs:
+                self.assertIsNone(self.drop(event(card)))              # 账本目录读不了：放行并记警告
+        self.assertIn("PermissionError", logs.output[0])
 
     def test_missing_script_lets_the_message_through(self):
         plugin = load_plugin()
