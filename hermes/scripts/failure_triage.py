@@ -101,9 +101,24 @@ REASONS = (
     ("提交或交接失败", "worker_exit", None),
 )
 # 合并账本里认得的事件（merge_policy.py、merge_act.py 写的全部；测试按源码核），和各自少不了的字段
-MERGE_EVENTS = {"intent": ("id", "repo", "pr"), "started": ("id",), "merged": ("id",), "failed": ("id",), "unsure": ("id",),
-                "merged_unknown": ("id",), "not_merged": ("id",), "bypass": ("repo", "pr"), "revert_intent": ("id",),
-                "revert_opened": ("id",), "revert_checked": ("id",), "revert_unsure": ("id",), "revert_quiet": ("id",)}
+# 按写入方的真实写法：第一组字段写入方一定写、而且不会是空值；第二组写入方一定写这个键，值可能是空（GitHub 没给）。
+# 结果记录是 merge_policy.merges() 拿来结算的：缺了结果的凭据（合上了却没有合并提交号）不能让一次合并被当成结清。
+# 测试按 merge_act.py 的源码核：这里要求的每个键，写入方那句都写了
+MERGE_EVENTS = {
+    "intent": (("id", "repo", "pr", "head"), ()),
+    "started": (("id", "pid"), ()),
+    "merged": (("id", "merge_commit"), ()),
+    "failed": (("id", "why"), ()),
+    "unsure": (("id", "why"), ()),
+    "merged_unknown": (("id",), ("head_now", "merge_commit")),
+    "not_merged": (("id", "state_now", "why"), ("head_now",)),
+    "bypass": (("repo", "pr"), ()),
+    "revert_intent": (("id", "repo", "pr"), ()),
+    "revert_opened": (("id", "repo", "pr"), ()),
+    "revert_checked": (("id", "repo", "pr"), ()),
+    "revert_unsure": (("id", "repo", "pr"), ()),
+    "revert_quiet": (("id", "repo", "pr"), ()),
+}
 MERGE_NEEDS_INTENT = ("started", "merged", "failed", "unsure", "merged_unknown", "not_merged")
 
 
@@ -274,7 +289,8 @@ def merge_problems(records):
     bad = 0
     for r in records:
         need = MERGE_EVENTS.get(r.get("event"))
-        if need is None or any(not r.get(k) for k in need) or (r["event"] in MERGE_NEEDS_INTENT and r.get("id") not in intents):
+        if need is None or any(r.get(k) in (None, "") for k in need[0]) or any(k not in r for k in need[1]) \
+                or (r["event"] in MERGE_NEEDS_INTENT and r.get("id") not in intents):
             bad += 1
     return bad
 
@@ -294,16 +310,18 @@ def merge_ledger():
 
 def repo_names():
     """合并账本写完整仓库名（Natsukashii1997/digital-twin），账本的 PR 编号用短名（pr:digital-twin#N，openloop.key_of）。
-    只按名册里登记的完整仓库名一一对应，不靠截掉 owner 去猜（别的账号下的同名仓库不会被并过来）。名册读不了返回 None。"""
+    只按名册里登记的完整仓库名一一对应，不靠截掉 owner 去猜（别的账号下的同名仓库不会被并过来）。GitHub 的 owner 和仓库名
+    不分大小写，所以键整体转小写再对（owner 照样整个比，不丢）。名册读不了返回 None。"""
     try:
-        return {p["github"]: openloop.key_of(p) for p in openloop.roster() if p.get("github")}
+        return {str(p["github"]).lower(): openloop.key_of(p) for p in openloop.roster() if p.get("github")}
     except Exception:
         return None
 
 
 def merge_key(m, names):
-    repo = str(m.get("repo"))
-    return ((names or {}).get(repo, repo), str(m.get("pr")))
+    """（账本短名, PR 号）。名册里没有的仓库保留完整名单出（不猜归属），大小写不同的并成一条；PR 号去掉前导零。"""
+    repo, pr = str(m.get("repo")), str(m.get("pr"))
+    return ((names or {}).get(repo.lower(), repo.lower()), str(int(pr)) if pr.isdigit() else pr)
 
 
 def diagnose(ids=None, folder=None, now=None):

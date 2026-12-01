@@ -335,6 +335,47 @@ class Diagnose(unittest.TestCase):
                 self.assertNotEqual(r["merge_ledger"], "ok")
                 self.assertEqual(r["items"][0]["id"], "merge-ledger")
 
+    def test_result_without_its_proof_is_not_ok(self):
+        """DT463-P1-01 第 3 轮：结果记录缺了写入方一定会写的凭据（合上了没有合并提交号等），不能让这次合并被当成结清。"""
+        cases = {
+            "合上了没有合并提交号": {"event": "merged", "id": "m-7"},
+            "合上了合并提交号是空的": {"event": "merged", "id": "m-7", "merge_commit": ""},
+            "没合上没有原因": {"event": "failed", "id": "m-7", "sent": True},
+            "来源不明的合并没有核对时读到的东西": {"event": "merged_unknown", "id": "m-7"},
+            "核对没合上缺 PR 状态": {"event": "not_merged", "id": "m-7", "head_now": "b", "why": "x"},
+        }
+        for name, rec in cases.items():
+            with self.subTest(name=name):
+                self.merge_lines([self.intent("m-7", 7), json.dumps({"at": AT, **rec})])
+                for r in (ft.diagnose(now=NOW), ft.diagnose(["pr:digital-twin#7"], now=NOW)):
+                    self.assertNotEqual(r["merge_ledger"], "ok")
+                    self.assertEqual(r["items"][0]["id"], "merge-ledger")
+
+    def test_writer_shaped_records_are_ok(self):
+        """照写入方真实写法的记录不误判：失败记录 sent=false、来源不明的合并 GitHub 没给合并提交号（键在、值是空）都算正常。"""
+        recs = [{"event": "started", "id": "m-1", "pid": 42, "limit": 60},
+                {"event": "failed", "id": "m-1", "why": "被拒", "sent": False, "permanent": False, "ended": None},
+                {"event": "merged", "id": "m-2", "merge_commit": "c" * 40, "base_ref": "main", "ended": AT},
+                {"event": "merged_unknown", "id": "m-3", "head_now": "abc", "merge_commit": None},
+                {"event": "not_merged", "id": "m-4", "state_now": "CLOSED", "head_now": None, "why": "只读核对"},
+                {"event": "bypass", "repo": "Natsukashii1997/digital-twin", "pr": "9", "title": "t"},
+                {"event": "revert_quiet", "id": "m-2", "repo": "Natsukashii1997/digital-twin", "pr": "2"}]
+        self.merge_lines([self.intent(f"m-{i}", i) for i in range(1, 5)] + [json.dumps({"at": AT, **r}) for r in recs])
+        r = ft.diagnose(now=NOW)
+        self.assertEqual(r["merge_ledger"], "ok")
+        self.assertNotIn("merge-ledger", self.kinds(r))
+
+    def test_required_fields_are_written_by_writers(self):
+        """DT463-P1-01 第 3 轮：这里要求的每个键，merge_act.py 里写这种事件的每一句都写了（写入方改了写法，这里会红）。"""
+        src = (SCRIPTS / "merge_act.py").read_text(encoding="utf-8")
+        for event, (filled, present) in ft.MERGE_EVENTS.items():
+            spans = re.findall(r'MP\.append\(\{"event": "%s",(.*?)\}\)' % event, src, re.S)
+            with self.subTest(event=event):
+                self.assertTrue(spans, event)
+                for span in spans:
+                    for key in filled + present:
+                        self.assertRegex(span, rf'"{key}":', f"{event} 缺 {key}")
+
     def test_merge_events_match_writers(self):
         """认得的事件就是 merge_policy.py、merge_act.py 会写的全部（那边加了新事件，这里要跟着加）。"""
         written = set()
@@ -351,6 +392,22 @@ class Diagnose(unittest.TestCase):
         self.assertEqual(self.kinds(r), {"pr:digital-twin#7": "unknown_result", "pr:digital-twin#8": "unknown_result"})
         self.assertEqual(len(r["items"]), 2)
         self.assertEqual(self.kinds(ft.diagnose(["pr:digital-twin#7"], now=NOW)), {"pr:digital-twin#7": "unknown_result"})
+
+    def test_repo_name_case_does_not_matter_but_owner_still_counts(self):
+        """DT463-P1-02 第 3 轮：GitHub 仓库名不分大小写。owner、仓库名、两者都换大小写，默认巡检和 --id 都对上同一行；
+        别的账号下的同名仓库照样不并；PR 号带前导零的也是同一个 PR。"""
+        self.write_ledger([row("pr:digital-twin#7", state="等你", source="pr")], [])
+        for repo in ("natsukashii1997/digital-twin", "Natsukashii1997/Digital-Twin", "NATSUKASHII1997/DIGITAL-TWIN"):
+            for pr in (7, "07"):
+                with self.subTest(repo=repo, pr=pr):
+                    self.merge_lines([self.intent("m-7", pr, repo)])
+                    self.assertEqual(self.kinds(ft.diagnose(now=NOW)), {"pr:digital-twin#7": "unknown_result"})
+                    self.assertEqual(self.kinds(ft.diagnose(["pr:digital-twin#7"], now=NOW)), {"pr:digital-twin#7": "unknown_result"})
+        self.merge_lines([self.intent("m-x", 7, "Someone/Digital-Twin")])
+        r = ft.diagnose(now=NOW)
+        self.assertEqual(self.kinds(r), {"pr:someone/digital-twin#7": "unknown_result"})
+        self.assertIn("Someone/Digital-Twin#7", r["items"][0]["evidence"][0]["text"])     # 证据里照原样写
+        self.assertEqual(self.kinds(ft.diagnose(["pr:digital-twin#7"], now=NOW)), {"pr:digital-twin#7": "none"})
 
     def test_other_owner_same_name_not_merged_in(self):
         """别的账号下的同名仓库不并到名册里的那个：按完整仓库名单出一条。"""
