@@ -161,13 +161,15 @@ class DispatchNew(DispatchBase):
         """#405 审查 P1-03：核完之后源文件被改掉，交给车间的仍是核过的那份；权限位照源文件带上（原来 shutil.copy 也这样）。"""
         self.task.write_text(FULL, encoding="utf-8")
         self.task.chmod(0o600)
-        go = self.root / "go"
+        mark, release = self.root / "checked", self.root / "release"
         p = self.spawn("new", "--project", "fixture", "--tool", "claude", "--mode", "read", "--task-file", str(self.task),
-                       H_GO=go, H_PRELOCK_DELAY=3)   # 进程起好后在起跑线等；放行后马上读、核，拿派单锁之前睡 3 秒
-        time.sleep(1.5)
-        go.touch()
-        time.sleep(1)                                # 这时已经核完、正在锁前睡：把源文件换掉
-        self.task.write_text("目标：被换掉的内容\n", encoding="utf-8")
+                       H_PRELOCK_MARK=mark, H_PRELOCK_RELEASE=release)   # 读完、核完，拿派单锁之前留记号、等放行
+        deadline = time.monotonic() + 60
+        while not mark.exists():                     # 按握手排先后，不靠睡眠（12-01 全量在负载高时，睡 1 秒不够读完）
+            self.assertLess(time.monotonic(), deadline, "派单进程一直没走到拿锁之前")
+            time.sleep(0.01)
+        self.task.write_text("目标：被换掉的内容\n", encoding="utf-8")   # 这时已经核完：把源文件换掉
+        release.touch()
         code, out = self.result(p)
         self.assertEqual(code, 0, out)
         saved = self.ledger / out["order"]["no"] / "task.md"
