@@ -57,8 +57,8 @@ class Skill(unittest.TestCase):
         version = re.search(r"^version: (\S+)", TEXT, re.M).group(1)
         self.assertIn(f"v{version}", (SKILLS / "ask-recover/CHANGELOG.md").read_text(encoding="utf-8"))
 
-    def test_rules_file_points_here_and_carries_12_01_changes(self):
-        self.assertIn("被问进度按 `ask-recover` 技能办", RULES)
+    def test_rules_file_carries_12_01_changes(self):
+        # 第 1 节「被问进度先查账本、记一笔」是常浩 11-22 定的，改成按本技能办要先单独确认（全局第 15 节），这里不核
         self.assertIn("docs/个人AI底层架构总纲-v2.3.md", RULES)
         self.assertNotIn("唯一总纲为", RULES)
         self.assertIn("在卡上点「批准派单」才签凭证", RULES)
