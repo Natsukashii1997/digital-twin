@@ -5,14 +5,14 @@
 也可以手动跑看结果。
 （launchd 起的 python 读不了 ~/Documents，所以要读仓库、名册和 Vault 的检查放在这里，不放 health_check.py。）
 每天：仓库 main 上已提交的脚本、提示词和安装副本逐字节比对（memdaily_* 比亚古兽 profile 下的副本，#182）；技能不比对——猛鬼兽、亚古兽可以自己改技能，以安装副本为准（常浩 2026-11-20）；只报缺失或不一致的路径；main 上 hermes/install_hold.txt 列着的「按计划先不装」的文件，没装就不报，装了但和 main 不同照报（#236；清单里写了「@blob 号」钉住旧版的，安装副本是那一版也不报，#251），安装位置多出的文件不管。
-每天：再在 github-center 目录下跑 node bin/health.js（Github·Tidings 健康检查），它的输出原样作为一段。
+每天：再在 github-tidings 目录下跑 node bin/health.js（GitHub Tidings 健康检查），它的输出原样作为一段。
 每天：跑同目录 ai_access.py status --json（AI 接入，P-13），车间默认执行方不能用、Hermes 主模型走本机 Claude 而 Claude 没登录（#180，G-27）、或配置读不了才说；没装 ai_access.py 就跳过（安装副本比对会报缺失）。
 每天：跑同目录 custody.py status --json（托管状态，#131，只读），托管没关（开着、排空中、冻结）、状态读不了、已签策略失效或
   3 天内到期才说；关着且策略正常（或还没签过）不说；没装 custody.py 就跳过。
 每月 1 号（或 --monthly）：另查沙盒超过 30 天没动的目录，和名册仓库自检（同目录 check_repos.py，只报失败项）。
 只读：不改文件、不发飞书、不写日志。安装时和 check_repos.py 同放 ~/.hermes/scripts/。
 环境变量：DT_REPO 仓库路径；HERMES_HOME、DT_BIN 两个安装根目录；DT_TODAY（YYYY-MM-DD）指定今天，自测用；
-TIDINGS_REPO、TIDINGS_NODE 改 github-center 目录和 node 路径，自测用。
+TIDINGS_REPO、TIDINGS_NODE 改 github-tidings 目录和 node 路径，自测用。
 """
 import datetime as dt
 import hashlib
@@ -35,7 +35,7 @@ SANDBOX_DIRS = [HOME / "Sandbox", HOME / "Documents/Codex"]   # M3-Q3：沙盒�
 SANDBOX_STALE_DAYS = 30
 CHECK_REPOS_SCRIPT = Path(__file__).with_name("check_repos.py")
 CHECK_REPOS_TIMEOUT = 600   # 名册有多个项目，每个项目会执行多次 gh / git 查询
-TIDINGS_REPO = Path(os.environ.get("TIDINGS_REPO", "~/Documents/ChatGPT/个人/work/github-center")).expanduser()
+TIDINGS_REPO = Path(os.environ.get("TIDINGS_REPO", "~/Documents/ChatGPT/个人/work/github-tidings")).expanduser()
 TIDINGS_NODE = os.environ.get("TIDINGS_NODE", str(HOME / ".nvm/versions/node/v24.16.0/bin/node"))   # PATH 里没有 nvm
 TIDINGS_TIMEOUT = 120
 AI_ACCESS_SCRIPT = Path(os.environ.get("DT_AI_ACCESS_SCRIPT", HERMES / "scripts/ai_access.py")).expanduser()

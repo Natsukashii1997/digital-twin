@@ -238,7 +238,7 @@ def snippet(line, m, n=100):
 
 
 def cross_refs(w, recs, projects):
-    """合并 PR 的标题和正文、开着的 PR 的标题里，明文写了名册里别的仓库编号的（niuma-home#31、github-center #83、
+    """合并 PR 的标题和正文、开着的 PR 的标题里，明文写了名册里别的仓库编号的（niuma-home#31、github-tidings #83、
     owner/repo#31），各记一条，并查被引用的那张现在关没关（to_closed：True / False，取不到 None）。
     不推测依赖，不建图谱；「这边已合并、那边还开着」这类状态冲突影不影响另一条主线，由 Hermes 判断。"""
     names, repos = {}, {}
