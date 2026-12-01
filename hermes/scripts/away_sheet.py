@@ -732,17 +732,28 @@ def private_chat():
 
 def chat_messages(chat, start):
     """这个会话里从 start 起的全部消息，旧的在前。一页页翻到底；翻不完就报错，不截断（截断会漏掉后面的回话）。"""
-    out, token = [], None
+    out, token, seen = [], None, set()
     for _ in range(PAGE_MAX):
         args = ["im", "+chat-messages-list", "--chat-id", chat, "--start", start, "--order", "asc", "--page-size", "50",
                 "--no-reactions"]
         data = lark(args + (["--page-token", token] if token else []), "读私聊")
-        out += data.get("messages") or []
-        if not data.get("has_more"):
+        if not isinstance(data, dict):
+            raise Fail("读私聊：lark-cli 返回的不是预想的样子，没法确认读没读全")
+        messages = data.get("messages")
+        if not isinstance(messages, list):
+            raise Fail("读私聊：返回里没有 messages 列表，没法确认读没读全")
+        out += messages
+        more = data.get("has_more")
+        if more is False:
             return out
+        if more is not True:
+            raise Fail("读私聊：返回里没有有效的 has_more，没法确认读没读全")
         token = data.get("page_token")
-        if not token:
-            raise Fail("读私聊：还有下一页，但飞书没给翻页标记")
+        if not isinstance(token, str) or not token:
+            raise Fail("读私聊：还有下一页，但飞书没给翻页标记，没读全")
+        if token in seen:
+            raise Fail("读私聊：翻页标记和前面重复，没读全")
+        seen.add(token)
     raise Fail(f"读私聊：翻了 {PAGE_MAX} 页还没到底，不截断着用")
 
 

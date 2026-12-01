@@ -264,6 +264,9 @@ if cmd == "+messages-mget":
     ids = opt("--message-ids").split(",")
     out({"messages": [] if mode == "empty" else [m for m in msgs if m["message_id"] in ids]})
 if cmd == "+chat-messages-list":
+    if "page_responses" in ctl:
+        page_token = opt("--page-token") if "--page-token" in args else "__first__"
+        out(ctl["page_responses"][page_token])
     size, i = ctl.get("page_size", 50), int(opt("--page-token")) if "--page-token" in args else 0
     if ctl.get("endless"):
         out({"messages": [], "has_more": True, "page_token": str(i + 1)})
@@ -1166,6 +1169,63 @@ class Cli(unittest.TestCase):
         self.page_max = 3
         self.ctl(endless=True)
         self.bad("还没到底", "replies")
+
+    def assert_bad_page_response(self, responses, reason):
+        self.ctl(page_responses=responses)
+        result = self.run_script("replies")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("读私聊：" + reason, result.stdout)
+
+    def test_missing_has_more_is_an_error(self):
+        self.two_asks_pushed()
+        self.assert_bad_page_response({"__first__": {"messages": []}}, "返回里没有有效的 has_more")
+
+    def test_non_object_page_response_is_an_error(self):
+        self.two_asks_pushed()
+        self.assert_bad_page_response({"__first__": "not an object"}, "lark-cli 返回的不是预想的样子")
+
+    def test_non_boolean_has_more_is_an_error(self):
+        self.two_asks_pushed()
+        for value in (None, "false", 0):
+            with self.subTest(value=value):
+                self.assert_bad_page_response({"__first__": {"messages": [], "has_more": value}},
+                                              "返回里没有有效的 has_more")
+
+    def test_missing_or_non_list_messages_is_an_error(self):
+        self.two_asks_pushed()
+        for data in ({"has_more": False}, {"messages": None, "has_more": False},
+                     {"messages": {}, "has_more": False}):
+            with self.subTest(data=data):
+                self.assert_bad_page_response({"__first__": data}, "返回里没有 messages 列表")
+
+    def test_missing_empty_or_non_string_page_token_is_an_error(self):
+        self.two_asks_pushed()
+        for data in ({"messages": [], "has_more": True},
+                     {"messages": [], "has_more": True, "page_token": ""},
+                     {"messages": [], "has_more": True, "page_token": 1}):
+            with self.subTest(data=data):
+                self.assert_bad_page_response({"__first__": data}, "还有下一页，但飞书没给翻页标记")
+
+    def test_repeated_page_token_is_an_error(self):
+        self.two_asks_pushed()
+        self.assert_bad_page_response({
+            "__first__": {"messages": [], "has_more": True, "page_token": "same"},
+            "same": {"messages": [], "has_more": True, "page_token": "same"},
+        }, "翻页标记和前面重复")
+
+    def test_explicit_false_empty_result_is_read_to_completion(self):
+        self.two_asks_pushed()
+        self.ctl(page_responses={"__first__": {"messages": [], "has_more": False}})
+        self.assertEqual(self.got(), {})
+
+    def test_valid_multiple_pages_are_all_read(self):
+        self.two_asks_pushed()
+        for i in range(7):
+            self.say(f"om_{i}", f"第 {i} 句")
+        self.ctl(page_size=2)
+        self.assertEqual(list(self.got()), [f"om_{i}" for i in range(7)])
+        calls = self.calls("+chat-messages-list")
+        self.assertEqual(len(calls), 5)       # 9 条消息、每页 2 条
 
     # ---------- 其余 ----------
 
