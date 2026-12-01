@@ -43,9 +43,23 @@ class Base(unittest.TestCase):
                                 text=True, env=self.env(**kw))
 
     def result(self, p, timeout=60):
-        out, err = p.communicate(timeout=timeout)
+        try:
+            out, err = p.communicate(timeout=timeout)
+        except BaseException:
+            self.reap(p)                             # 超时或被打断：不留没回收的子进程（#405 第 6 轮 P3-01）
+            raise
         lines = out.strip().splitlines()
         return p.returncode, (json.loads(lines[-1]) if lines else {"stderr": err[-500:]})
+
+    def reap(self, p, grace=10):
+        """子进程还没回收就先等一会，等不到就强杀；管道读空，回收过的不再动（#405 第 6 轮 P3-01）。"""
+        if p.returncode is not None:
+            return
+        try:
+            p.communicate(timeout=grace)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            p.communicate()
 
     def run_cmd(self, *args, **kw):
         return self.result(self.spawn(*args, **kw))

@@ -21,7 +21,7 @@ _HEADING = re.compile(rf"^\s*#{{1,6}}\s*({_NAMES})\s*$")
 _BARE = re.compile(rf"^\s*(?:[-*>]\s*)?\**\s*({_NAMES})\s*\**\s*[：:]?\s*$")   # 只写了名字的一行（「**交付物**」）
 _SECRET = re.compile(r"ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|gho_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9_-]{20,}"
                      r"|xox[abpr]-[A-Za-z0-9-]{10,}|-----BEGIN [A-Z ]*PRIVATE KEY-----")
-_RESTRICTED = re.compile(r"Obsidian Vault|^\s*(?:[-*>]\s*)?\**\s*sensitivity\s*\**\s*[:：]", re.M | re.I)
+_RESTRICTED = re.compile(r"Obsidian\s*Vault|^\s*(?:[-*>]\s*)?\**\s*sensitivity\s*\**\s*[:：]", re.M | re.I)
 _WORKERS = {"claude": "Claude", "codex": "Codex"}
 
 
@@ -53,14 +53,16 @@ def missing(text):
 
 
 # 看不见、不占位的字符：除了格式字符（Cf）和组合符号（Mn、Me，含变体选择符、组合字素连接符），
-# 还有几个归为普通字母却显示成空白的填充字（韩文、高棉文），它们看着像空格，换成空格。换行、制表这些控制字符（Cc）不动，按行匹配要用。
-_FILLERS = {0x115F, 0x1160, 0x3164, 0xFFA0, 0x17B4, 0x17B5}
+# 还有几个显示成空白的填充字（韩文、高棉文、盲文空白），它们看着像空格，换成空格。换行、制表这些控制字符（Cc）不动，按行匹配要用。
+# 高棉文两个填充字本身归 Mn，所以必须先换空格、再删 Mn（#405 第 6 轮 P2-01：原来顺序反了，它们被直接删掉）。
+_FILLERS = {0x115F, 0x1160, 0x3164, 0xFFA0, 0x17B4, 0x17B5, 0x2800}
 
 
 def _plain(s):
     """比对前先归一：全角 / 兼容字符折成普通写法（NFKC），去掉看不见的字符（#405 第 4、5 轮 P2-01）。"""
     s = unicodedata.normalize("NFKC", s or "")
-    return "".join(" " if ord(c) in _FILLERS else c for c in s if unicodedata.category(c) not in ("Cf", "Mn", "Me"))
+    s = "".join(" " if ord(c) in _FILLERS else c for c in s)
+    return "".join(c for c in s if unicodedata.category(c) not in ("Cf", "Mn", "Me"))
 
 
 def leaks(text):
@@ -80,8 +82,8 @@ WHO = {"claude": "claude", "claude code": "claude", "codex": "codex",
 WHO_FORMS = "Claude、Claude Code、Codex、跟随默认执行方、车间默认执行方、按派单参数里的执行方、Claude 或 Codex"
 _NOTE = re.compile(r"\s*[（(]([^（）()]*)[）)]\s*$")   # 结尾可以带一段括号说明，比如「Claude（常浩点名）」
 # 括号说明只许写中文、数字、空格和常见标点（#405 第 5 轮 P2-01）：里面有任何字母（拉丁、希腊、西里尔……）
-# 或 Markdown 符号都不认，不再猜括号里是不是换了个写法提执行方。判的是 NFKC 之后的样子（全角标点已成半角）。
-_NOTE_OK = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff0-9 、。“”‘’《》〈〉「」『』【】—·,.:;!?'\"/-]*")
+# 或 Markdown 符号都不认（# 可以写，比如「#405 返修」），不再猜括号里是不是换了个写法提执行方。判的是 NFKC 之后的样子（全角标点已成半角）。
+_NOTE_OK = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff0-9 、。“”‘’《》〈〉「」『』【】—·,.:;!?'\"/#-]*")
 
 
 def who_of(value):

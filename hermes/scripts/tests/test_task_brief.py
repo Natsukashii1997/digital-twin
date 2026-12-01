@@ -79,7 +79,9 @@ class Leaks(unittest.TestCase):
         for line in ("- sensitivity: 受限", "**sensitivity**: restricted", "> sensitivity：受限", "sensitivity: 受限",
                      "ｓｅｎｓｉｔｉｖｉｔｙ: 受限", "见 Ｏｂｓｉｄｉａｎ Ｖａｕｌｔ/a.md", "见 Obsidian\u200b Vault/a.md",   # 第 4 轮：全角、零宽
                      "sensi\ufe0ftivity: 受限", "见 Obsidian\ufe0f Vault/a.md", "见 Obsidian\u3164Vault/a.md",          # 第 5 轮：变体选择符、韩文填充字
-                     "sensi\u034ftivity: 受限"):
+                     "sensi\u034ftivity: 受限",
+                     # 第 6 轮：高棉文填充字（本身归 Mn，要先换空格）、盲文空白、零宽夹在中间删掉后两词连在一起
+                     "见 Obsidian\u17b4Vault/a.md", "见 Obsidian\u17b5Vault/a.md", "见 Obsidian\u2800Vault/a.md", "见 Obsidian\u200bVault/a.md"):
             with self.subTest(line):
                 self.assertEqual(len(B.leaks(FULL + "\n" + line)), 1)
 
@@ -103,7 +105,8 @@ class Leaks(unittest.TestCase):
               # 第 4 轮：全角写的固定写法、全角括号里的普通说明照样认
               ("Ｃｌａｕｄｅ", "claude"), ("Ｃｏｄｅｘ（常浩点名）", "codex"),
               # 第 5 轮：括号说明只许中文、数字、空格、常见标点；NFKC 兼容写法的固定写法本身照认（同一个名字，见 task-brief.md 第 2 节）
-              ("Claude（11-27 私聊，常浩说的）", "claude"), ("Codex（日报 ② 推荐）", "codex"), ("Ⓒⓛⓐⓤⓓⓔ", "claude"))
+              ("Claude（11-27 私聊，常浩说的）", "claude"), ("Codex（日报 ② 推荐）", "codex"), ("Ⓒⓛⓐⓤⓓⓔ", "claude"),
+              ("Claude（#405 返修）", "claude"))   # 第 6 轮：括号里可以写 # 号
         for who, want in ok:
             with self.subTest(who=who):
                 self.assertEqual(B.who_of(who), (True, want))
@@ -114,7 +117,9 @@ class Leaks(unittest.TestCase):
                "Claude（ＣＯＤＥＸ）", "Claude（ｃｏｄｅｘ）", "Claude（Ｃodｅx）", "Claude (Co\u200bdex)", "Codex（ｃｌａｕｄｅ 也行）",
                # 第 5 轮：变体选择符、组合字素连接符、韩文填充字、Markdown 符号、西里尔形近字；括号里有任何字母都不认
                "Claude（Co\ufe0fdex）", "Claude（Co\u034fdex）", "Claude（C\u3164odex）", "Claude（Co**dex**）", "Claude（C\u043edex）",
-               "Claude（PR 405 返修）", "Clau\u3164de")
+               "Claude（PR 405 返修）", "Clau\u3164de",
+               # 第 6 轮：高棉文填充字、盲文空白看着是空格，名字中间夹了就不是固定写法
+               "Clau\u17b4de", "Clau\u17b5de", "Clau\u2800de", "Claude（C\u2800odex）")
         for who in bad:
             with self.subTest(who=who):
                 self.assertEqual(B.who_of(who), (False, None))
@@ -178,12 +183,11 @@ class DispatchNew(DispatchBase):
                 self.assertLess(time.monotonic(), deadline, "派单进程一直没走到拿锁之前")
                 time.sleep(0.01)
             self.task.write_text("目标：被换掉的内容\n", encoding="utf-8")   # 这时已经核完：把源文件换掉
+            release.touch()
+            code, out = self.result(p)
         finally:
-            release.touch()                          # 失败了也放行，不留一个永远等着的子进程（#405 第 5 轮 P3-01）
-            if p.poll() is None and not mark.exists():
-                p.terminate()
-                p.wait(10)
-        code, out = self.result(p)
+            release.touch()                          # 哪一步失败都先放行，再回收子进程（#405 第 5、6 轮 P3-01）
+            self.reap(p)
         self.assertEqual(code, 0, out)
         saved = self.ledger / out["order"]["no"] / "task.md"
         self.assertEqual(saved.read_text(encoding="utf-8"), FULL)
