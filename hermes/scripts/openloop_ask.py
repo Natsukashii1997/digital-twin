@@ -8,7 +8,8 @@
 记在 DigitalTwin/openloop/asks.jsonl，只追加。
 
 两个入口：
-  record  飞书里常浩问猛鬼兽进度时，猛鬼兽先 find 找到账本里的那一行，再 record 记一行（status=确认）
+  record  飞书里常浩问猛鬼兽进度时，猛鬼兽先 find 找到账本里的那一行，再 record 记一行（status=确认）；
+          查清此前为什么没主动发现后带 --cause（CAUSES 里的一类，5b-3 被追问处理），每周基线按它分
   screen  每周从 Claude 桌面会话记录里按问法粗筛（参照会话复盘找「纠正」的做法：去掉代码块、贴进来的内容、
           宿主注入、引号里的短词，只看短消息），对一遍账本，记成 status=待核；同一句话不重复记
 week：一周基线（第 10 节）：你主动追问率，加上现在已经能算的无声中断率、结果证据覆盖率、没核实审查就合并的；
@@ -32,6 +33,18 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import openloop as ol  # noqa: E402
 
 VERDICTS = ("漏收", "追问", "已报过")
+# 为什么此前没主动发现（5b-3，#360）：猛鬼兽被追问后查清了再记，每周基线按它分；不写就是没判
+CAUSES = {
+    "账本没收": "这件事不在账本里：来源没接全",
+    "没到点": "在账本里，还没到检查时间、不算停了：等的阈值太松",
+    "报法不收": "停了或在等，但日报和午晚单都不报这一类",
+    "没送到": "日报或午晚单该报，却没发出去或发失败了",
+    "没人接": "报过了，负责的人或会话没动",
+    "其他": "上面几类都不是：在回话里说清",
+}
+# 原因要和按账本判的那一类对得上：不在账本里只能是账本没收，报过了只能是没人接
+CAUSE_FITS = {"账本没收": ("漏收",), "没到点": ("追问",), "报法不收": ("追问",), "没送到": ("追问",), "没人接": ("已报过",),
+              "其他": VERDICTS}
 DEFECTS = ("漏收", "追问")
 SENT = ("sent", "sent_unverified")
 SHORT = 120          # 粗筛只看这么短的消息：长消息多是派活、贴材料，里面的「做到哪了」多半不是在追问
@@ -243,10 +256,15 @@ def judge(target, at, projects=None, folder=None, snaps=None):
             "state": "只计数" if parked else r.get("state"), "stalled": bool(r.get("stalled")), "parked": parked, "reported": seen}
 
 
-def record(question, via, at, target=None, text=None, status="确认", key=None, projects=None, extra=None, snaps=None):
-    """记一行。target 是账本编号；没有 target 只有 text = 猛鬼兽找过、账本里没有。"""
+def record(question, via, at, target=None, text=None, status="确认", key=None, projects=None, extra=None, snaps=None, cause=None,
+           save=True):
+    """记一行。target 是账本编号；没有 target 只有 text = 猛鬼兽找过、账本里没有。
+    cause 是为什么此前没主动发现（CAUSES 里的一类，要和判出来的那一类对得上），不写就不记这个字段。
+    save=False 只判不写：猛鬼兽先看判成哪一类、报过没有，再定原因。"""
     if not target and not text:
         raise Fail("要么给账本编号（--id / --pr / --session），要么用 --text 写清问的是哪件事（=找过、账本里没有）")
+    if cause is not None and cause not in CAUSES:
+        raise Fail(f"原因只认这几类：{'、'.join(CAUSES)}")
     got = judge(target, at, projects, snaps=snaps)
     if got is None:
         raise Fail(f"{ol.stamp(at)} 之前还没有账本，判不了")
@@ -254,7 +272,13 @@ def record(question, via, at, target=None, text=None, status="确认", key=None,
            "question": ol.clip(question, 200), "target": target, "text": ol.clip(text, 200) if text else None, **got, **(extra or {})}
     if key:
         rec["key"] = key
-    append(rec)
+    if cause is not None:
+        if got["verdict"] not in CAUSE_FITS[cause]:
+            raise Fail(f"按 {ol.stamp(ol.parse_ts(got['ledger_at']))} 的账本这次判成「{got['verdict']}」，原因只能选："
+                       + "、".join(c for c, fits in CAUSE_FITS.items() if got["verdict"] in fits))
+        rec["cause"] = cause
+    if save:
+        append(rec)
     return rec
 
 
@@ -431,6 +455,9 @@ def week(end_day, projects=None, folder=None):
     sure = sum(count["确认"][v] for v in DEFECTS)
     rough = sure + sum(count["待核"][v] for v in DEFECTS)
     silent = sum(1 for a in asks if a.get("status") == "确认" and a.get("verdict") == "追问" and a.get("stalled"))
+    sure_asks = [a for a in asks if a.get("status") == "确认"]
+    causes = {c: sum(1 for a in sure_asks if a.get("cause") == c) for c in CAUSES}
+    causes["没写原因"] = sum(1 for a in sure_asks if a.get("cause") not in CAUSES)
 
     def rate(n, d):
         return round(n / d, 3) if d else None
@@ -438,6 +465,7 @@ def week(end_day, projects=None, folder=None):
         "window": [str(start.date()), str((end - dt.timedelta(days=1)).date())], "generated_at": ol.iso(ol.current()),
         "ledger": {"snapshots": len(snaps), "missing_days": missing, "items": len(seen), "stalled_items": len(stalled)},
         "asks": count,
+        "causes": causes,
         "metrics": {
             "你主动追问率": {"value": rate(sure, len(seen)), "with_unchecked": rate(rough, len(seen)), "defects": sure,
                        "defects_with_unchecked": rough, "items": len(seen),
@@ -460,6 +488,7 @@ def render_week(w):
     out = [f"未闭环账本 · 一周基线｜{w['window'][0]} 到 {w['window'][1]}",
            f"你主动追问率：{pct(a['value'])}（{a['defects']} ÷ {a['items']}）｜算上待核：{pct(a['with_unchecked'])}（{a['defects_with_unchecked']} ÷ {a['items']}）",
            "  追问登记：" + "｜".join(f"{s} " + "、".join(f"{v} {w['asks'][s][v]}" for v in VERDICTS) for s in ("确认", "待核")),
+           "  为什么没早发现（确认的）：" + ("、".join(f"{c} {n}" for c, n in w["causes"].items() if n) or "这周没有"),
            f"无声中断率：{pct(m['无声中断率']['value'])}（{m['无声中断率']['silent']} ÷ {m['无声中断率']['stalled_items']}）",
            f"结果证据覆盖率：{pct(ev['rate'])}（主线 ✅ {ev['done']} 项，带提交号或 PR 号 {ev['with_evidence']} 项）",
            f"没核实审查就合并的：{mg['note'] or mg['count']}",
@@ -490,6 +519,9 @@ def main(argv=None):
     who.add_argument("--pr", help="仓库#号，如 digital-twin#211")
     who.add_argument("--session", help="会话号 local_…")
     r.add_argument("--text", help="问的是哪件事；只给它不给编号 = 找过、账本里没有，记漏收")
+    r.add_argument("--cause", choices=list(CAUSES), help="为什么此前没主动发现（查清了再写；不写就是没判）："
+                   + "；".join(f"{k}＝{v}" for k, v in CAUSES.items()))
+    r.add_argument("--dry-run", action="store_true", help="只判不记：看判成哪一类、之前报过没有，再定 --cause")
     s = sub.add_parser("screen", help="从 Claude 会话记录里粗筛追问，对账本记成待核")
     s.add_argument("--days", type=int, default=7)
     s.add_argument("--end", help="截止日（含，YYYY-MM-DD，默认昨天）")
@@ -515,9 +547,10 @@ def main(argv=None):
             return 0
         if a.cmd == "record":
             at = ol.parse_ts(a.at) if a.at else now
-            rec = record(a.question, a.via, at, target=target_of(a.id, a.pr, a.session), text=a.text)
-            print(f"记了：{rec['verdict']}" + (f"｜{rec['row']}（{rec['state']}）" if rec["row"] else f"｜{rec['target'] or rec['text']} 不在 {ol.stamp(ol.parse_ts(rec['ledger_at']))} 的账本里")
-                  + (f"｜之前报过：{'、'.join(x['where'] for x in rec['reported'])}" if rec["reported"] else ""))
+            rec = record(a.question, a.via, at, target=target_of(a.id, a.pr, a.session), text=a.text, cause=a.cause, save=not a.dry_run)
+            print(f"{'只判没记' if a.dry_run else '记了'}：{rec['verdict']}" + (f"｜{rec['row']}（{rec['state']}）" if rec["row"] else f"｜{rec['target'] or rec['text']} 不在 {ol.stamp(ol.parse_ts(rec['ledger_at']))} 的账本里")
+                  + (f"｜之前报过：{'、'.join(x['where'] for x in rec['reported'])}" if rec["reported"] else "")
+                  + (f"｜原因：{rec['cause']}" if rec.get("cause") else ""))
             return 0
         if a.cmd == "screen":
             start, end = day_range(end_day, a.days)

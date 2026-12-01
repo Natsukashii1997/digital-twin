@@ -158,6 +158,29 @@ class Record(Base):
         self.assertEqual((a[0]["at"], a[0]["target"], a[0]["question"]), ("2026-11-22T12:00:00+08:00", "pr:digital-twin#211", "0D 怎么样了"))
         self.assertEqual((a[2]["target"], a[2]["text"]), (None, "工作周报"))
 
+    def test_cause_is_optional_and_only_from_the_list(self):
+        """5b-3（#360）：查清此前为什么没主动发现再带 --cause；不写就和原来一样，不认识的类拒绝、不写行。"""
+        r = self.run_script("record", "--question", "选哪条路定了吗", "--id", QUIET["id"], "--dry-run")
+        self.assertIn("只判没记：追问", r.stdout)
+        self.assertEqual(self.asks(), [])
+        r = self.run_script("record", "--question", "选哪条路定了吗", "--id", QUIET["id"], "--cause", "没人接")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("判成「追问」，原因只能选：没到点、报法不收、没送到、其他", r.stdout)
+        self.assertEqual(self.asks(), [])
+        r = self.run_script("record", "--question", "选哪条路定了吗", "--id", QUIET["id"], "--cause", "报法不收")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("原因：报法不收", r.stdout)
+        r = self.run_script("record", "--question", "那个周报呢", "--text", "工作周报")
+        self.assertNotIn("原因", r.stdout)
+        a = self.asks()
+        self.assertEqual(a[0]["cause"], "报法不收")
+        self.assertNotIn("cause", a[1])
+        r = self.run_script("record", "--question", "x", "--id", QUIET["id"], "--cause", "不知道")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(len(self.asks()), 2)
+        with self.assertRaises(oa.Fail):
+            oa.record("x", "飞书", oa.ol.current(), target=QUIET["id"], cause="不知道")
+
     def test_bad_input_says_why_and_writes_nothing(self):
         r = self.run_script("record", "--question", "怎么样了")
         self.assertEqual(r.returncode, 1)
@@ -271,10 +294,24 @@ class Week(Base):
         self.assertEqual(m["你主动追问率"]["defects_with_unchecked"], 3)
         self.assertEqual((m["无声中断率"]["silent"], m["无声中断率"]["value"]), (1, 1.0))
         self.assertEqual(m["没核实审查就合并的"]["count"], 1)
+        self.assertEqual(w["causes"]["没写原因"], 3)   # 窗口里确认的 3 条都没写原因（11-29 那条在窗口外）
         text = oa.render_week(w)
         self.assertIn("你主动追问率：33.3%（2 ÷ 6）", text)
+        self.assertIn("为什么没早发现（确认的）：没写原因 3", text)
         self.assertIn("结果证据覆盖率：75.0%", text)
         self.assertIn("这几天没有账本快照", text)
+
+    def test_causes_counted_for_confirmed_asks_only(self):
+        rows = [("追问", "确认", "报法不收"), ("追问", "确认", "报法不收"), ("漏收", "确认", "账本没收"), ("追问", "待核", "没人接"),
+                ("已报过", "确认", None)]
+        with open(self.book / "asks.jsonl", "a", encoding="utf-8") as f:
+            for verdict, status, cause in rows:
+                rec = {"at": "2026-11-20T10:00:00+08:00", "verdict": verdict, "status": status, "stalled": False}
+                f.write(json.dumps({**rec, **({"cause": cause} if cause else {})}, ensure_ascii=False) + "\n")
+        with mock.patch.object(oa, "evidence_coverage", return_value={"done": 0, "with_evidence": 0, "rate": None, "projects": {}, "failed": {}}):
+            w = oa.week(dt.date(2026, 11, 21), PROJECTS)
+        self.assertEqual({k: v for k, v in w["causes"].items() if v}, {"报法不收": 2, "账本没收": 1, "没写原因": 1})
+        self.assertIn("为什么没早发现（确认的）：账本没收 1、报法不收 2、没写原因 1", oa.render_week(w))
 
     def test_no_merge_ledger_yet(self):
         with mock.patch.object(oa, "evidence_coverage", return_value={"done": 0, "with_evidence": 0, "rate": None, "projects": {}, "failed": {}}):
@@ -282,6 +319,7 @@ class Week(Base):
         self.assertEqual(w["metrics"]["没核实审查就合并的"]["note"], "合并放权还没上线（合并账本不存在）")
         self.assertEqual(w["metrics"]["你主动追问率"]["value"], 0.0)   # 一条追问都没有：0，不是「算不出」
         self.assertIn("一条追问登记都没有", oa.render_week(w))   # 0% 要说清楚可能是入口没装
+        self.assertIn("为什么没早发现（确认的）：这周没有", oa.render_week(w))
 
     def test_evidence_coverage_reads_done_items(self):
         text = "# x\n\n## 主线：甲｜完成 3/4\n- ✅ 一（PR #12）\n- ✅ 二 abc1234\n- ✅ 三\n- ▶ 四\n\n## 主线：甲\n- ✅ 旧的 #1\n"

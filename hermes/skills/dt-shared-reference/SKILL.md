@@ -24,7 +24,7 @@ skill_view(name="dt-shared-reference", file_path="references/<模块>.md")
 
 | 模块 | 文件 | 什么时候读 | 现在谁会读 |
 |---|---|---|---|
-| 拍板请求 | `references/decision-request.md` | 一个动作要不要先问常浩、要问时怎么问、他回了怎么带回原任务 | 还没有（5b-3 被追问、5b-4 账本处置、5b-6 失败诊断接入后会读） |
+| 拍板请求 | `references/decision-request.md` | 一个动作要不要先问常浩、要问时怎么问、他回了怎么带回原任务 | `openloop-dispose`（5b-4 账本处置）、`ask-recover`（5b-3 被追问处理）；`failure-triage`（5b-6 失败诊断）合并后也读 |
 
 以后按 `docs/技能架构.md` 第 4 节陆续加：五要素任务说明（5b-1）、授权规则说明、信息边界规则、项目上下文包、事实核验方法、收口清单。没写进上表的模块就是还没有，不要凭名字猜内容。
 
