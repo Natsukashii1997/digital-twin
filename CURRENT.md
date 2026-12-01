@@ -85,11 +85,12 @@
   - 新脚本 `hermes/scripts/task_brief.py`，接进两处：**改了已有行为**——`dispatch.py new` 原来任务文件有内容就收，现在缺五要素任何一项就不开单、说缺哪项；`autoloop_grants.py propose` 原来非空、不超过 3000 字就收，现在缺项、夹带疑似密钥 / Vault 路径 / `sensitivity:` 标记都不登记。
 - 带出的影响（单独列出）：调度器 `twin_scheduler.py` 写的任务说明只有目标和验收，打开自动开单（默认关着）的话会被 `dispatch.py new` 拦下。没替它补假内容；测试里用 `BriefTests` 钉住这一点，打开前要先给调度任务补上交付物、边界、交给谁。
 - 测试：新加 `test_task_brief.py`、`test_shared_reference.py` 的 `TaskBrief` 8 条、`test_autoloop_grants` 的拦截用例、`test_twin_scheduler.BriefTests`；改坏试验（去掉两处检查、去掉受限内容检查、某个技能不读模块）对应测试都红。全量数字见 PR。
-- 装的时候要注意（安装是 D 档，另问）：`task_brief.py` 要和 `dispatch.py`、`autoloop_grants.py` 一起装进 `~/.hermes/scripts/`，单装后两个会导入失败；dt-gate 的副本 `stage` 时整个 `hermes/scripts` 都带上；门卫目录是手工装的，重装门卫代码时要连 `task_brief.py`（照抄清单已补）。合并后没装之前，工程自检会在日报里报这三个文件缺失或不一致。
+- 装的时候要注意（安装是 D 档，另问）：`task_brief.py` 要和 `dispatch.py`、`autoloop_grants.py` 一起装进 `~/.hermes/scripts/`，单装后两个会导入失败；dt-gate 的副本 `stage` 时整个 `hermes/scripts` 都带上；门卫目录要装的文件由 `dt_gate_hub.gatekeeper_deps` 按导入链算，`task_brief.py` 在里面，`dt-gate-hub update` 会跟着换。合并后没装之前，工程自检会在日报里报这三个文件缺失或不一致。
 - 合并属于例外（`autoloop_grants.py` 在敏感路径里，L3），要常浩回「合并」。
 - 送审：PR #405，驿窗审查链 `r1a21d6dd88f00`。第 1 轮返修（P1 3、P2 3，另一条 P1 待常浩定）：标题式写法下一行是另一项时算空（P1-01）；门卫点卡批准时再核一遍，升级前登记的旧提议没过就作废（P1-02）；`dispatch.py new` 只读一次任务文件，交给车间的就是核过的那份（P1-03）；「交给谁」只点名一家时要和实际执行方一致（P2-01，**又一处已有行为变化**：原来非空就收）；门卫要装的文件改成仓库里的 `ops/gatekeeper_files.txt`、测试按导入关系核——顺带查出原手写清单还少了 `gate_github.py`（#319 起导入），照旧清单用现在的 main 重装门卫会起不来（P2-02）；调度器补五要素转 #408（P2-03）。
 - 第 2 轮：P1-01～03、P2-02 验证关闭；P2-01 改成认否定写法（「不要 Claude，给 Codex」），两家都写又没说「或」「都行」的也拦。第 3 轮在审（受审 `7c25d04`，全量 `Ran 2933 tests` OK）。
 - **P1-04 常浩 11-28 定「按缩小口径」**（登记在 `docs/DECIDED.md`）：验收句「受限内容进不了工人的任务单」本单按「明显写法脚本拦 + 技能写明不许放」算；完整的来源和密级准入另做，#410。
+- 12-01 收掉门卫文件清单：#455 已给 `dt_gate_hub` 加了 `gatekeeper_deps`（`dt-gate-hub update` 换门卫用），本单的 `ops/gatekeeper_files.txt` 和测试里另算的导入链跟它重复，删掉清单和旧测试，`gatekeeper_deps` 改按语法树算（注释、文档字符串里的字不算，解析不了就停下；现在的代码上和原来结果一样，都是 24 个文件），测试并进 `test_dt_gate_hub`。
 - 第 4 轮（11-29 收回回信）：P1-04 按决定关闭；P2-01 还剩一处，括号说明里用全角字母写执行方（「Claude（Ｃｏｄｅｘ）」）会被放过。返修：「交给谁」和受限内容检查先 NFKC 归一、去掉零宽等格式字符再比对；固定写法补列 `Claude Code`（代码早就认，文档和报错没列）。
 
 ## 2026-11-28：合并例外按「先问清单」缩小，ADR-016 修订 2（#412，常浩「都按推荐」；PR #413 已合并 `91d04bf`、已装）

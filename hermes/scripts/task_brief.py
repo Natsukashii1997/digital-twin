@@ -8,7 +8,7 @@
 两个入口共用：dispatch.py new（旧车间开单）核五要素和「交给谁」是否就是实际派的那家；autoloop_grants.propose（新底座，
 任务单给 dt-worker 看）另核不许夹带受限内容（疑似密钥、Vault 路径、sensitivity 标记），门卫点卡批准时（_decide）再核一遍，
 升级前登记的旧提议也过这道检查。受限内容只认得出明显的写法，挡的是误抄，不是完整的敏感信息识别。
-只用标准库、不 import 本仓库别的模块；门卫目录是手工装的一份副本，重装门卫时要连这个文件一起装（AGENTS 结构表 gatekeeper 一行）。
+只用标准库、不 import 本仓库别的模块；autoloop_grants 导入它，所以它在门卫的导入链上，dt-gate-hub update 换门卫目录时按 gatekeeper_deps 一起换。
 """
 import re
 import unicodedata
