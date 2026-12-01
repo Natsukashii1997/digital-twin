@@ -100,25 +100,59 @@ REASONS = (
     ("进程没清干净", "worker_exit", None), ("被中台取消", "worker_exit", None), ("被取消", "worker_exit", None),
     ("提交或交接失败", "worker_exit", None),
 )
-# 合并账本里认得的事件（merge_policy.py、merge_act.py 写的全部；测试按源码核），和各自少不了的字段
-# 按写入方的真实写法：第一组字段写入方一定写、而且不会是空值；第二组写入方一定写这个键，值可能是空（GitHub 没给）。
-# 结果记录是 merge_policy.merges() 拿来结算的：缺了结果的凭据（合上了却没有合并提交号）不能让一次合并被当成结清。
-# 测试按 merge_act.py 的源码核：这里要求的每个键，写入方那句都写了
-MERGE_EVENTS = {
-    "intent": (("id", "repo", "pr", "head"), ()),
-    "started": (("id", "pid"), ()),
-    "merged": (("id", "merge_commit"), ()),
-    "failed": (("id", "why"), ()),
-    "unsure": (("id", "why"), ()),
-    "merged_unknown": (("id",), ("head_now", "merge_commit")),
-    "not_merged": (("id", "state_now", "why"), ("head_now",)),
-    "bypass": (("repo", "pr"), ()),
-    "revert_intent": (("id", "repo", "pr"), ()),
-    "revert_opened": (("id", "repo", "pr"), ()),
-    "revert_checked": (("id", "repo", "pr"), ()),
-    "revert_unsure": (("id", "repo", "pr"), ()),
-    "revert_quiet": (("id", "repo", "pr"), ()),
+# 合并账本里认得的事件（merge_policy.py、merge_act.py 写的全部；测试按源码核），和每种事件少不了的字段、字段值要长什么样。
+# 按写入方 merge_act.py 的真实写法：每个字段写入方一定写这个键；值按下面的检查核类型和格式，不只看非空——
+# 结果记录是 merge_policy.merges() 拿来结算的，一个乱写的合并提交号也不能让一次合并被当成结清。
+SHA40 = re.compile(r"[0-9a-f]{40}")   # 同 merge_act.SHA40：GitHub 给的提交号
+
+
+def _sha(v):
+    return isinstance(v, str) and SHA40.fullmatch(v) is not None
+
+
+def _pr(v):
+    """PR 号：正整数，或只由 ASCII 数字组成的字符串（isdigit 会认「²」这类，int() 转不了，不用它）。"""
+    if isinstance(v, bool):
+        return False
+    if isinstance(v, int):
+        return v > 0
+    return isinstance(v, str) and re.fullmatch(r"[0-9]+", v) is not None and int(v) > 0
+
+
+CHECKS = {
+    "id": lambda v: isinstance(v, str) and v != "" and v == v.strip(),
+    "repo": lambda v: isinstance(v, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+", v) is not None,
+    "pr": _pr,
+    "sha": _sha,
+    "sha_or_none": lambda v: v is None or _sha(v),
+    "pid": lambda v: isinstance(v, int) and not isinstance(v, bool) and v > 0,
+    "text": lambda v: isinstance(v, str) and v.strip() != "",
+    "state": lambda v: v in ("OPEN", "CLOSED"),          # merge_act 只在 PR 关了、或开着且版本换了时写 not_merged
 }
+_REVERT = {"id": "id", "repo": "repo", "pr": "pr"}
+MERGE_EVENTS = {
+    "intent": {"id": "id", "repo": "repo", "pr": "pr", "head": "sha"},
+    "started": {"id": "id", "pid": "pid"},
+    "merged": {"id": "id", "merge_commit": "sha"},
+    "failed": {"id": "id", "why": "text"},
+    "unsure": {"id": "id", "why": "text"},
+    "merged_unknown": {"id": "id", "head_now": "sha_or_none", "merge_commit": "sha_or_none"},   # GitHub 可能没给，空是正常的
+    "not_merged": {"id": "id", "state_now": "state", "head_now": "sha_or_none", "why": "text"},
+    "bypass": {"repo": "repo", "pr": "pr"},
+    "revert_intent": _REVERT, "revert_opened": _REVERT, "revert_checked": _REVERT, "revert_unsure": _REVERT, "revert_quiet": _REVERT,
+}
+
+
+def merge_record_ok(r):
+    """一条合并账本记录是不是写入方会写出来的样子：事件认得、每个字段都在、值的类型和格式对。"""
+    need = MERGE_EVENTS.get(r.get("event"))
+    if need is None or any(k not in r or not CHECKS[c](r[k]) for k, c in need.items()):
+        return False
+    if r["event"] == "not_merged" and r["state_now"] == "OPEN" and r["head_now"] is None:
+        return False        # 开着却没合上：只有版本换了才写，开着的版本一定读到了
+    return True
+
+
 MERGE_NEEDS_INTENT = ("started", "merged", "failed", "unsure", "merged_unknown", "not_merged")
 
 
@@ -285,12 +319,10 @@ def pr_key(row):
 def merge_problems(records):
     """合并账本里语法对、内容坏的记录有几条：认不得的事件、缺少关联字段、结果记录找不到它的要合记录。
     merge_policy.merges() 会把这些静默跳过，所以这里单独数，不当成账本完整。"""
-    intents = {r.get("id") for r in records if r.get("event") == "intent" and r.get("id")}
+    intents = {r.get("id") for r in records if r.get("event") == "intent" and merge_record_ok(r)}
     bad = 0
     for r in records:
-        need = MERGE_EVENTS.get(r.get("event"))
-        if need is None or any(r.get(k) in (None, "") for k in need[0]) or any(k not in r for k in need[1]) \
-                or (r["event"] in MERGE_NEEDS_INTENT and r.get("id") not in intents):
+        if not merge_record_ok(r) or (r["event"] in MERGE_NEEDS_INTENT and r.get("id") not in intents):
             bad += 1
     return bad
 
@@ -311,17 +343,26 @@ def merge_ledger():
 def repo_names():
     """合并账本写完整仓库名（Natsukashii1997/digital-twin），账本的 PR 编号用短名（pr:digital-twin#N，openloop.key_of）。
     只按名册里登记的完整仓库名一一对应，不靠截掉 owner 去猜（别的账号下的同名仓库不会被并过来）。GitHub 的 owner 和仓库名
-    不分大小写，所以键整体转小写再对（owner 照样整个比，不丢）。名册读不了返回 None。"""
+    不分大小写，所以键整体转小写再对（owner 照样整个比，不丢）。返回（对照表, 对不上的原因）：名册读不了，或名册里两个仓库
+    的短名一样（账本的 PR 编号只用短名，分不出是哪个账号下的），对照表是 None。"""
     try:
-        return {str(p["github"]).lower(): openloop.key_of(p) for p in openloop.roster() if p.get("github")}
+        projects = [p for p in openloop.roster() if p.get("github")]
     except Exception:
-        return None
+        return None, "名册读不了"
+    names, seen = {}, {}
+    for p in projects:
+        full, short = str(p["github"]).lower(), openloop.key_of(p)
+        if short.lower() in seen and seen[short.lower()] != full:
+            return None, f"名册里 {seen[short.lower()]} 和 {full} 的短名都是 {short}，账本的 PR 编号分不出是哪个"
+        seen[short.lower()] = full
+        names[full] = short
+    return names, None
 
 
 def merge_key(m, names):
     """（账本短名, PR 号）。名册里没有的仓库保留完整名单出（不猜归属），大小写不同的并成一条；PR 号去掉前导零。"""
-    repo, pr = str(m.get("repo")), str(m.get("pr"))
-    return ((names or {}).get(repo.lower(), repo.lower()), str(int(pr)) if pr.isdigit() else pr)
+    repo, pr = str(m.get("repo")), m.get("pr")
+    return ((names or {}).get(repo.lower(), repo.lower()), str(int(pr)) if _pr(pr) else str(pr))   # 号不对的那条已算账本不完整
 
 
 def diagnose(ids=None, folder=None, now=None):
@@ -331,9 +372,9 @@ def diagnose(ids=None, folder=None, now=None):
     at = ledger.get("generated_at")
     rows = [(r, False) for r in ledger.get("rows", [])] + [(m, True) for m in ledger.get("mismatches", [])]
     pending, hold = merge_ledger()
-    names = repo_names()
+    names, why = repo_names()
     if pending and names is None:
-        hold = "；".join(x for x in (hold, "名册读不了，结果不明的合并对不上账本里的 PR") if x)
+        hold = "；".join(x for x in (hold, f"{why}，结果不明的合并对不上账本里的 PR") if x)
     by_pr = {}
     for m in pending:
         by_pr.setdefault(merge_key(m, names), []).append(m)

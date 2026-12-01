@@ -20,6 +20,7 @@ sys.path.insert(0, str(SCRIPTS))
 import failure_triage as ft  # noqa: E402
 
 AT = "2026-12-01T10:00:00+08:00"
+SHA = "a" * 40
 NOW = dt.datetime.fromisoformat("2026-12-01T12:00:00+08:00")
 
 
@@ -275,7 +276,7 @@ class Diagnose(unittest.TestCase):
 
     @staticmethod
     def intent(id_, pr, repo="Natsukashii1997/digital-twin"):
-        return json.dumps({"schema": "dt-merge-auto/1", "at": AT, "event": "intent", "id": id_, "repo": repo, "pr": pr, "head": "abc"})
+        return json.dumps({"schema": "dt-merge-auto/1", "at": AT, "event": "intent", "id": id_, "repo": repo, "pr": pr, "head": SHA})
 
     def merge_lines(self, lines):
         (self.dir / "merge/auto-merges.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -342,7 +343,20 @@ class Diagnose(unittest.TestCase):
             "合上了合并提交号是空的": {"event": "merged", "id": "m-7", "merge_commit": ""},
             "没合上没有原因": {"event": "failed", "id": "m-7", "sent": True},
             "来源不明的合并没有核对时读到的东西": {"event": "merged_unknown", "id": "m-7"},
-            "核对没合上缺 PR 状态": {"event": "not_merged", "id": "m-7", "head_now": "b", "why": "x"},
+            "核对没合上缺 PR 状态": {"event": "not_merged", "id": "m-7", "head_now": SHA, "why": "x"},
+            # 第 4 轮：非空但格式不对的，也不能当凭据
+            "合并提交号不是提交号": {"event": "merged", "id": "m-7", "merge_commit": "not-a-sha"},
+            "合并提交号是短号": {"event": "merged", "id": "m-7", "merge_commit": "abc1234"},
+            "合并提交号是大写": {"event": "merged", "id": "m-7", "merge_commit": "A" * 40},
+            "合并提交号是数字": {"event": "merged", "id": "m-7", "merge_commit": 123},
+            "来源不明的合并核对到的版本不是提交号": {"event": "merged_unknown", "id": "m-7", "head_now": "abc", "merge_commit": None},
+            "来源不明的合并提交号类型不对": {"event": "merged_unknown", "id": "m-7", "head_now": None, "merge_commit": ["x"]},
+            "核对没合上的状态不对": {"event": "not_merged", "id": "m-7", "state_now": "MERGED", "head_now": SHA, "why": "x"},
+            "核对没合上版本不是提交号": {"event": "not_merged", "id": "m-7", "state_now": "CLOSED", "head_now": "zzz", "why": "x"},
+            "开着却没读到版本": {"event": "not_merged", "id": "m-7", "state_now": "OPEN", "head_now": None, "why": "x"},
+            "原因只有空格": {"event": "unsure", "id": "m-7", "why": "   "},
+            "进程号是字符串": {"event": "started", "id": "m-7", "pid": "42"},
+            "进程号是布尔": {"event": "started", "id": "m-7", "pid": True},
         }
         for name, rec in cases.items():
             with self.subTest(name=name):
@@ -356,7 +370,8 @@ class Diagnose(unittest.TestCase):
         recs = [{"event": "started", "id": "m-1", "pid": 42, "limit": 60},
                 {"event": "failed", "id": "m-1", "why": "被拒", "sent": False, "permanent": False, "ended": None},
                 {"event": "merged", "id": "m-2", "merge_commit": "c" * 40, "base_ref": "main", "ended": AT},
-                {"event": "merged_unknown", "id": "m-3", "head_now": "abc", "merge_commit": None},
+                {"event": "merged_unknown", "id": "m-3", "head_now": SHA, "merge_commit": None},
+                {"event": "not_merged", "id": "m-3", "state_now": "OPEN", "head_now": "b" * 40, "why": "版本换了"},
                 {"event": "not_merged", "id": "m-4", "state_now": "CLOSED", "head_now": None, "why": "只读核对"},
                 {"event": "bypass", "repo": "Natsukashii1997/digital-twin", "pr": "9", "title": "t"},
                 {"event": "revert_quiet", "id": "m-2", "repo": "Natsukashii1997/digital-twin", "pr": "2"}]
@@ -368,13 +383,14 @@ class Diagnose(unittest.TestCase):
     def test_required_fields_are_written_by_writers(self):
         """DT463-P1-01 第 3 轮：这里要求的每个键，merge_act.py 里写这种事件的每一句都写了（写入方改了写法，这里会红）。"""
         src = (SCRIPTS / "merge_act.py").read_text(encoding="utf-8")
-        for event, (filled, present) in ft.MERGE_EVENTS.items():
+        for event, need in ft.MERGE_EVENTS.items():
             spans = re.findall(r'MP\.append\(\{"event": "%s",(.*?)\}\)' % event, src, re.S)
             with self.subTest(event=event):
                 self.assertTrue(spans, event)
                 for span in spans:
-                    for key in filled + present:
+                    for key in need:
                         self.assertRegex(span, rf'"{key}":', f"{event} 缺 {key}")
+                self.assertTrue(set(need.values()) <= set(ft.CHECKS))
 
     def test_merge_events_match_writers(self):
         """认得的事件就是 merge_policy.py、merge_act.py 会写的全部（那边加了新事件，这里要跟着加）。"""
@@ -416,6 +432,27 @@ class Diagnose(unittest.TestCase):
         self.assertNotIn("pr:digital-twin#7", self.kinds(r))                      # 等你、没到点：没被别人的记录拉进来
         self.assertEqual(self.kinds(r)["pr:someone/digital-twin#7"], "unknown_result")
         self.assertEqual(self.kinds(ft.diagnose(["pr:digital-twin#7"], now=NOW)), {"pr:digital-twin#7": "none"})
+
+    def test_bad_intent_fields_hold_without_crashing(self):
+        """第 4 轮：要合记录的 PR 号是「²」这类 isdigit 认、int() 转不了的，或仓库名、版本不对：算账本不完整，不抛错。"""
+        for name, rec in {"PR 号是上标数字": {"pr": "²"}, "PR 号是 0": {"pr": "0"}, "PR 号是布尔": {"pr": True},
+                          "仓库名不是 owner/仓库": {"repo": "digital-twin"}, "版本不是提交号": {"head": "abc"}}.items():
+            with self.subTest(name=name):
+                base = {"at": AT, "event": "intent", "id": "m-9", "repo": "Natsukashii1997/digital-twin", "pr": "9", "head": SHA}
+                self.merge_lines([self.intent("m-7", 7), json.dumps({**base, **rec})])
+                for r in (ft.diagnose(now=NOW), ft.diagnose(["pr:digital-twin#7"], now=NOW)):
+                    self.assertNotEqual(r["merge_ledger"], "ok")
+                    self.assertEqual(r["items"][0]["id"], "merge-ledger")
+
+    def test_two_owners_same_short_name_hold(self):
+        """DT463-P2-05：名册里两个账号下有同名仓库，账本的 PR 编号（只用短名）分不出是哪个：有结果不明的合并就先核，不并。"""
+        roster = {"projects": [{"id": "digital-twin", "github": "Natsukashii1997/digital-twin", "category": "活跃", "path": "/x/a"},
+                               {"id": "dt-fork", "github": "Other/Digital-Twin", "category": "活跃", "path": "/x/b"}]}
+        (self.dir / "projects.json").write_text(json.dumps(roster), encoding="utf-8")
+        for r in (ft.diagnose(now=NOW), ft.diagnose(["pr:digital-twin#7"], now=NOW)):
+            self.assertIn("短名都是", r["merge_ledger"])
+            self.assertEqual(r["items"][0]["id"], "merge-ledger")
+        self.assertTrue(ft.diagnose(["pr:digital-twin#7"], now=NOW)["items"][1]["how"].startswith("合并账本不完整"))
 
     def test_roster_unreadable_holds(self):
         os.remove(self.dir / "projects.json")
