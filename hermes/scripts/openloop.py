@@ -21,7 +21,7 @@ DigitalTwin/openloop/（ledger.json 当前账本、history/<日期>.json 每天�
 并到一起后状态取最需要人的，其余来源记在 links。提到不止一个开着的 PR 的不并，只在两边的 links 里互相记一笔（related）。
 
 一行的字段照规格第 4 节：id、what、state、owner、evidence、next、check_at、blocked、done_when、links、since；
-另带 source、project、evidence_at、stalled（到 check_at 证据没变）。owner 只照来源写的填，判不出来写「未知」。
+另带 source、project、evidence_at、stalled（到 check_at 证据没变；处置写的复查时间到了、记完以后没新证据也算，另记 disposition_due）。owner 只照来源写的填，判不出来写「未知」。
 「记录和事实对不上」（规格第 6 节末）单列在 mismatches：CURRENT 的节标题或主线项写着待合并 / 未合并，
 而那个 PR（或那张 issue 的 PR）已合并或已关。
 
@@ -1483,9 +1483,18 @@ def read_dispositions(folder=None):
     return latest, bad
 
 
-def attach(ledger, folder=None):
+def disposition_due(r, d, now):
+    """处置写的复查时间到了、记完以后这一行没有新证据（常浩 12-01 定，规格第 6 节）。证据时间取不到按没变算，宁可多报。"""
+    check, at, ev = parse_ts(d.get("check_at")), parse_ts(d.get("at")), parse_ts(r.get("evidence_at"))
+    return bool(check and at and now >= check and (ev is None or ev <= at))
+
+
+def attach(ledger, folder=None, now=None):
     """把处置并进账本：每行、每条对不上的多一个 disposition（它和并进来的各来源里最近的一条，没有就是 None）。
-    只加这一个字段，来源算出来的 state、owner、next、check_at 不动；账本里已经没有的编号，处置留在文件里不报错，只计数。"""
+    来源算出来的 state、owner、next、check_at 不动；账本里已经没有的编号，处置留在文件里不报错，只计数。
+    行的「停了」多一种来由（常浩 12-01 定）：处置写的复查时间到了、记完以后没有新证据，也算停了，另记 disposition_due；
+    对不上的那一类没有「停了」，不加。"""
+    now = now or current()
     latest, bad = read_dispositions(folder)
     used = set()
     for r in ledger.get("rows") or []:
@@ -1493,6 +1502,12 @@ def attach(ledger, folder=None):
         mine = [latest[i] for i in ids if i in latest]
         used.update(i for i in ids if i in latest)
         r["disposition"] = max(mine, key=lambda d: parse_ts(d["at"])) if mine else None
+        r["disposition_due"] = bool(r["disposition"]) and disposition_due(r, r["disposition"], now)
+        r["stalled"] = bool(r.get("stalled")) or r["disposition_due"]
+    rows = ledger.get("rows") or []
+    rows.sort(key=lambda r: (STATES.index(r["state"]), not r["stalled"], r.get("check_at") or "9", r["id"]))
+    if "counts" in ledger:
+        ledger["counts"]["停了"] = sum(1 for r in rows if r["stalled"])
     for m in ledger.get("mismatches") or []:
         m["disposition"] = latest.get(m["id"])
         used.update([m["id"]] if m["id"] in latest else [])
@@ -1642,7 +1657,7 @@ def scan(now=None, fetch=True, hub=None, folder=None, save=True):
     except (OSError, ValueError):
         rules = None
     hub = hub or pdaily_data.GitHub(None, wait=netwait.wait_seconds())
-    ledger = attach(build(now, roster(), hub, rules, prev=read_ledger(folder), fetch=fetch), folder)
+    ledger = attach(build(now, roster(), hub, rules, prev=read_ledger(folder), fetch=fetch), folder, now)
     if save:
         write(ledger, folder)
     return ledger
@@ -1720,7 +1735,8 @@ def render(ledger, now=None):
                        + (f"｜下次看：{stamp(parse_ts(r['check_at']))}" if r["check_at"] else "｜下次看：不催")
                        + f"｜进账本：{stamp(parse_ts(r['since']))}")
             if r.get("disposition"):
-                out.append("      " + disposition_line(r["disposition"]))
+                out.append("      " + disposition_line(r["disposition"])
+                           + ("｜⚠ 处置写的复查时间到了，记完以后没有新动静" if r.get("disposition_due") else ""))
             together = [f"{x['id']}（{x['state']}" + (f"，下一步：{x['next']}" if x["state"] in STATES[:2] and x.get("next") else "") + "）"
                         for x in r["links"] if not x.get("related")]
             nearby = [x["id"] for x in r["links"] if x.get("related")]

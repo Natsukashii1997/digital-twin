@@ -1746,8 +1746,9 @@ class Disposition(Base):
                          ("pr:dt#1", "row", "2026-11-20T18:00:00+08:00", "2026-11-20T16:05:00+08:00", "2026-11-20T16:00:00+08:00"))
         after = self.scan(now=NOW)                    # 同一时刻再扫：只多了 disposition
         for i, r in self.rows(after).items():
-            old = {k: v for k, v in self.rows(before)[i].items() if k != "disposition"}
-            self.assertEqual({k: v for k, v in r.items() if k != "disposition"}, old, i)
+            old = {k: v for k, v in self.rows(before)[i].items() if k not in ("disposition", "disposition_due")}
+            self.assertEqual({k: v for k, v in r.items() if k not in ("disposition", "disposition_due")}, old, i)
+            self.assertFalse(r["disposition_due"], i)                                   # 复查时间没到
         row = self.rows(after)["pr:dt#1"]
         self.assertEqual(row["disposition"], rec)
         self.assertNotEqual(row["next"], rec["next"])                                   # 来源的下一步照旧
@@ -1757,6 +1758,29 @@ class Disposition(Base):
         self.assertIn("处置：11-20 16:05 猛鬼兽 记｜事实：PR 等送审，还没人看｜卡在：没人送审｜谁：猛鬼兽｜"
                       "下一步：猛鬼兽 18:00 再查一次有没有人接｜下次看：11-20 18:00｜怎样算完：PR 合并或关掉｜出处：om_fixture_0001｜备注：常浩说「先等等」", text)
         self.assertEqual(text.count("处置："), 1)
+
+    def test_disposition_due_counts_as_stalled(self):
+        """常浩 12-01 定（规格第 6 节）：处置写的复查时间到了、记完以后没有新证据，也算「停了」；没到的、证据变了的不算。"""
+        self.scan()
+        rec = self.dispose("pr:dt#1", check_at="2026-11-20T18:00")
+        src = {i: r["stalled"] for i, r in self.rows(self.scan(now=NOW)).items()}
+        self.assertFalse(src["pr:dt#1"])                                               # 来源自己这时还没到点
+        early = self.rows(self.scan(now=dt.datetime(2026, 11, 20, 17, 59, tzinfo=ol.TZ)))["pr:dt#1"]
+        self.assertEqual((early["disposition_due"], early["stalled"]), (False, False))    # 处置的时间没到：不算
+        late_now = dt.datetime(2026, 11, 20, 18, 0, tzinfo=ol.TZ)
+        led = self.scan(now=late_now)
+        row = self.rows(led)["pr:dt#1"]
+        self.assertTrue(row["disposition_due"])
+        self.assertTrue(row["stalled"])
+        self.assertEqual(row["disposition"], rec)
+        self.assertEqual(led["counts"]["停了"], sum(1 for r in led["rows"] if r["stalled"]))
+        self.assertIn("⚠ 停了｜pr:dt#1", ol.render(led, now=late_now))
+        self.assertIn("处置写的复查时间到了，记完以后没有新动静", ol.render(led, now=late_now))
+        # 记完以后 PR 又推了新提交（证据变了）：处置这条不算停了
+        moved = [pr(1, "没人审的", checks=[run("test")], pushed="2026-11-20T09:30:00Z")] + self.prs[1:]   # 北京时间 17:30
+        row = self.rows(self.scan(prs=moved, now=late_now))["pr:dt#1"]
+        self.assertFalse(row["disposition_due"])
+        self.assertTrue(ol.disposition_due({"evidence_at": None}, rec, late_now))       # 证据时间取不到：按没变算，宁可多报
 
     def test_latest_wins_and_merged_part_ids_count(self):
         self.scan()
