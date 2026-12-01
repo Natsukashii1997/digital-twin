@@ -15,20 +15,26 @@
   worker_exit     工人异常退出：这一轮被取消或「停下了」而原因不属于上面几类
   external        外部依赖阻塞：等 ChatGPT 回信、等发布、等前一项
 不算故障的（在做、等常浩拍板）返回 none，账本处置和日报管它们。
+合并账本里每一条结果不明的合并都单独出一条（不管账本里那个 PR 是什么状态、还在不在）；合并账本有坏行或读不了，
+多出一条 unknown_result，并且所有 PR 那几行的处理办法前面加「先核这个 PR 合过没有」（坏行可能正好是某次合并的记录）。
+「停下了」的原因按 REASONS 逐条认（原文来自 ops/dt_worktree.py 和 autoloop_grants.check_row，测试按源码核全）；
+认不出的不给续接建议，原话交常浩看。账本里沿用旧数据的行（carried）标出原来是哪次取的，要先现查再判。
 
 每一条都带 redo=False：诊断只给方案，「准备重试」不等于「允许重试」；要重试、续接、重派，按 how 里写的人和入口办。
 
   failure_triage.py diagnose [--id 账本编号 …] [--json]
       不给 --id：诊断账本里卡住、停了、待验证的行和全部对不上的；给了只诊断这几行（找不到的列在 missing）
-环境变量：DT_OPENLOOP_DIR（同 openloop.py）、DT_PF_STATUS（门卫状态文件）、DT_NETWAIT_LOG（同 netwait.py）、
-DT_MERGE_DIR（同 merge_policy.py）。
+环境变量：DT_OPENLOOP_DIR（同 openloop.py）、DT_PF_STATUS、DT_BOOT_TIME（门卫状态，同 ops/dt_worktree.py）、
+DT_NETWAIT_LOG（同 netwait.py）、DT_MERGE_DIR（同 merge_policy.py）。
 """
 import argparse
 import datetime as dt
 import json
 import os
 import re
+import subprocess
 import sys
+import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -51,8 +57,9 @@ KINDS = {
 # 每一类的处理办法：谁来做、先做什么。都不自动重试（redo=False）
 HOW = {
     "mismatch": "交事实核对：以 GitHub、中台这些原记录为准，改记录要经原记录方；不能直接写成完成",
-    "unknown_result": "不重试、不重派，先对账：合并类看合并账本的核对（merge_policy.py status），派单类请常浩在电脑上看工人进程和出口账本"
-                      "（sudo \"/Library/Application Support/DigitalTwin/gate/bin/dt-gate-hub\" run autoloop_recovery status）",
+    "unknown_result": "不重试、不重派，先对账。合并类：gh pr view 看这个 PR 合上没有，再看合并账本的核对（merge_policy.py status）。"
+                      "派单类：请常浩在电脑上看出口账本明细（sudo \"/Library/Application Support/DigitalTwin/gate/bin/dt-gate-hub\" run autoloop_exits show）"
+                      "和恢复闸（同一入口 run autoloop_recovery status，只给开没开、冻结了哪些），工人进程看 ps -u dt-worker",
     "auth": "停下这个动作，按拍板请求模块整理给常浩：恢复、续接、重派、收掉都由他定；不能换执行方或拆单绕过",
     "env": "先查环境能不能恢复（门卫状态、等网络记录、通道在线）；环境好了再按原授权续接，续接命令由常浩在电脑上跑",
     "timeout": "看最近一次进展：在做的问负责方，到期没动静的经账本处置记一次新的下次检查时间；不自动重派",
@@ -62,28 +69,56 @@ HOW = {
     "external": "写明在等什么、下次检查时间；没到点不催，到点了提醒负责方",
     "none": "不是故障：按账本处置或日报的拍板办",
 }
-# 「停下了」的原因怎么归类（ops/dt_worktree.py 的 Refused 原因、autoloop_grants.check_row 的拒绝原因）
-AUTH_WORDS = ("凭证已冻结", "凭证已撤销", "任务已完成", "凭证已过期", "凭证不允许", "代已作废", "代次不对", "没有这张任务凭证",
-              "凭证镜像里没有这张单", "比这张单上次跑的旧")
-ENV_WORDS = ("门卫规则", "工人不开工", "读不到", "格式不对", "派单目录不对", "准备工作目录失败", "认不出提示词", "派单事件的内容读不懂",
-             "不是派单网关发来的事件")
-TIMEOUT_WORDS = ("分钟上限", "超时")
+UNRECOGNIZED = "停下的原因没认出来：不准备续接，把原话交常浩看，等他定"
+CARRIED = "这一行沿用 {} 那次的数据，这次没取到新的：先现查真实状态再判"
+MERGE_HOLD = "合并账本不完整（{}），先 gh pr view 核这个 PR 合过没有，再按下面办："
+# 「停下了」的原因怎么归类，按顺序先命中的算（ops/dt_worktree.py 的 Refused、after_run，和 check_grant / autoloop_grants.check_row
+# 的拒绝原因）。测试从 dt_worktree.py 源码里把这些原因全抽出来，每条都要认得出；那边加了新原因，这里要跟着加
+REASONS = (
+    # 先放会和后面撞词的：派单事件本身的问题是环境，不是凭证代次
+    ("派单事件的单号或代次不对", "env"),
+    ("凭证", "auth"), ("已作废", "auth"), ("代次不对", "auth"), ("比这张单上次跑的旧", "auth"), ("任务已完成", "auth"),
+    ("和凭证记的范围对不上", "auth"), ("任务单的仓库或执行方对不上", "auth"), ("续接时范围、仓库或执行方和第一轮不一样", "auth"),
+    ("分钟上限", "timeout"),
+    ("门卫规则", "env"), ("工人不开工", "env"), ("读不到", "env"), ("格式不对", "env"), ("不合格式", "env"), ("派单目录不对", "env"),
+    ("准备工作目录失败", "env"), ("提示词", "env"), ("派单事件", "env"), ("这一轮", "env"), ("事件对象不是任务单号", "env"),
+    ("不认识的事件类型", "env"), ("没有派单记录", "env"), ("没记下起点", "env"), ("取不到", "env"),
+    ("进程没清干净", "worker_exit"), ("被中台取消", "worker_exit"), ("被取消", "worker_exit"), ("提交或交接失败", "worker_exit"),
+    ("分支不见了", "worker_exit"), ("工作目录", "worker_exit"), ("代次边界", "worker_exit"),
+)
+
+
+def reason_kind(reason):
+    """「停下了」的原因归哪一类；认不出返回 None。「第 N 代…」几种按后半句认（已作废 / 比上次旧 / 没记下起点）。"""
+    for word, kind in REASONS:
+        if word in reason:
+            return kind
+    return None
+
+
 # 账本里几句固定的「卡住」原因（openloop.py dispatch_row、relay_row 的 blocked 和 evidence）
 UNKNOWN_BLOCKED = ("接单程序没消息", "停单后轮次还活着")
 AUTH_BLOCKED = ("中台没有接这张单",)
 ENV_BLOCKED = ("派单事件没送到中台",)
 CHECK_FAILED = "检查失败："
-RELAY_FAILED = "送审没送成"
+# 送审接力卡住（openloop.relay_row）：送审失败、回信没送回会话、驿窗自动往返停下
+RELAY_STUCK = ("送审没送成", "送审失败", "回信没送回会话", "驿窗自动往返停下")
+PF_STALE_SECONDS = 10 * 60   # 同 ops/dt_worktree.py
+PF_ACCOUNT = "dt-worker"
 
 
 def ev(source, at, text):
     return {"source": source, "at": at, "text": text}
 
 
-def verdict(row, kind, evidence, note=""):
+def verdict(row, kind, evidence, note="", how=None, hold=None):
+    """hold：合并账本不完整时，PR 那几行的处理办法前面加一句先核合没合过。"""
+    carried = bool(row.get("carried"))
+    lead = (MERGE_HOLD.format(hold) if hold else "") + (CARRIED.format(row.get("carried_from") or "更早") + "。" if carried else "")
     return {"id": row.get("id"), "what": row.get("what"), "project": row.get("project"), "state": row.get("state"),
-            "stalled": bool(row.get("stalled")), "kind": kind, "name": KINDS[kind], "evidence": evidence,
-            "how": HOW[kind] + (f"（{note}）" if note else ""), "redo": False}
+            "stalled": bool(row.get("stalled")), "carried": carried, "carried_from": row.get("carried_from"),
+            "kind": kind, "name": KINDS[kind], "evidence": evidence,
+            "how": lead + (how or HOW[kind]) + (f"（{note}）" if note else ""), "redo": False}
 
 
 def stop_reason(row):
@@ -92,20 +127,28 @@ def stop_reason(row):
     return b[len(openloop.STOPPED):].lstrip("：: ") if b.startswith(openloop.STOPPED) else None
 
 
-def classify(row, ledger_at, unsettled=(), env=None, mismatch=False):
+def source_of(row, ledger_at):
+    """证据出处：账本是推出来的副本，写明哪次扫的；沿用旧数据的行写明原来是哪次取的。"""
+    if row.get("carried"):
+        return f"账本（{ledger_at} 扫描；这一行沿用 {row.get('carried_from') or '更早'} 的数据）"
+    return f"账本（{ledger_at} 扫描）"
+
+
+def classify(row, ledger_at, unsettled=(), env=None, mismatch=False, hold=None):
     """一行判成哪一类。ledger_at：账本是哪次扫的（证据出处）；unsettled：这一行对应的结果不明的合并；
-    env：门卫、网络的现状（environment() 给的），只在派单类故障里附上。"""
+    env：门卫、网络的现状（environment() 给的），只在派单类故障里附上；hold：合并账本不完整的说明（只给 PR 行）。"""
     env = env or {}
-    src = f"账本（{ledger_at} 扫描）"
+    src = source_of(row, ledger_at)
     base = [ev(src, row.get("evidence_at"), row.get("evidence") or "")]
     blocked = str(row.get("blocked") or "")
     evidence = str(row.get("evidence") or "")
     if blocked:
         base.append(ev(src, row.get("evidence_at"), f"卡在：{blocked}"))
-    if mismatch:   # 对不上的一节字段不一样（openloop.mismatches_of）：记录在哪、写的什么、事实是什么
-        said = ev(f"{row.get('project')} {row.get('where') or ''}".strip(), row.get("since"), f"记录写着：{openloop.clip(row.get('text'), 120)}")
+    if mismatch:   # 对不上的一节字段不一样（openloop.mismatches_of）：since 是第一次发现，事实是这次扫描核的（沿用的除外）
+        said = ev(f"{row.get('project')} {row.get('where') or ''}".strip(), row.get("since"),
+                  f"记录写着：{openloop.clip(row.get('text'), 120)}（第一次发现于 {row.get('since')}）")
         return verdict({**row, "what": openloop.clip(row.get("text"), 80)}, "mismatch",
-                       [said, ev(src, row.get("since"), f"事实：{row.get('fact') or '（没写）'}")])
+                       [said, ev(src, None if row.get("carried") else ledger_at, f"事实：{row.get('fact') or '（没写）'}")])
     if unsettled:
         return verdict(row, "unknown_result",
                        base + [ev("合并账本", m.get("at"), f"合并请求结果不明（版本 {str(m.get('head'))[:7]}，记录 {m.get('id')}）")
@@ -115,37 +158,68 @@ def classify(row, ledger_at, unsettled=(), env=None, mismatch=False):
     reason = stop_reason(row)
     if reason is not None or any(w in blocked for w in AUTH_BLOCKED + ENV_BLOCKED):
         extra = [ev(e["source"], e["at"], e["text"]) for e in env.get("problems", [])]
-        if any(w in blocked for w in AUTH_BLOCKED) or (reason and any(w in reason for w in AUTH_WORDS)):
-            return verdict(row, "auth", base)
-        if any(w in blocked for w in ENV_BLOCKED) or (reason and any(w in reason for w in ENV_WORDS)):
-            return verdict(row, "env", base + extra)
-        if reason and any(w in reason for w in TIMEOUT_WORDS):
+        kind = "auth" if any(w in blocked for w in AUTH_BLOCKED) else "env" if any(w in blocked for w in ENV_BLOCKED) \
+            else reason_kind(reason)
+        if kind is None:   # 认不出：不当成可以续接的工人退出
+            return verdict(row, "worker_exit", base + extra, how=UNRECOGNIZED)
+        if kind == "timeout":
             return verdict(row, "timeout", base, "这张单的时限用完了，接着做要重新派")
-        return verdict(row, "worker_exit", base + extra)
+        return verdict(row, kind, base + (extra if kind in ("env", "worker_exit") else []))
     if CHECK_FAILED in evidence:
-        return verdict(row, "test_fail", base)
-    if RELAY_FAILED in evidence:
-        return verdict(row, "env", base, "送审通道的问题，重新送审前先看驿窗")
+        return verdict(row, "test_fail", base, hold=hold)
+    if row.get("source") == "relay" and row.get("state") == "卡住" or any(w in evidence or w in blocked for w in RELAY_STUCK):
+        return verdict(row, "env", base, "送审通道的问题：送审失败、回信没送回会话、驿窗自动往返停下（到顶要常浩本人授权），先看驿窗")
     if row.get("state") == "等外部":
-        return verdict(row, "external", base, "已过下次检查时间" if row.get("stalled") else "")
+        return verdict(row, "external", base, "已过下次检查时间" if row.get("stalled") else "", hold=hold)
     if row.get("stalled") and row.get("state") != "等你":
-        return verdict(row, "timeout", base + [ev(src, row.get("check_at"), "到了下次检查时间，证据没变")])
+        return verdict(row, "timeout", base + [ev(src, row.get("check_at"), "到了下次检查时间，证据没变")], hold=hold)
     if row.get("state") in ("卡住", "待验证"):
-        return verdict(row, "timeout", base, "原因账本里没写清，先只读核对真实状态")
-    return verdict(row, "none", base)
+        return verdict(row, "timeout", base, "原因账本里没写清，先只读核对真实状态", hold=hold)
+    return verdict(row, "none", base, hold=hold)
+
+
+def boot_time():
+    """本次开机时间（秒），同 ops/dt_worktree.boot_time；读不出返回 None。"""
+    if os.environ.get("DT_BOOT_TIME"):
+        return os.environ["DT_BOOT_TIME"]
+    try:
+        out = subprocess.run(["/usr/sbin/sysctl", "-n", "kern.boottime"], capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    m = re.match(r"\{ sec = (\d+),", out)
+    return m.group(1) if m else None
+
+
+def pf_problem(now_ts=None):
+    """门卫规则在不在生效：判法和工人开工前的 ops/dt_worktree.pf_problem 一样（测试逐条对照），在生效返回 None，
+    否则返回原因。这里只用来说明环境，不分临时、长期。工人侧那份装在 dt-worker 那边，主账号的安装位置没有它，所以照抄一份。"""
+    p = Path(os.environ.get("DT_PF_STATUS") or "/Library/Application Support/DigitalTwin/pf-dt-worker.status")
+    try:
+        text = p.read_text()
+        age = (now_ts or time.time()) - p.stat().st_mtime
+    except OSError:
+        return "门卫规则没装（没有状态文件）"
+    f = dict(kv.split("=", 1) for kv in text.split() if "=" in kv)
+    if f.get("state") == "applying" and 0 <= age <= PF_STALE_SECONDS:
+        return "门卫规则正在重新加载"
+    if f.get("state") != "ok":
+        return f"门卫规则没在生效（{f.get('state') or '状态不明'}：{f.get('reason', '').replace('_', ' ')[:80]}）"
+    if f.get("enabled") != "yes" or PF_ACCOUNT not in f.get("users", "").split(",") or not f.get("boot"):
+        return "门卫规则的状态不对（pf 没开、没管上 dt-worker，或状态文件是旧版）"
+    if f["boot"] != boot_time():
+        return "门卫规则还没在这次开机后核对过"
+    if not 0 <= age <= PF_STALE_SECONDS:
+        return f"门卫规则 {int(age // 60)} 分钟没刷新，开机任务可能停了"
+    return None
 
 
 def environment(now=None):
-    """门卫规则和网络的现状，只收有问题的。读不了的也算一条（不当成没问题）。"""
+    """门卫规则和网络的现状，只收有问题的。读不了的也算一条（不当成没问题）；等网络记录不存在才算最近没等过。"""
     now = now or dt.datetime.now(openloop.TZ)
     problems = []
-    pf = Path(os.environ.get("DT_PF_STATUS") or "/Library/Application Support/DigitalTwin/pf-dt-worker.status")
-    try:
-        kv = dict(line.split("=", 1) for line in pf.read_text(encoding="utf-8").split() if "=" in line)
-        if kv.get("state") != "ok":
-            problems.append(ev(f"门卫状态文件 {pf}", kv.get("at"), f"state={kv.get('state')} {kv.get('reason', '')}".strip()))
-    except OSError as e:
-        problems.append(ev(f"门卫状态文件 {pf}", None, f"读不了（{type(e).__name__}）"))
+    pf = pf_problem(now.timestamp())
+    if pf:
+        problems.append(ev("门卫状态文件", None, pf))
     try:
         since = now - dt.timedelta(hours=6)
         for line in netwait.log_path().read_text(encoding="utf-8").splitlines()[-200:]:
@@ -156,8 +230,10 @@ def environment(now=None):
                 continue
             if at >= since and r.get("ok") is False:
                 problems.append(ev("等网络记录", r.get("at"), f"{r.get('kind')} 等网络没等到：{r.get('error', '')}"))
-    except OSError:
+    except FileNotFoundError:
         pass   # 没有记录就是最近没等过网络
+    except OSError as e:
+        problems.append(ev(f"等网络记录 {netwait.log_path()}", None, f"读不了（{type(e).__name__}）"))
     return {"problems": problems[-5:]}
 
 
@@ -166,31 +242,54 @@ def pr_key(row):
     return (m.group(1), m.group(2)) if m else None
 
 
+def merge_ledger():
+    """（结果不明的合并, 有问题时的说明或 None）。坏行可能正好是某次合并的要合或结果记录，有坏行就不算完整。"""
+    try:
+        bad = merge_policy.lines()[1]
+        pending = merge_policy.unsettled()
+    except Exception as e:   # 读不了：不当成没有结果不明的
+        return [], f"读不了：{type(e).__name__}"
+    return pending, (f"有 {bad} 行坏的，可能漏了结果不明的合并" if bad else None)
+
+
 def diagnose(ids=None, folder=None, now=None):
     ledger = openloop.read_ledger(folder)
     if not ledger:
         return {"ok": False, "why": f"读不了账本 {(folder or openloop.out_dir()) / 'ledger.json'}（还没扫过，或文件坏了）"}
     at = ledger.get("generated_at")
     rows = [(r, False) for r in ledger.get("rows", [])] + [(m, True) for m in ledger.get("mismatches", [])]
+    pending, hold = merge_ledger()
+    by_pr = {}
+    for m in pending:
+        by_pr.setdefault((str(m.get("repo")), str(m.get("pr"))), []).append(m)
+    known = {r.get("id") for r, _ in rows}
     if ids:
         picked = [(r, mm) for r, mm in rows if r.get("id") in ids]
-        missing = [i for i in ids if i not in {r.get("id") for r, _ in picked}]
-    else:
-        picked = [(r, mm) for r, mm in rows if mm or r.get("stalled") or r.get("state") in ("卡住", "待验证")]
-        missing = []
-    try:
-        pending = merge_policy.unsettled()
-        merge_ok = True
-    except Exception:   # 合并账本读不了：不当成没有结果不明的
-        pending, merge_ok = [], False
+    else:   # 有问题的行，加上合并账本里每一个结果不明的 PR（不管账本里它什么状态）
+        picked = [(r, mm) for r, mm in rows if mm or r.get("stalled") or r.get("state") in ("卡住", "待验证")
+                  or (pr_key(r) in by_pr)]
     env = environment(now)
     out = []
     for r, mm in picked:
         k = pr_key(r)
-        mine = [m for m in pending if k and (m.get("repo"), str(m.get("pr"))) == k]
-        out.append(classify(r, at, mine, env, mm))
-    return {"ok": True, "ledger_at": at, "merge_ledger": "ok" if merge_ok else "读不了，结果不明的合并没核",
-            "items": out, "missing": missing}
+        out.append(classify(r, at, by_pr.get(k, []) if k else [], env, mm, hold if k else None))
+    # 合并账本里结果不明、账本里却没有这个 PR 的（已合并、已关闭，或这次没扫到）：照样单出一条
+    for (repo, pr), ms in sorted(by_pr.items()):
+        id_ = f"pr:{repo}#{pr}"
+        if id_ in known or (ids and id_ not in ids):
+            continue
+        out.append(verdict({"id": id_, "what": f"合并记录 {', '.join(str(m.get('id')) for m in ms)}", "project": repo},
+                           "unknown_result", [ev("合并账本", m.get("at"), f"合并请求结果不明（版本 {str(m.get('head'))[:7]}，记录 {m.get('id')}）；"
+                                                 "账本里没有这个 PR（可能已合并或关闭）") for m in ms]))
+    if hold and not ids:
+        out.insert(0, {"id": "merge-ledger", "what": "合并账本", "project": None, "state": None, "stalled": False, "carried": False,
+                       "carried_from": None, "kind": "unknown_result", "name": KINDS["unknown_result"],
+                       "evidence": [ev(f"合并账本 {merge_policy.ledger_path()}", None, hold)],
+                       "how": "合并账本不完整：所有和合并有关的恢复建议先停，请常浩看合并账本（merge_policy.py status）并核对最近合并的 PR",
+                       "redo": False})
+    reported = {x["id"] for x in out}
+    missing = [i for i in (ids or []) if i not in reported]
+    return {"ok": True, "ledger_at": at, "merge_ledger": hold or "ok", "items": out, "missing": missing}
 
 
 def show(result):
@@ -200,7 +299,7 @@ def show(result):
     if not result["items"]:
         lines.append("没有要诊断的事。")
     for x in result["items"]:
-        lines.append(f"\n[{x['name']}] {x['id']}  {x['what'] or ''}")
+        lines.append(f"\n[{x['name']}] {x['id']}  {x['what'] or ''}" + ("（沿用旧数据）" if x.get("carried") else ""))
         for e in x["evidence"]:
             lines.append(f"  证据：{e['source']} {e['at'] or ''} {e['text']}")
         lines.append(f"  怎么办：{x['how']}")
