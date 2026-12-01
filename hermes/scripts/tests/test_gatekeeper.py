@@ -10,6 +10,7 @@ import sys
 import tempfile
 import textwrap
 import threading
+import time
 import types
 import unittest
 from pathlib import Path
@@ -19,6 +20,7 @@ HERE = Path(__file__).parent
 sys.path.insert(0, str(HERE.parent))
 sys.path.insert(0, str(HERE))
 import autoloop_answer as A  # noqa: E402
+import autoloop_exits as E  # noqa: E402
 import autoloop_feishu as F  # noqa: E402
 import autoloop_recovery as Rv  # noqa: E402
 import gatekeeper as G  # noqa: E402
@@ -66,6 +68,16 @@ def event(value, eid="ev_1", operator=OWNER, chat=CHAT, mid="om_gate_msg_0001", 
 
 
 REAL_CODE_TRUSTED = G.code_trusted
+FAKE_TAT = "t-fake-tenant-token"
+ENTRY_DT = {"DT_ROSTER": G.GATE_ROOT + "/repo/" + "a" * 40 + "/projects.json", "DT_HUB": "http://127.0.0.1:3350",
+            "DT_GRANTS_STATUS": G.GATE_SHARED + "/grants/status.json", "DT_GRANTS_TASKS": G.GATE_SHARED + "/tasks"}
+
+
+def fake_tat(test):
+    """换租户令牌要连飞书：除专测 tenant_token 的用例外一律换成假令牌（测试隔离也不许对外连）。"""
+    p = mock.patch.object(G, "tenant_token", lambda: FAKE_TAT)
+    p.start()
+    test.addCleanup(p.stop)
 
 
 def skip_code_trust(test):
@@ -76,9 +88,95 @@ def skip_code_trust(test):
     test.addCleanup(p.stop)
 
 
+class TenantToken(unittest.TestCase):
+    """11-23 真机：lark-cli 1.0.96 的环境变量凭据只读现成的租户令牌，门卫在进程里用密钥换（直连、缓存、不外露）。"""
+    def setUp(self):
+        skip_code_trust(self)
+        G.drop_tenant_token()
+        self.addCleanup(G.drop_tenant_token)
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        t = Path(self.tmp.name)
+        sec = t / "home/.dt/gate-app.secret"
+        sec.parent.mkdir(parents=True)
+        sec.write_text("topsecret\n")
+        os.chmod(sec, 0o600)
+        env = mock.patch.dict(os.environ, {"DT_GATE_HOME": str(t / "gate"), "DT_GATE_SECRET_FILE": str(sec)})
+        env.start()
+        self.addCleanup(env.stop)
+        G.setup(APP)
+        self.reqs, self.replies, self.handlers = [], [], []
+
+    def opener(self, *handlers):
+        self.handlers.append(handlers)
+        test = self
+
+        class Resp:
+            def __init__(self, body):
+                self.body = body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self):
+                return self.body
+
+        class Opener:
+            def open(self, req, timeout=None):
+                test.reqs.append((req.full_url, req.get_method(), json.loads(req.data), timeout))
+                got = test.replies.pop(0)
+                if isinstance(got, BaseException):
+                    raise got
+                return Resp(json.dumps(got).encode() if isinstance(got, dict) else got)
+        return Opener()
+
+    def call(self):
+        with mock.patch.object(G.urllib.request, "build_opener", self.opener):
+            return G.tenant_token()
+
+    def test_exchanges_directly_and_caches_until_near_expiry(self):
+        self.replies = [{"code": 0, "msg": "ok", "tenant_access_token": "t-1", "expire": 7200},
+                        {"code": 0, "msg": "ok", "tenant_access_token": "t-2", "expire": 7200}]
+        self.assertEqual(self.call(), "t-1")
+        url, method, body, timeout = self.reqs[0]
+        self.assertEqual((url, method), (G.TAT_URL, "POST"))
+        self.assertEqual(body, {"app_id": APP, "app_secret": "topsecret"})
+        proxy = [h for h in self.handlers[0] if isinstance(h, G.urllib.request.ProxyHandler)]
+        self.assertEqual([h.proxies for h in proxy], [{}])               # 不经代理（代理解 TLS 能看到密钥）
+        self.assertEqual(self.call(), "t-1")                             # 缓存着：没再请求
+        self.assertEqual(len(self.reqs), 1)
+        base = time.monotonic()
+        with mock.patch.object(G.time, "monotonic", lambda: base + 7200 - G.TAT_MARGIN + 1):
+            self.assertEqual(self.call(), "t-2")                         # 快过期了：重新换
+        self.assertEqual(len(self.reqs), 2)
+
+    def test_failures_are_send_errors_without_secrets(self):
+        for reply in ({"code": 10014, "msg": "app secret invalid topsecret"}, {"code": 0, "expire": 7200},
+                      {"code": 0, "tenant_access_token": "t", "expire": "7200"}, b"not json",
+                      OSError("timed out")):
+            self.replies = [reply]
+            with self.assertRaises(F.SendError) as e:
+                self.call()
+            self.assertNotIn("topsecret", str(e.exception))
+            self.assertIn("租户令牌", str(e.exception))
+        self.assertEqual(G._TAT, {})                                     # 失败不缓存
+
+    def test_invalid_token_reply_from_lark_cli_drops_the_cache(self):
+        G._TAT[APP] = ("t-old", time.monotonic() + 7200)
+        with mock.patch.object(G.GATE, "command", lambda args: (["x"], {})), \
+                mock.patch.object(G.TW, "run_lark", side_effect=F.SendError("查机器人失败：Invalid access token for authorization")):
+            with self.assertRaises(F.SendError):
+                G.GATE.lark(["api", "GET", "/open-apis/bot/v3/info"], "查机器人")
+        self.assertEqual(G._TAT, {})
+
+
 class Base(unittest.TestCase):
     def setUp(self):
         skip_code_trust(self)
+        fake_tat(self)
         G._BUS.clear()
         self.addCleanup(G._BUS.clear)
         G._OFFLINE[0] = None
@@ -227,10 +325,26 @@ class Config(Base):
             with mock.patch.object(G.sys, "flags", types.SimpleNamespace(isolated=1, no_site=0, dont_write_bytecode=1)):
                 with self.assertRaisesRegex(F.Fail, "-I -S -B"):
                     G.launch_ok()
-            entry_env = {"PATH": G.ENTRY_PATH, "LANG": "en_US.UTF-8", "SDKROOT": "/x", "__CF_USER_TEXT_ENCODING": "0x0"}
+            entry_env = {"PATH": G.ENTRY_PATH, "LANG": "en_US.UTF-8", "SDKROOT": "/x", "__CF_USER_TEXT_ENCODING": "0x0",
+                         "DT_HUB_LISTENER_UID": str(os.geteuid()), **ENTRY_DT}
             with mock.patch.object(G.sys, "flags", flags):
                 with self.assertRaisesRegex(F.Fail, "环境没被清空"):   # L3 第 2 轮 P1-04：没经入口的 env -i
                     G.launch_ok()
+                no_listener = {k: v for k, v in entry_env.items() if k != "DT_HUB_LISTENER_UID"}
+                for env in (no_listener, {**entry_env, "DT_HUB_LISTENER_UID": str(os.geteuid() + 1)}):
+                    with mock.patch.dict(os.environ, env, clear=True):   # 中台监听核对没写、或不是运行账号：不起
+                        with self.assertRaisesRegex(F.Fail, "DT_HUB_LISTENER_UID"):
+                            G.launch_ok()
+                bad = [{k: v for k, v in entry_env.items() if k != name} for name in ENTRY_DT]   # 派单卡要的位置少一个都不起
+                bad += [{**entry_env, "DT_ROSTER": "/Library/Application Support/projects.json"},   # autoloop_grants 的落空默认
+                        {**entry_env, "DT_ROSTER": G.GATE_ROOT + "/repo/../../x/projects.json"},
+                        {**entry_env, "DT_HUB": "http://10.0.0.2:3350"},
+                        {**entry_env, "DT_GRANTS_STATUS": "/tmp/status.json"},
+                        {**entry_env, "DT_GRANTS_TASKS": "/tmp/tasks"}]
+                for env in bad:
+                    with mock.patch.dict(os.environ, env, clear=True):
+                        with self.assertRaisesRegex(F.Fail, "名册、中台地址"):
+                            G.launch_ok()
                 with mock.patch.dict(os.environ, entry_env, clear=True):
                     with self.assertRaisesRegex(F.Fail, "不属 root"):        # 临时目录属本账号，不属 root
                         G.launch_ok()
@@ -251,6 +365,18 @@ class Config(Base):
                 with self.assertRaisesRegex(F.Fail, "-I -S -B"):
                     G.run()
                 card_loop.assert_not_called()
+
+    def test_entry_listener_check_keeps_channel_key_away_from_other_listeners(self):
+        """入口写的 DT_HUB_LISTENER_UID 生效后：3350 上在听的不是门卫自己的账号，门卫不带通道钥匙去，算没发出去。"""
+        opened = []
+        with mock.patch.dict(os.environ, {"DT_HUB_LISTENER_UID": str(os.geteuid())}), \
+                mock.patch.object(F, "hub_target", lambda channel="feishu": ("http://127.0.0.1:3350", "k")), \
+                mock.patch.object(F.hub_listener, "listener_uids", lambda *a, **k: [os.geteuid() + 1]), \
+                mock.patch.object(F.urllib.request.OpenerDirector, "open", lambda *a, **k: opened.append(a)):
+            with self.assertRaises(F.HubError) as e:
+                F.hub("GET", "/v1/cards/next?wait=1")
+        self.assertFalse(e.exception.sent)
+        self.assertEqual(opened, [])
 
     def test_main_checks_code_before_importing_siblings(self):
         """P1-04：作为主程序启动时，导入同目录脚本之前先核；目录别人能改就退出，同目录被换掉的脚本一行都不跑。"""
@@ -291,8 +417,86 @@ class Config(Base):
         self.assertFalse((Path(os.environ["DT_GATE_HOME"]) / "app.json").exists())
         sh = (HERE.parent.parent.parent / "ops/dt_gatekeeper.sh").read_text(encoding="utf-8")
         self.assertIn("exec /usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin", sh)
+        self.assertIn("GATE_UID=$(/usr/bin/id -u dt-gate)", sh)          # 中台监听核对写死成 dt-gate 的 uid
+        self.assertIn('DT_HUB_LISTENER_UID="$GATE_UID"', sh)
+        self.assertIn('GATE_ROOT="%s"' % G.GATE_ROOT, sh)                # 入口和门卫核的是同一个位置
+        self.assertIn('GATE_SHARED="%s"' % G.GATE_SHARED, sh)
+        for name in ENTRY_DT:
+            self.assertIn(f'{name}="', sh)
         self.assertIn('/usr/bin/python3 -I -S -B "$GATE_DIR/gatekeeper.py" "$@"', sh)
         self.assertEqual(subprocess.run(["/bin/sh", "-n", str(HERE.parent.parent.parent / "ops/dt_gatekeeper.sh")]).returncode, 0)
+
+    def test_entry_reads_roster_and_hub_from_the_gate_copy(self):
+        """0E-3c：入口每次启动从 dt_gate_hub 的 current.json / state.json 现读名册和中台地址（副本按提交号分目录，
+        stage / update 换了也跟得上）；不在 GATE_ROOT/repo/ 下、名册不是普通文件、中台不是 127.0.0.1 就不起。"""
+        sh = (HERE.parent.parent.parent / "ops/dt_gatekeeper.sh").read_text(encoding="utf-8")
+        code = sh.split("<<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
+        root = Path(self.tmp.name) / "gate"
+        repo = root / "repo" / ("b" * 40)
+        repo.mkdir(parents=True)
+        (repo / "projects.json").write_text("{}")
+
+        def run(cur, state):
+            (root / "current.json").write_text(json.dumps(cur))
+            (root / "state.json").write_text(json.dumps(state))
+            return subprocess.run(["/usr/bin/python3", "-I", "-S", "-B", "-", str(root)], input=code, text=True,
+                                  capture_output=True, env={"PATH": "/usr/bin:/bin"})
+        r = run({"repo": {"dir": str(repo)}}, {"hub_url": "http://127.0.0.1:3350"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.splitlines(), [os.path.realpath(repo / "projects.json"), "http://127.0.0.1:3350"])
+        other = Path(self.tmp.name) / "elsewhere"
+        other.mkdir()
+        (other / "projects.json").write_text("{}")
+        (root / "repo" / "link").symlink_to(other)
+        for cur, state in (({"repo": {"dir": str(other)}}, {"hub_url": "http://127.0.0.1:3350"}),   # 副本不在 repo/ 下
+                           ({"repo": {"dir": str(root / "repo" / "link")}}, {"hub_url": "http://127.0.0.1:3350"}),  # 链接出去
+                           ({"repo": {"dir": str(root / "repo" / "nope")}}, {"hub_url": "http://127.0.0.1:3350"}),  # 没有名册
+                           ({"repo": {"dir": str(repo)}}, {"hub_url": "http://10.0.0.2:3350"}),
+                           ({"repo": {"dir": str(repo)}}, {})):
+            self.assertNotEqual(run(cur, state).returncode, 0, (cur, state))
+
+    def test_bus_socket_path_must_fit_macos_limit(self):
+        """11-24 真机第 6 步：配置目录在 ~/Library/Application Support/DigitalTwin/gate/lark-cli 下，总线套接字 105 字节，
+        超过 macOS 上限（103），lark-cli 起不来总线。默认配置目录挪到 ~/.dt/lark；超长时 bus_sock、doctor 报错，run 直接不起。"""
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("DT_GATE_SECRET_FILE", None)
+            self.assertEqual(G.lark_dir(), Path("~/.dt/lark").expanduser())
+        real_app = "cli_ab890cf1cd395d03"
+        with mock.patch.object(G, "app_id", lambda: real_app):
+            with mock.patch.object(G, "lark_dir", lambda: Path("/Users/dt-gate/.dt/lark")):
+                self.assertLessEqual(len(G.bus_sock().encode()), G.SUN_PATH_MAX)
+            old = Path("/Users/dt-gate/Library/Application Support/DigitalTwin/gate/lark-cli")
+            self.assertGreater(len(str(old / "events" / real_app / "bus.sock").encode()), G.SUN_PATH_MAX)   # 旧位置确实超长
+            with mock.patch.object(G, "lark_dir", lambda: old):
+                with self.assertRaisesRegex(F.Fail, "105 字节，超过 macOS 上限 103"):
+                    G.bus_sock()
+                out = G.doctor()
+                self.assertIn("超过 macOS 上限", out["bus_sock"]["error"])
+                self.assertFalse(out["ok"])
+                with mock.patch.object(G, "launch_ok"), mock.patch.object(G, "cards_trusted"), \
+                        mock.patch.object(G.F, "run") as card_loop, mock.patch.object(G, "consume_once") as consume:
+                    with self.assertRaisesRegex(F.Fail, "套接字"):
+                        G.run()
+                card_loop.assert_not_called()
+                consume.assert_not_called()
+
+    def test_daemon_runs_the_entry_as_dt_gate_and_sets_no_environment(self):
+        """0E-3c 常驻：LaunchDaemon 以 dt-gate 身份跑 root 装的入口 run，不写环境变量（入口 env -i 自己定，写了门卫也会拒起），
+        开机自起、退出了重起，日志在 root 预先建好的目录里。"""
+        import plistlib
+        with open(HERE.parent.parent.parent / "ops/cn.digital-twin.gate.gatekeeper.plist", "rb") as f:
+            p = plistlib.load(f)
+        sh = (HERE.parent.parent.parent / "ops/dt_gatekeeper.sh").read_text(encoding="utf-8")
+        entry = "/Library/Application Support/DigitalTwin/bin/gatekeeper"
+        self.assertIn(entry, sh)                                       # 和入口脚本里写的装法同一个位置
+        self.assertEqual(p["Label"], "cn.digital-twin.gate.gatekeeper")
+        self.assertEqual(p["UserName"], "dt-gate")
+        self.assertEqual(p["ProgramArguments"], [entry, "run"])
+        self.assertNotIn("EnvironmentVariables", p)
+        self.assertTrue(p["RunAtLoad"] and p["KeepAlive"])
+        self.assertEqual(p["Umask"], 0o077)
+        self.assertEqual(p["StandardOutPath"], "/Library/Logs/DigitalTwin/gate/gatekeeper.log")
+        self.assertEqual(p["StandardErrorPath"], p["StandardOutPath"])
 
     @unittest.skipUnless(sys.platform == "darwin", "ACL 只在 macOS 上核")
     def test_acl_allow_entry_is_detected(self):
@@ -305,10 +509,30 @@ class Config(Base):
         self.assertTrue(G.allow_acl(Path(self.tmp.name) / "missing"))  # 读不出来也不认
 
 
+class ExitsReader(Base):
+    """#255 L3 P2-22：门卫进程里，出口账本对账读私聊用门卫自己的身份（门卫发的消息只有门卫看得到）。"""
+    def test_reconcile_reads_with_the_gatekeeper_identity(self):
+        self.lark.calls.clear()
+        with mock.patch.dict(os.environ, {"DT_EXITS_LARK_PROFILE": "cli_mengguishou"}), \
+                mock.patch("subprocess.run", side_effect=AssertionError("不该走猛鬼兽的登录配置")):
+            self.assertEqual(E.lark_read(["im", "+chat-messages-list", "--chat-id", CHAT], "对账"), {})
+        self.assertEqual(self.lark.calls, [["im", "+chat-messages-list", "--chat-id", CHAT]])
+        self.lark.fail.add("对账")
+        with self.assertRaisesRegex(E.Unreachable, "对账"):       # 门卫读失败：当读不到，保持结果不明
+            E.lark_read(["im", "+chat-messages-list"], "对账")
+
+    def test_switching_back_to_the_default_bot_restores_the_profile_reader(self):
+        F.use(F.Bot())                                          # 换回猛鬼兽：对账照旧走 DT_EXITS_LARK_PROFILE
+        self.assertIsNone(E._READER[0])
+        F.use(G.GATE)
+        self.assertIsNotNone(E._READER[0])
+
+
 class RealCommand(unittest.TestCase):
     """GateBot 真的起 lark-cli 子进程：凭据只经环境变量给，不继承别的环境，身份固定 --as bot。"""
     def setUp(self):
         skip_code_trust(self)
+        fake_tat(self)
 
     def test_env_carries_only_credentials_and_bot_identity(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -337,7 +561,10 @@ class RealCommand(unittest.TestCase):
             self.assertEqual(seen["argv"][:2], ["im", "+messages-send"])
             self.assertEqual(seen["env"]["LARKSUITE_CLI_APP_ID"], APP)
             self.assertEqual(seen["env"]["LARKSUITE_CLI_APP_SECRET"], "topsecret")
-            self.assertEqual(seen["env"]["LARKSUITE_CLI_CONFIG_DIR"], str(t / "gate/lark-cli"))
+            self.assertEqual(seen["env"]["LARKSUITE_CLI_TENANT_ACCESS_TOKEN"], FAKE_TAT)   # 1.0.96 只认现成令牌（11-23 真机）
+            self.assertEqual(seen["env"]["LARKSUITE_CLI_CONFIG_DIR"], str(t / "home/.dt/lark"))    # 密钥旁边的短路径
+            with mock.patch.dict(os.environ, env):                       # 总线日志和配置目录是同一处（11-24 真机）
+                self.assertEqual(G.bus_log_file().parents[2], Path(seen["env"]["LARKSUITE_CLI_CONFIG_DIR"]))
             self.assertNotIn("HTTPS_PROXY", seen["env"])                  # 不经代理（审查 P2-10：代理解 TLS 能看到密钥）
             self.assertNotIn("DT_SHOULD_NOT_LEAK", seen["env"])
             self.assertFalse([k for k in seen["env"] if k.startswith(("DT_", "HERMES_", "LARK_"))])
@@ -763,6 +990,7 @@ class SharedLoop(unittest.TestCase):
             return 0
         with mock.patch.object(F, "run", lambda ready=None: None), mock.patch.object(G, "consume_once", consume), \
                 mock.patch.object(G, "launch_ok", lambda: None), mock.patch.object(G, "cards_trusted", lambda: None), \
+                mock.patch.object(G, "bus_sock", lambda: "/x/bus.sock"), \
                 mock.patch.object(G.time, "sleep", lambda s: None), mock.patch("builtins.print"):
             with self.assertRaises(SystemExit) as cm:
                 G.run()
@@ -937,7 +1165,7 @@ READY = "[event] ready event_key=card.action.trigger"
         os.chmod(exe, 0o755)
         sec = Path(os.environ["DT_GATE_SECRET_FILE"])
         if not sec.exists():
-            sec.parent.mkdir(parents=True)
+            sec.parent.mkdir(parents=True, exist_ok=True)               # ~/.dt 可能已经有（总线日志也在它下面的 lark/）
             sec.write_text("s\n")
             os.chmod(sec, 0o600)
             G.setup(APP)

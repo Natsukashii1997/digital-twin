@@ -95,6 +95,18 @@ class Job(unittest.TestCase):
         self.assertEqual(self.run_job(now=NOON).returncode, 0)                 # 第二天中午是另一档
         self.assertEqual(len(self.sends()), 2)
 
+    def test_late_evening_run_after_midnight_keeps_its_own_slot(self):
+        """#420：21:00 那次半夜才开跑，记成前一天的晚间单，不占第二天的午间单。"""
+        self.reply("🧾 晚间单 · 11-20")
+        late = "2026-11-21T00:39:00+08:00"
+        self.assertEqual(self.run_job(now=late).returncode, 0)
+        (a,) = self.sends()
+        self.assertEqual(json.loads(a[a.index("--content") + 1])["header"]["title"]["content"], "🧾 晚间单 · 11-20")
+        self.assertEqual(self.runs()[-1]["slot"], "2026-11-20-晚")
+        self.reply("🧾 午间单 · 11-21")
+        self.assertEqual(self.run_job(now=NOON).returncode, 0)                # 当天中午那张照常发
+        self.assertEqual([x["slot"] for x in self.runs()], ["2026-11-20-晚", "2026-11-21-午"])
+
     def test_nothing_hands_on_sends_nothing_and_says_nothing(self):
         r = self.run_job(rows=(DECIDE,))
         self.assertEqual((r.returncode, r.stdout), (0, ""), r.stderr)

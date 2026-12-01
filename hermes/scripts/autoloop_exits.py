@@ -38,7 +38,9 @@ executing 先落盘 → 这个动作已经开始（撤不回），冻结的输�
 
   autoloop_exits.py show [--json]                       只读：账本、冻结的范围
   autoloop_exits.py settle --key K --result done|failed --note 说明 --confirm   常浩核实后手动结算一条核不清的
-环境变量：DT_EXITS_DB、DT_GH、DT_LARK_CLI、DT_EXITS_LARK_PROFILE（对账读飞书用哪个机器人的登录配置）。不调用 AI。
+环境变量：DT_EXITS_DB、DT_LARK_CLI、DT_EXITS_LARK_PROFILE（对账读飞书用哪个机器人的登录配置；门卫进程里改由
+autoloop_feishu.use 经 use_reader 换成门卫自己的身份，不看这个变量）。对账读 GitHub 一律用 dt-gate 的最小环境和 root 装的
+gh 副本（gate_github.py，没配好记连不上），不从环境变量换 gh（测试在进程内换 TEST_GH）。不调用 AI。
 """
 import argparse
 import contextlib
@@ -60,6 +62,7 @@ KINDS = ("push_branch", "open_pr", "send_feishu", "merge")
 KEY = re.compile(r"^(push_branch|open_pr|send_feishu|merge):[\w./@:+-]{1,300}$")
 SCOPE = re.compile(r"^(task|repo|card|chat):[\w./@:+-]{1,200}$")
 UNSETTLED = ("executing", "unknown", "unreconciled")
+TEST_GH = None                              # 测试、演练在进程内换成假 gh 的路径；不经环境变量（0E-4 审查 P2-1）
 HARD_STALE = dt.timedelta(minutes=30)       # executing 超过这么久还活着：报「疑似卡住」，继续冻结，不改状态
 SEND_SETTLE = dt.timedelta(minutes=5)       # 飞书消息列表可能滞后：这么久以后还找不到，记核不清交常浩（不判没发）
 SCHEMA_VERSION = 1
@@ -392,13 +395,15 @@ def in_flight(scope):
 
 
 # ---------- 对账（只读外部系统） ----------
-def _run(cmd, timeout=60):
+def _run(cmd, timeout=60, env=None):
+    import gate_github as GG
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env,
+                           cwd=env["HOME"] if env else None)       # 最小环境用 dt-gate 的空家目录当工作目录
     except (OSError, subprocess.SubprocessError) as e:
         raise Unreachable(f"{Path(cmd[0]).name} 跑不起来或超时（{type(e).__name__}）")
     if r.returncode != 0:
-        raise Unreachable(f"{Path(cmd[0]).name} 失败：{(r.stderr or r.stdout).strip()[:200]}")
+        raise Unreachable(f"{Path(cmd[0]).name} 失败：{GG.mask(r.stderr or r.stdout).strip()[:200]}")
     return r.stdout
 
 
@@ -406,7 +411,8 @@ def read_push(t, row, now):
     """远端分支正好是这次的头提交 → 做成；其余一律核不清，交常浩 settle（L3 第 3 轮 P1-10）。
     远端还是推之前的样子（target 的 before：没有这条分支，或续推前的旧提交）也不判没做成：推上去之后分支被删、被重置回
     旧提交，看起来和没推过一样，git 远端给不出「这次推送没到过」的可靠证据，凭当前提交授权重推可能推第二次。"""
-    out = _run(["git", "-c", "core.hooksPath=/dev/null", "ls-remote", t["remote"], f"refs/heads/{t['branch']}"])
+    env = None if str(t["remote"]).startswith("file://") else _readback_env(False)  # 本地裸仓库只在测试、演练里出现；读不带令牌
+    out = _run(["git", "-c", "core.hooksPath=/dev/null", "ls-remote", t["remote"], f"refs/heads/{t['branch']}"], env=env)
     sha = out.split()[0] if out.split() else None
     if sha == t["head"]:
         return "done", {"remote_head": sha}
@@ -416,8 +422,23 @@ def read_push(t, row, now):
     return None, ev
 
 
+def _readback_env(auth):
+    """对账读真 GitHub 用 dt-gate 的最小环境（gate_github.readback_env，0E-4；代理照开关文件，关了开关也能读）：
+    auth=True 带令牌给 gh。没配好 → 连不上，保持结果不明。"""
+    import gate_github as GG
+    try:
+        return GG.readback_env(auth)
+    except GG.NotReady as e:
+        raise Unreachable(f"发布凭据没就绪：{e}")
+
+
 def _gh():
-    return os.environ.get("DT_GH", "gh")
+    """(gh 路径, 环境)：测试、演练在进程内注入的假 gh（TEST_GH）继承当前环境；否则一律用 root 装的 gh 副本和发布凭据，
+    不看环境变量（和受信发布「远端和 gh 都不从环境变量取」一致，0E-4 审查 P2-1）。"""
+    if TEST_GH:
+        return TEST_GH, None
+    import gate_github as GG
+    return GG.GH, _readback_env(True)
 
 
 def read_pr(t, row, now):
@@ -425,8 +446,9 @@ def read_pr(t, row, now):
     头提交一致，L3 第 3 轮 P2-04——同名分支的 fork PR 不算）→ 做成；一个也没有 → 没做成（GitHub 的 PR 删不掉，
     --state all 看得到关掉的）；多个或对不上 → 核不清。"""
     import autoloop_publish as P                 # 放函数里：受信发布导入本模块
-    prs = json.loads(_run([_gh(), "pr", "list", "-R", t["github"], "--head", t["branch"], "--state", "all",
-                           "--json", P.PR_FIELDS]) or "[]")
+    gh, env = _gh()
+    prs = json.loads(_run([gh, "pr", "list", "-R", t["github"], "--head", t["branch"], "--state", "all",
+                           "--json", P.PR_FIELDS], env=env) or "[]")
     ours = [p for p in prs if P.pr_is_ours(p, t["github"], t["branch"], t["head"])]
     if len(ours) == 1 and len(prs) == 1:
         return "done", {"pr": ours[0].get("url"), "number": ours[0].get("number")}
@@ -437,8 +459,9 @@ def read_pr(t, row, now):
 
 def read_merge(t, row, now):
     """PR 已合并且合并时的头提交是这次的 → 做成（记合并提交）；还开着、头提交没变 → 没做成；其他 → 核不清。"""
-    p = json.loads(_run([_gh(), "pr", "view", str(t["number"]), "-R", t["github"], "--json",
-                         "state,headRefOid,mergeCommit"]) or "{}")
+    gh, env = _gh()
+    p = json.loads(_run([gh, "pr", "view", str(t["number"]), "-R", t["github"], "--json",
+                         "state,headRefOid,mergeCommit"], env=env) or "{}")
     if p.get("state") == "MERGED" and p.get("headRefOid") == t["head"] and (p.get("mergeCommit") or {}).get("oid"):
         return "done", {"merge_commit": p["mergeCommit"]["oid"]}
     if p.get("state") == "OPEN" and p.get("headRefOid") == t["head"]:
@@ -446,9 +469,23 @@ def read_merge(t, row, now):
     return None, {"state": p.get("state"), "head": p.get("headRefOid")}
 
 
+_READER = [None]
+
+
+def use_reader(fn):
+    """换对账读飞书的机器人（autoloop_feishu.use 换成门卫时调）：fn(args, what) 以那个机器人的身份跑只读 lark-cli、
+    返回 data，出错抛异常。门卫发的消息只有门卫看得到，对账必须用同一个机器人读（#255 L3 P2-22）。"""
+    _READER[0] = fn
+
+
 def lark_read(args, what):
-    """以机器人身份只读调 lark-cli。用哪个机器人的登录配置由 DT_EXITS_LARK_PROFILE 定（默认猛鬼兽应用；0E 搬进 dt-gate 后
-    改成门卫应用——对账读的必须是**发这条消息的那个机器人**能看到的会话，不为对账把别的机器人凭据复制过来，审查 P2-02）。"""
+    """以机器人身份只读调 lark-cli。换过机器人（门卫，use_reader）就用它，否则用 DT_EXITS_LARK_PROFILE 指的登录配置
+    （默认猛鬼兽应用）——对账读的必须是**发这条消息的那个机器人**能看到的会话，不为对账把别的机器人凭据复制过来，审查 P2-02。"""
+    if _READER[0] is not None:
+        try:
+            return _READER[0](args, what)
+        except Exception as e:                   # 门卫的 lark-cli 跑不起来、报错、输出读不懂：一律当读不到（保持不明）
+            raise Unreachable(f"{what}：{str(e)[:200] or type(e).__name__}")
     import tidings_weekly as W
     profile = os.environ.get("DT_EXITS_LARK_PROFILE") or W.PROFILE
     try:
@@ -479,9 +516,12 @@ def _walk(x):
             yield from _walk(v)
 
 
+MARKER_KEYS = ("autoloop", "gate_grant")
+
+
 def is_ours(m, t):
     """这条消息是不是本次发出的那条（审查 P1-05）：机器人发的、消息类型对、有消息号，并且
-    卡片：某个按钮回调值里正好是 {"autoloop": 令牌}；文字：正文里有这次的随机标记。只在整份 JSON 里搜到令牌不算。"""
+    卡片：某个按钮回调值里正好是 {"autoloop": 令牌}（门卫派单确认卡是 {"gate_grant": 令牌}，target 里 marker_key 写明）；文字：正文里有这次的随机标记。只在整份 JSON 里搜到令牌不算。"""
     if (m.get("sender") or {}).get("sender_type") != "app" or not m.get("message_id"):
         return False
     if m.get("msg_type") != t.get("msg_type", "interactive"):
@@ -492,7 +532,10 @@ def is_ours(m, t):
     except ValueError:
         return False
     if t.get("msg_type", "interactive") == "interactive":
-        return any(d.get("autoloop") == t["marker"] for d in _walk(content))
+        key = t.get("marker_key", "autoloop")      # 中台卡片按钮带 autoloop 令牌；门卫派单确认卡带 gate_grant 令牌（0E-3b）
+        if key not in MARKER_KEYS:
+            return False
+        return any(d.get(key) == t["marker"] for d in _walk(content))
     return isinstance(content, dict) and t["marker"] in str(content.get("text") or "")
 
 
@@ -590,6 +633,13 @@ def settle(key, result, note, confirm=False, ref=None):
             raise Refused("只有「核不清」的条目能手动结算；结果不明的先对账")
         log(con, key, result, f"常浩确认：{note[:200]}" + (f"（{ref}）" if ref else ""))
     return {"key": key, "state": result, **({"ref": ref} if ref else {})}
+
+
+def attempt(key):
+    """只读：这个幂等键在账本里的那一行（dict，outcome 已解析），没有返回 None。门卫收尾过期的派单确认卡时用（#369 P2-01）。"""
+    with db(write=False) as con:
+        r = con.execute("SELECT key, state, outcome FROM exits WHERE key = ?", (key,)).fetchone()
+    return r and {"key": r["key"], "state": r["state"], "outcome": json.loads(r["outcome"] or "{}")}
 
 
 def show():

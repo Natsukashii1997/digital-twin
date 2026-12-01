@@ -4,13 +4,16 @@
 用飞书「门卫」应用的身份把中台 feishu 通道的卡片发到常浩私聊，自己经飞书长连接直接收卡片点击（不经 Hermes 网关、
 不经秘书），核对点击人是绑定的常浩、聊天是绑定的私聊、点的是登记的那条卡片消息、令牌和版本都对，再用 feishu 通道钥匙
 把回答交给中台。发卡、改卡、报送达、本人点击状态机、对账、卡片库全部复用 autoloop_feishu / autoloop_answer（换成
-GateBot），这里只多三样：门卫应用凭据、身份绑定、收点击。
+GateBot），这里只多四样：门卫应用凭据、身份绑定、收点击、派单确认卡（批 0E-3b）。
 
 凭据（常浩 11-19 定：真凭据存成账号家目录里只有它能读的文件，不用钥匙串）：
   应用编号  DigitalTwin/gate/app.json（setup --app-id 写）
   应用密钥  ~/.dt/gate-app.secret（常浩亲手贴进 dt-gate，600、属 dt-gate、不能是链接；不经任何 AI）
-  lark-cli 经环境变量 LARKSUITE_CLI_APP_ID / LARKSUITE_CLI_APP_SECRET 拿凭据（本机 1.0.96 实测认这两个变量、
-  不碰钥匙串），配置目录单独放 DigitalTwin/gate/lark-cli/。lark-cli 本体必须是绝对路径、从 / 起每一级只有 root 或
+  lark-cli 经环境变量拿凭据，配置目录单独放 ~/.dt/lark/（路径要短：事件总线的套接字建在里面，见 lark_dir），不碰钥匙串：LARKSUITE_CLI_APP_ID /
+  LARKSUITE_CLI_APP_SECRET 之外还要 LARKSUITE_CLI_TENANT_ACCESS_TOKEN——1.0.96 的环境变量凭据只读现成的租户令牌、
+  不会拿密钥自己换（11-23 真机 doctor 报 no access token available；实测发消息、查机器人、event consume 启动都要它，
+  consume 拉起的事件总线再用 App ID 和密钥连长连接）。所以门卫在进程里用密钥向飞书换租户令牌（tenant_token：
+  直连、不经代理，缓存到过期前 10 分钟，不落盘、不打印），换不到按「发不出去」处理。lark-cli 本体必须是绝对路径、从 / 起每一级只有 root 或
   dt-gate 能改（DT_GATE_LARK_CLI，默认 /Library/Application Support/DigitalTwin/bin/lark-cli）：别人能换掉它就能偷密钥。
 代码信任（L3 P1-04）：真正的保证在部署：门卫脚本装在 root 所有、只有 root 能改的目录（不许有符号链接，导入前递归核）；所有命令（常驻的 run 和
   手动的 setup、doctor、bind）都只经 root 装的入口 ops/dt_gatekeeper.sh 跑：清空环境、用 /usr/bin/python3 -I -S -B、
@@ -24,9 +27,18 @@ GateBot），这里只多三样：门卫应用凭据、身份绑定、收点击�
 断开、重连、lark-cli 或总线报丢事件时暂停领卡（丢事件还私聊提醒常浩再点），领到卡、发出去之前再看一次（L3 P1-03、P2-02）。
 点击在长连接断开期间点的，飞书会在卡片上提示失败，常浩再点一次即可。每条回调核对：
   - event_id 第一次见（gate.db 的 events 表，先记再办：同一条回调最多办一次）；host = im_message；只认按钮，不认表单；
-  - 按钮值只有两种：{"autoloop": 令牌, "o": 选项号, "v": 版本号}（中台卡片）、{"gate_bind": 绑定码}（绑定卡），多一个字段都不认；
+  - 按钮值只有三种：{"autoloop": 令牌, "o": 选项号, "v": 版本号}（中台卡片）、{"gate_bind": 绑定码}（绑定卡）、
+    {"gate_grant": 卡片令牌, "a": "ok" | "no"}（派单确认卡），多一个字段都不认；
   - 中台卡片：回调必须带消息号，交给 autoloop_answer.answer 核点击人 = 绑定的 open_id、聊天 = 绑定的私聊、消息号 = 登记的
     卡片消息、令牌、选项、版本，之后照 0B-4a 的状态机走（排队、在途、结果不明、对账、本人优先）。
+派单确认卡（批 0E-3b，ADR-015 §3.3：派单批准只认门卫卡上的点击，常浩 11-23 定删掉打字批准、卡片沿用丙版、要「不派」）：
+  秘书经 3353 窄窗口递的提议由 autoloop_grants.propose 登记（不发消息）；run 里的派单卡线程每 2 秒（同领中台卡片：绑定了、
+  收点击在线才做）把过期的提议标成作废，给还没发卡的提议以门卫身份发确认卡（autoloop_cardview.render_grant，按钮只带
+  卡片令牌和批准 / 不派；走出口账本，幂等键 send_feishu:grant-card-<提议号>，结果不明不重发），把定了结果的卡原地改成结果。
+  点击：核过点击人 = 绑定的 open_id、聊天 = 绑定的私聊、回调带消息号，交 autoloop_grants.decide 核令牌、消息号 = 登记的卡片
+  消息、没过期没定过，批准时再核内容哈希、名册、中台派单规则，才签凭证、发中台事件；之后马上把卡改成结果。卫士的凭据只在
+  本进程里，网关脚本和 3353 窗口碰不到。凭证库、名册、镜像的位置照 autoloop_grants 的环境变量（DT_GRANTS_DB、DT_ROSTER …），
+  0E-3c 装门卫时写进入口脚本。
 身份绑定（ADR-015 §3.2：门卫的 open_id 由 dt-gate 自己从常浩的一次点击取得并登记，不从猛鬼兽配置复制、不接受秘书声明）：
   分两步（L3 第 1 轮 P1-01：不能谁点了绑定卡就算常浩，要点卡的人和操作 dt-gate 终端的人是同一个人）：
   ① bind start --email <常浩的飞书邮箱> | --open-id <ou_…>：只有 dt-gate 账号里能发起；发一张绑定卡（按钮带一次性绑定码，
@@ -62,6 +74,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.request
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -167,7 +180,9 @@ if __name__ == "__main__":                       # 作为主程序：导入同�
 
 sys.path.insert(0, str(HERE))
 import autoloop_answer as A  # noqa: E402
+import autoloop_cardview as CV  # noqa: E402
 import autoloop_feishu as F  # noqa: E402
+import autoloop_grants as AG  # noqa: E402
 import tidings_weekly as TW  # noqa: E402
 
 EVENT_KEY = "card.action.trigger"
@@ -190,8 +205,12 @@ CONNECT_WAIT = 120                        # 秒：总线 ready 后，飞书长�
 READY_WAIT = 120                          # 秒：consume 起来后一直不打就绪标记，超过这么久也重起（#255 复核 P2-2）
 NOTICE_RETRY_WINDOW = 50 * 60             # 秒：通知只在这么久内自动重发（飞书幂等键只保证一小时内去重），过了交人工核查
 ENTRY_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
-ENTRY_ENV = {"PATH", "LANG", "CPATH", "LIBRARY_PATH", "MANPATH", "SDKROOT", "__CF_USER_TEXT_ENCODING"}   # 入口 env -i 之后，
-#   /usr/bin/python3（xcrun 转发壳）自己会补后五个（本机 11-20 实测），别的变量出现就说明没经入口
+ENTRY_ENV = {"PATH", "LANG", "CPATH", "LIBRARY_PATH", "MANPATH", "SDKROOT", "__CF_USER_TEXT_ENCODING",
+             "DT_HUB_LISTENER_UID", "DT_ROSTER", "DT_HUB", "DT_GRANTS_STATUS", "DT_GRANTS_TASKS"}
+#   入口 env -i 之后，/usr/bin/python3（xcrun 转发壳）自己会补 CPATH 到 __CF_USER_TEXT_ENCODING 这五个（本机 11-20 实测）；
+#   DT_ 开头的由入口定（0E-3c，和 dt_gate_hub.py gate_env 一致）；别的变量出现就说明没经入口
+GATE_ROOT = "/Library/Application Support/DigitalTwin/gate"   # dt_gate_hub 的 root 副本（current.json 指当前副本）
+GATE_SHARED = "/Users/Shared/dt-gate"                         # 凭证镜像、任务单（dt_gate_hub shared()）
 EVENT_KEEP = 30 * 86400                  # 秒：回调去重记录留这么久（飞书重投远短于这个）
 DEFAULT_LARK = "/Library/Application Support/DigitalTwin/bin/lark-cli"
 SCHEMA = """
@@ -223,6 +242,27 @@ def gate_home():
 
 def secret_file():
     return Path(os.environ.get("DT_GATE_SECRET_FILE") or "~/.dt/gate-app.secret").expanduser()
+
+
+SUN_PATH_MAX = 103                        # 字节：macOS 的 unix 套接字路径上限（sockaddr_un.sun_path 104 字节，含结尾的 0）
+
+
+def lark_dir():
+    """lark-cli 的配置目录（LARKSUITE_CLI_CONFIG_DIR）：和密钥同在 dt-gate 自己的 ~/.dt 下，即 ~/.dt/lark。
+    不放 gate_home 下：lark-cli 1.0.96 把事件总线的 unix 套接字建在 <配置目录>/events/<应用编号>/bus.sock，
+    放在 ~/Library/Application Support/DigitalTwin/gate/lark-cli 下有 105 字节，超过上限，总线起不来
+    （11-24 真机第 6 步：bus did not become ready within 3s，退出码 5）；~/.dt/lark 下约 60 字节。"""
+    return secret_file().parent / "lark"
+
+
+def bus_sock():
+    """事件总线套接字的路径；字节数超过 SUN_PATH_MAX 就抛 Fail（lark-cli 会一直起不来总线，门卫跟着退避重试，原因看不出来）。"""
+    p = lark_dir() / "events" / app_id() / "bus.sock"
+    n = len(os.fsencode(str(p)))
+    if n > SUN_PATH_MAX:
+        raise F.Fail(f"lark-cli 事件总线的套接字路径 {p} 有 {n} 字节，超过 macOS 上限 {SUN_PATH_MAX}，总线起不来；"
+                     "配置目录要放短一点的位置")
+    return str(p)
 
 
 def trusted(path, what, checked=None):
@@ -355,12 +395,26 @@ def launch_flags():
 
 
 def launch_env():
-    """防误用：PATH 正好是入口写的，除入口给的 PATH、LANG 和 xcrun 转发壳自己补的几个外没有别的变量。只核变量名，
+    """防误用：PATH 正好是入口写的，除入口给的 PATH、LANG、DT_ 几个和 xcrun 转发壳自己补的几个外没有别的变量，
+    DT_HUB_LISTENER_UID 等于运行账号的 uid（中台监听核对，见 hub_listener），名册、中台、镜像、任务单是入口给的那种位置。
+    只核变量名和这几个值的样子，
     直接跑 Python 的人照样能凑出这套环境，所以它不是「走过入口」的证明（L3 第 3 轮 P1-04-B）；真正的边界是 root 装的
     入口、固定解释器、root 代码目录和 LaunchDaemon（0E-3c 实装验收）。"""
     extra = sorted(set(os.environ) - ENTRY_ENV)
     if os.environ.get("PATH") != ENTRY_PATH or extra:
         raise F.Fail(f"门卫只经入口脚本跑（环境没被清空：{', '.join(extra[:5]) or 'PATH 不对'}）")
+    if os.environ.get("DT_HUB_LISTENER_UID") != str(os.geteuid()):
+        # 中台由 dt-gate 自己跑（0E-2）：门卫带钥匙连中台前要核端口上在听的是本账号（hub_listener）。没设就不核，
+        # 别的账号抢先占了 3350 门卫会把通道钥匙交给它，所以必须有、且等于运行账号（#255 合并后补，常浩 11-23「启用前单独修」）
+        raise F.Fail("门卫只经入口脚本跑（入口没写中台监听核对 DT_HUB_LISTENER_UID，或不是运行账号的 uid）")
+    roster = os.environ.get("DT_ROSTER") or ""
+    # 派单卡要的凭证位置（0E-3b / 0E-3c）：名册在 root 副本里、中台在本机，镜像和任务单在共享目录。缺了 autoloop_grants
+    # 会落回默认值（名册去找门卫代码目录上两级的 projects.json，那里没有），所以入口必须给、且是入口给的那种
+    if not (roster.startswith(GATE_ROOT + "/repo/") and roster.endswith("/projects.json") and "/../" not in roster) \
+            or not (os.environ.get("DT_HUB") or "").startswith("http://127.0.0.1:") \
+            or os.environ.get("DT_GRANTS_STATUS") != GATE_SHARED + "/grants/status.json" \
+            or os.environ.get("DT_GRANTS_TASKS") != GATE_SHARED + "/tasks":
+        raise F.Fail("门卫只经入口脚本跑（入口没写名册、中台地址或凭证镜像、任务单的位置，或不是入口给的那种）")
 
 
 def launch_ok():
@@ -392,6 +446,44 @@ def lark_cli():
 _LARK_OK = set()
 
 
+# ---------- 租户令牌 ----------
+TAT_URL = "https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal"   # LARKSUITE_CLI_BRAND=feishu
+TAT_MARGIN = 600                          # 秒：离过期不到这么久就重新换（飞书在剩不到 30 分钟时才发新令牌）
+_TAT = {}                                 # 应用编号 -> (令牌, 过期的 monotonic 时刻)；只在内存里
+_TAT_LOCK = threading.Lock()
+
+
+def tenant_token():
+    """门卫应用的租户令牌（tenant_access_token），给 lark-cli 子进程用。直连飞书（不经代理：代理解 TLS 就能看到密钥，
+    同 lark-cli 子进程不传代理变量），缓存到过期前 TAT_MARGIN 秒；不落盘、不打印、不进日志。换不到抛 SendError。"""
+    app = app_id()
+    with _TAT_LOCK:
+        hit = _TAT.get(app)
+        now = time.monotonic()
+        if hit and hit[1] - now > TAT_MARGIN:
+            return hit[0]
+        body = json.dumps({"app_id": app, "app_secret": read_secret()}).encode()
+        req = urllib.request.Request(TAT_URL, data=body, method="POST",
+                                     headers={"Content-Type": "application/json; charset=utf-8"})
+        try:
+            with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=15) as r:
+                d = json.loads(r.read().decode())
+        except (OSError, ValueError) as e:      # 连不上、超时、HTTP 错误、回的不是 JSON
+            raise F.SendError(f"换门卫的租户令牌失败（{type(e).__name__}）")
+        tok, exp = (d.get("tenant_access_token"), d.get("expire")) if isinstance(d, dict) else (None, None)
+        if not isinstance(d, dict) or d.get("code") != 0 or not isinstance(tok, str) or not tok \
+                or type(exp) is not int or exp <= 0:
+            code = d.get("code") if isinstance(d, dict) else None
+            raise F.SendError(f"换门卫的租户令牌失败（飞书返回 code {code}）")   # 不带 msg：只给错误码
+        _TAT[app] = (tok, now + exp)
+        return tok
+
+
+def drop_tenant_token():
+    with _TAT_LOCK:
+        _TAT.clear()
+
+
 # ---------- 门卫机器人 ----------
 class GateBot(F.Bot):
     name = "门卫"
@@ -404,7 +496,8 @@ class GateBot(F.Bot):
         home = private_dir(gate_home())
         env = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": str(Path.home()), "LANG": "en_US.UTF-8",
                "LARKSUITE_CLI_APP_ID": app_id(), "LARKSUITE_CLI_APP_SECRET": read_secret(),
-               "LARKSUITE_CLI_BRAND": "feishu", "LARKSUITE_CLI_CONFIG_DIR": str(private_dir(home / "lark-cli")),
+               "LARKSUITE_CLI_TENANT_ACCESS_TOKEN": tenant_token(),
+               "LARKSUITE_CLI_BRAND": "feishu", "LARKSUITE_CLI_CONFIG_DIR": str(private_dir(lark_dir())),
                "LARKSUITE_CLI_LOG_DIR": str(private_dir(home / "lark-cli-log")),
                "LARKSUITE_CLI_NO_UPDATE_NOTIFIER": "1", "LARKSUITE_CLI_NO_SKILLS_NOTIFIER": "1"}
         return env
@@ -418,7 +511,12 @@ class GateBot(F.Bot):
 
     def lark(self, args, what):
         cmd, env = self.command([*args, "--as", "bot", "--format", "json"])
-        return TW.run_lark(cmd, what, env)
+        try:
+            return TW.run_lark(cmd, what, env)
+        except F.SendError as e:
+            if "access token" in str(e).lower():  # 飞书说令牌不对（被提前作废等）：丢掉缓存，下一次重新换
+                drop_tenant_token()
+            raise
 
     def send_text(self, chat, text, key):
         self.lark(["im", "+messages-send", "--chat-id", chat, "--msg-type", "text",
@@ -758,6 +856,13 @@ def _handle(ev):
             return {"ok": False, "pending_confirm": True, "notify_error": str(e)[:120]}
         except F.Fail as e:
             return {"ok": False, "quiet": True, "why": str(e)}
+    if set(value) == {"gate_grant", "a"}:
+        if not AG.CARD_TOKEN.match(str(value["gate_grant"])) or value["a"] not in AG.CHOICES:
+            return {"ok": False, "quiet": True, "why": "派单确认卡的按钮值不对"}
+        try:
+            return handle_grant(ev, value["gate_grant"], value["a"])
+        except Quiet as e:
+            return {"ok": False, "quiet": True, "why": str(e)}
     if set(value) != {"autoloop", "o", "v"} or type(value["o"]) is not int or type(value["v"]) is not int \
             or not F.TOKEN_RE.match(str(value["autoloop"])):
         return {"ok": False, "quiet": True, "why": "不是门卫认的按钮"}
@@ -769,6 +874,170 @@ def _handle(ev):
     if said:
         A.tell(A.identities()[1], said)          # 只回绑定的私聊
     return {**rec, "said": bool(said)}
+
+
+# ---------- 派单确认卡（批 0E-3b）----------
+GRANT_EVERY = 2                                  # 秒：派单卡线程多久看一次凭证库
+GRANT_RETRY = 30                                 # 秒：同一张卡发不出去（或结果不明在对账）隔多久再试
+_GRANT_TRIED = {}
+
+
+def grant_content(p):
+    token = p["card_token"]
+    return CV.render_grant(p, lambda a: {"gate_grant": token, "a": a}, mark=f"令牌尾号 {token[-4:]}")
+
+
+def send_grant_card(p, chat):
+    """以门卫身份把一张派单确认卡发到绑定的私聊，走出口账本（先记账再发，结果不明不重发、对上账回原消息号）。
+    发成了记消息号；确定没发出去的下一轮再试；结果不明记 unsure（之后每轮照样交出口账本，由它对账）。"""
+    import autoloop_exits as E
+    code, token = p["code"], p["card_token"]
+    content = grant_content(p)
+
+    def do():
+        try:
+            return {"message_id": F.send_card(chat, content, f"dt-grant-card-{code}")}
+        except F.SendError as e:                 # 同中台卡片：只有 lark-cli 根本没跑起来才算确定没发出去（审查 P1-05）
+            if "跑不起来" in str(e) and "Timeout" not in str(e):
+                raise E.Definite(str(e))
+            raise
+    try:
+        got = E.guard("send_feishu", f"send_feishu:grant-card-{code}", f"chat:grant-{code}",
+                      {"chat": chat, "marker": token, "marker_key": "gate_grant", "msg_type": "interactive"}, do)
+    except (E.Definite, E.Refused) as e:          # 没发出去 / 闸关着、范围冻着：留着下一轮再试
+        return {"code": code, "ok": False, "why": str(e)[:200]}
+    except Exception as e:                       # noqa: BLE001  结果不明：出口账本已记、闸已关
+        AG.mark_card(code, unsure=f"{type(e).__name__}: {str(e)[:200]}")
+        return {"code": code, "ok": False, "unsure": True}
+    mid = got.get("message_id")
+    if not MSG_RE.match(mid or ""):              # 账本说发过却没有消息号（人工结算没填）：不猜
+        AG.mark_card(code, unsure="出口账本记这张卡已发出，但没有消息号，请常浩按消息号结算")
+        return {"code": code, "ok": False, "unsure": True}
+    AG.mark_card(code, mid)
+    return {"code": code, "ok": True, "message_id": mid}
+
+
+def close_grant_card(p):
+    """定了结果的卡原地改成结果（没有按钮）。改成了记 closed；改不成下一轮再试，过了通知重试窗口就不再改、只记日志。"""
+    try:
+        GATE.lark(["im", "messages", "patch", "--message-id", p["card_message"],
+                   "--data", json.dumps({"content": json.dumps(grant_content(p), ensure_ascii=False)}, ensure_ascii=False)],
+                  "改派单确认卡")
+    except F.SendError as e:
+        if A._age(p["decided_at"]) > NOTICE_RETRY_WINDOW:
+            AG.card_closed(p["code"])
+            return {"code": p["code"], "ok": False, "gave_up": True, "why": str(e)[:200]}
+        return {"code": p["code"], "ok": False, "why": str(e)[:200]}
+    AG.card_closed(p["code"])
+    return {"code": p["code"], "ok": True, "closed": p["decision"]}
+
+
+def settle_unsent_card(p):
+    """过期作废、但卡片消息号一直没登记上的提议（#369 P2-01）：只看出口账本、只读对账，不再发卡。
+    账本记着发成了 → 补登记消息号（下一步按 cards_to_close 改成灰卡）；确定没发出去或根本没发过 → 收尾，没有卡要改；
+    在做或结果不明 → 对一次账（对账先把进程确认已结束的「在做」扫成不明；进程还在或查不清的保持在做），对不上留到下一轮；核不清 → 私聊提醒常浩一次，留着等他在 dt-gate 用 autoloop_exits settle 结算。"""
+    import autoloop_exits as E
+    code = p["code"]
+    key = f"send_feishu:grant-card-{code}"
+    row = E.attempt(key)
+    if row and row["state"] in ("executing", "unknown"):   # 「在做」可能是强杀留下的：reconcile 先按进程在不在扫成不明（#369 第 4 轮 P2-01）
+        E.reconcile(scope=f"chat:grant-{code}")
+        row = E.attempt(key)
+    if row is None:
+        AG.card_closed(code, note="没发过确认卡")
+        return {"code": code, "ok": True, "settled": "never_sent"}
+    if row["state"] == "failed":
+        AG.card_closed(code, note="确认卡确定没发出去")
+        return {"code": code, "ok": True, "settled": "not_sent"}
+    if row["state"] == "done" and MSG_RE.match(row["outcome"].get("message_id") or ""):
+        AG.mark_card(code, row["outcome"]["message_id"])
+        return {"code": code, "ok": True, "settled": "found", "message_id": row["outcome"]["message_id"]}
+    if row["state"] in ("unreconciled", "done"):           # done 却没有消息号：同核不清，不猜
+        F.alert(f"gate-grant-unsure-{code}", f"派单确认卡（提议 {code}）发没发出去核不清，提议已过期作废、不会签凭证；"
+                f"如果私聊里有这张卡，它的按钮点了也不认。请在 dt-gate 核实后用 autoloop_exits settle --key {key} 结算。",
+                every=None)
+        return {"code": code, "ok": False, "unreconciled": True}
+    return {"code": code, "ok": False, "state": row["state"]}     # 还在不明或在做：下一轮再对
+
+
+def grant_cards_once():
+    """派单卡线程的一轮：没绑定、收点击不在线就不做；先把过期的标成作废，再发该发的卡，过期但消息号没登记上的只对账收尾，
+    最后改该改的卡。返回这一轮做了什么。"""
+    if not_ready():
+        return []
+    AG.expire_due()
+    chat = binding()["chat_id"]
+    done = []
+    for p in AG.cards_to_send():
+        if time.monotonic() - _GRANT_TRIED.get(p["code"], -GRANT_RETRY) < GRANT_RETRY:
+            continue
+        _GRANT_TRIED[p["code"]] = time.monotonic()
+        done.append(send_grant_card(p, chat))
+    for p in AG.cards_to_settle():
+        key = f"settle-{p['code']}"
+        if time.monotonic() - _GRANT_TRIED.get(key, -GRANT_RETRY) < GRANT_RETRY:
+            continue
+        _GRANT_TRIED[key] = time.monotonic()
+        done.append(settle_unsent_card(p))
+    for p in AG.cards_to_close():
+        key = f"close-{p['code']}"
+        if time.monotonic() - _GRANT_TRIED.get(key, -GRANT_RETRY) < GRANT_RETRY:
+            continue
+        _GRANT_TRIED[key] = time.monotonic()
+        done.append(close_grant_card(p))
+    return done
+
+
+def grant_loop():
+    """常驻：每 GRANT_EVERY 秒一轮；一轮出错只记日志，不弄死线程。"""
+    while True:
+        try:
+            for rec in grant_cards_once():
+                print(json.dumps({"at": F.now(), "grant_card": rec}, ensure_ascii=False), flush=True)
+        except Exception as e:                   # noqa: BLE001
+            print(json.dumps({"at": F.now(), "ok": False, "why": f"派单卡出错：{type(e).__name__}: {str(e)[:200]}"},
+                             ensure_ascii=False), flush=True)
+        time.sleep(GRANT_EVERY)
+
+
+def handle_grant(ev, token, choice):
+    """常浩点了派单确认卡。点击人、私聊不是绑定的就不认（不回话）；令牌、消息号对不上也不回话；其余交网关定结果，
+    然后马上把卡改成结果（改不成由派单卡线程补改，并回一句文字）。"""
+    b = binding()
+    if not b:
+        raise Quiet(GATE.unbound)
+    if ev.get("operator_id") != b["open_id"] or ev.get("chat_id") != b["chat_id"]:
+        raise Quiet("不是绑定的常浩在绑定的私聊里点的")
+    mid = ev.get("message_id")
+    if not MSG_RE.match(mid or ""):
+        raise Quiet("回调没带消息号")
+    try:
+        res = AG.decide(token, choice, mid, ev["event_id"])
+    except AG.CardNotReady:                      # 卡到了、消息号还没登记（同中台卡片 P2-7）：只回点卡的本人，请他再点
+        GATE.send_text(b["chat_id"], "派单确认卡还在登记，请几秒后在卡片上再点一次。", f"gate-grant-retry-{secrets.token_hex(8)}")
+        return {"ok": False, "why": "派单确认卡还在登记，请他稍后再点"}
+    except AG.HubBusy:                           # 中台配置正在变更（#369 第 4 轮 P1-01）：这次不定结果，请他过一会儿再点
+        GATE.send_text(b["chat_id"], "中台配置正在变更，这次点击没有生效，请过一会儿在卡片上再点一次。",
+                       f"gate-grant-busy-{secrets.token_hex(8)}")
+        return {"ok": False, "why": "中台配置正在变更，请他稍后再点"}
+    except AG.Rejected as e:
+        raise Quiet(str(e))
+    if res.get("already"):
+        GATE.send_text(b["chat_id"], f"这张派单确认已经定过了：{grant_words(res)}", f"gate-grant-again-{secrets.token_hex(8)}")
+        return {"ok": False, **res}
+    (p,) = [x for x in AG.cards_to_close() if x["code"] == res["code"]] or [None]
+    closed = close_grant_card(p) if p else {"ok": True}
+    if not closed["ok"]:
+        GATE.send_text(b["chat_id"], f"派单确认：{grant_words(res)}（卡片没改成，稍后自动补改）",
+                       f"gate-grant-said-{secrets.token_hex(8)}")
+    return {"ok": res["decision"] == "approved", **{k: res[k] for k in ("code", "decision", "note") if k in res},
+            **({"task_id": res["task_id"]} if res.get("task_id") else {})}
+
+
+def grant_words(res):
+    if res["decision"] == "approved":
+        return f"已批准，单号 {res.get('task_id')}；{res.get('note') or ''}".rstrip("；")
+    return {"rejected": "不派了", "expired": "已作废（过期）"}.get(res["decision"], f"已作废：{res.get('note') or ''}")
 
 
 LISTENING = threading.Event()                    # 收点击这一端确实在线：这时发出去的卡点了才有人收
@@ -789,8 +1058,9 @@ def loss_alert(line):
 
 
 def bus_log_file():
-    """门卫这个应用的 lark-cli 事件总线日志：<配置目录>/events/<应用编号>/bus.log（lark-cli 1.0.96 bus/log.go、bus.go）。"""
-    return gate_home() / "lark-cli" / "events" / app_id() / "bus.log"
+    """门卫这个应用的 lark-cli 事件总线日志：<配置目录>/events/<应用编号>/bus.log（lark-cli 1.0.96 bus/log.go、bus.go；
+    11-23 假凭据实测位置如此，中间没有 profile 一层）。配置目录见 lark_dir。"""
+    return lark_dir() / "events" / app_id() / "bus.log"
 
 
 class BusLog:
@@ -1054,19 +1324,23 @@ def cards_ready():
 
 
 def run():
-    """常驻：后台线程领中台卡片（没绑定、收点击没在线时暂停），前台收点击；长连接断了退避重连（10 秒起，最多 5 分钟；
+    """常驻：后台线程领中台卡片、发派单确认卡（没绑定、收点击没在线时暂停），前台收点击；长连接断了退避重连（10 秒起，最多 5 分钟；
     在线与否看 bus.log，不用等旧总线退出）。
-    领卡线程死了就整个退出（退出码 3），交给系统服务重启，不留一个只收点击、不发卡的半死进程（审查 P2-3）。
+    领卡或派单卡线程死了就整个退出（退出码 3），交给系统服务重启，不留一个只收点击、不发卡的半死进程（审查 P2-3）。
     启动前核启动方式、代码属 root、卡片库（P1-04、P1-02），不过就不起。"""
     launch_ok()
     cards_trusted()
+    bus_sock()                                   # 套接字路径超长：总线永远起不来，直接不起、说清原因，不进退避重试
     F.use(GATE)
     cards = threading.Thread(target=F.run, kwargs={"ready": cards_ready}, daemon=True, name="gate-cards")
     cards.start()
+    grants = threading.Thread(target=grant_loop, daemon=True, name="gate-grants")
+    grants.start()
     wait = 10
     while True:
-        if not cards.is_alive():
-            print(json.dumps({"at": F.now(), "ok": False, "why": "领卡线程停了，退出等重启"}, ensure_ascii=False), flush=True)
+        if not cards.is_alive() or not grants.is_alive():
+            print(json.dumps({"at": F.now(), "ok": False, "why": "领卡或派单卡线程停了，退出等重启"}, ensure_ascii=False),
+                  flush=True)
             sys.exit(3)
         started = time.monotonic()
         try:
@@ -1082,7 +1356,8 @@ def run():
 def doctor(online=False):
     out = {}
     checks = (("app_id", app_id), ("secret", lambda: read_secret() and "ok"), ("lark_cli", lark_cli),
-              ("code_owner", lambda: root_code() or "root"), ("cards_db", lambda: cards_trusted() or "ok"))
+              ("code_owner", lambda: root_code() or "root"), ("cards_db", lambda: cards_trusted() or "ok"),
+              ("bus_sock", bus_sock))
     for name, fn in checks:
         try:
             out[name] = fn()

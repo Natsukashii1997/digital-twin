@@ -64,6 +64,18 @@ def slot(now):
     return ("午间单", "午") if now.hour < EVENING_FROM else ("晚间单", "晚")
 
 
+def job_slot(started):
+    """定时任务这一次属于哪一档：按定时任务开跑的时刻倒推它是 12:30 还是 21:00 那次，返回那一档的时刻（#420）。
+    机器睡着时定时任务会晚派发、扫描也会拖长：按发出时间算，21:00 那次拖过半夜会占掉第二天的午间单，
+    12:30 那次拖到 17 点后会占掉当天的晚间单。21:00 那次不会早于 21:00 开跑，12:30 那次不会早于 12:30，
+    所以中午 12 点前开跑的是前一天 21:00 那次，12 点到 21 点前开跑的是当天 12:30 那次。"""
+    if started.hour < 12:
+        return (started - dt.timedelta(days=1)).replace(hour=21, minute=0, second=0, microsecond=0)
+    if started.hour < 21:
+        return started.replace(hour=12, minute=30, second=0, microsecond=0)
+    return started.replace(hour=21, minute=0, second=0, microsecond=0)
+
+
 def md(text):
     return {"tag": "markdown", "content": text}
 
@@ -78,8 +90,9 @@ def panel(title, text):
             "elements": [md(text)]}
 
 
-def build_card(ledger, now, repos):
-    """这一档的卡片；没有要他亲手做的事返回 None。"""
+def build_card(ledger, now, repos, slot_at=None):
+    """这一档的卡片；没有要他亲手做的事返回 None。slot_at：这一档的时刻（标题用），不给就是 now。"""
+    slot_at = slot_at or now
     todo, decide, gone = pick(ledger)
     if not todo:
         return None
@@ -104,7 +117,7 @@ def build_card(ledger, now, repos):
             f"｜账本 {scanned.astimezone(ol.TZ).strftime('%H:%M') if scanned else '—'} 扫描")
     elements.append(md(f"<font color='grey'>{tail}</font>"))
     return {"schema": "2.0", "config": {"update_multi": True},
-            "header": {"title": {"tag": "plain_text", "content": f"🧾 {slot(now)[0]} · {now.strftime('%m-%d')}"},
+            "header": {"title": {"tag": "plain_text", "content": f"🧾 {slot(slot_at)[0]} · {slot_at.strftime('%m-%d')}"},
                        "subtitle": {"tag": "plain_text", "content": f"要你亲手做 {len(todo)} 件｜一张表从上往下做"}, "template": "indigo"},
             "body": {"elements": elements}}
 
@@ -135,10 +148,12 @@ def write_json(path, data):
     os.replace(tmp, path)
 
 
-def send(now, force=False):
-    """发这一档的单。返回记进 runs.jsonl 的一条；发了但回读对不上也记成发过（不重发），再抛 Fail。"""
+def send(now, force=False, slot_at=None):
+    """发这一档的单。返回记进 runs.jsonl 的一条；发了但回读对不上也记成发过（不重发），再抛 Fail。
+    slot_at：这一档的时刻（定时任务入口按开跑时刻给，见 job_slot）；不给就按 now 算。"""
+    slot_at = slot_at or now
     folder = ol.out_dir() / "slips"
-    key = f"{now.strftime('%Y-%m-%d')}-{slot(now)[1]}"
+    key = f"{slot_at.strftime('%Y-%m-%d')}-{slot(slot_at)[1]}"
     rec = {"slot": key, "at": ol.iso(now), "result": None}
     state = read_json(folder / "state.json", {})
     try:
@@ -146,14 +161,14 @@ def send(now, force=False):
             rec["result"] = "already"
             return rec
         ledger = load()
-        card = build_card(ledger, now, repos_of())
+        card = build_card(ledger, now, repos_of(), slot_at)
         if card is None:
             rec["result"] = "nothing"
             return rec
         chat = home_chat()
         if not chat.startswith("oc_"):
             raise Fail("没有私聊 chat_id（FEISHU_HOME_CHANNEL，环境变量和 ~/.hermes/.env 里都没有）")
-        idem = f"openloop-slip-{now.strftime('%Y%m%d')}-{'noon' if slot(now)[1] == '午' else 'evening'}" + (f"-{int(now.timestamp())}" if force else "")
+        idem = f"openloop-slip-{slot_at.strftime('%Y%m%d')}-{'noon' if slot(slot_at)[1] == '午' else 'evening'}" + (f"-{int(now.timestamp())}" if force else "")
         mid = lark(["im", "+messages-send", "--chat-id", chat, "--msg-type", "interactive",
                     "--content", json.dumps(card, ensure_ascii=False), "--idempotency-key", idem], "发卡片").get("message_id")
         if not mid:
@@ -180,7 +195,7 @@ def send(now, force=False):
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
 
-def main(argv=None):
+def main(argv=None, slot_at=None):
     ap = argparse.ArgumentParser(description="未闭环账本的午晚单：要常浩亲手做的事排成一张表")
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("build", help="只打印这一档的卡片 JSON，不发")
@@ -193,13 +208,13 @@ def main(argv=None):
             card = build_card(load(), now, repos_of())
             print(json.dumps(card, ensure_ascii=False, indent=1) if card else "这一档没有要你亲手做的事，不发")
             return 0
-        send(now, force=a.force)
+        send(now, force=a.force, slot_at=slot_at)
         return 0
     except (Fail, ol.Fail) as e:
-        print(f"{slot(now)[0]}没发成：{e}")
+        print(f"{slot(slot_at or now)[0]}没发成：{e}")
         return 1
     except Exception as e:   # 没料到的错也收成一句
-        print(f"{slot(now)[0]}没发成：出错（{type(e).__name__}：{e}）")
+        print(f"{slot(slot_at or now)[0]}没发成：出错（{type(e).__name__}：{e}）")
         return 1
 
 
