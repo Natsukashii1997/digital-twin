@@ -148,6 +148,9 @@ class Mute(unittest.TestCase):
         hooks = []
         self.plugin.register(SimpleNamespace(register_hook=lambda name, fn: hooks.append((name, fn))))
         self.assertEqual(hooks, [("pre_gateway_dispatch", self.plugin._drop)])
+        # 注册的钩子要在清单里声明，`hermes plugins validate` 才过
+        manifest = (PLUGIN.parent / "plugin.yaml").read_text(encoding="utf-8")
+        self.assertIn("provides_hooks:\n  - pre_gateway_dispatch\n", manifest)
 
 
 if __name__ == "__main__":
