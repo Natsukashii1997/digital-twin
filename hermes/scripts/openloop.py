@@ -33,9 +33,11 @@ DigitalTwin/openloop/（ledger.json 当前账本、history/<日期>.json 每天�
 命令：scan（扫描并写账本）、show（打印账本）、dispose（记一条处置）。未安装；接日报、午晚单在 5a-3。
 """
 import argparse
+import contextlib
 import datetime as dt
 import fcntl
 import importlib.util
+import io
 import json
 import os
 import re
@@ -1395,7 +1397,9 @@ def out_dir():
 DISPOSE_NEED = (("fact", "当前事实"), ("owner", "负责人"), ("next", "下一步"), ("done_when", "怎样算完"), ("by", "谁记的"))
 DISPOSE_MORE = (("blocked", "卡在哪"), ("ref", "出处"), ("note", "备注"))   # 可以不写：没卡住、没有消息号
 DISPOSE_MAX = 200                     # 每项最多这么多字：处置是一句话，不是报告；超了拒绝，不悄悄截
-DONE_WORDS = re.compile(r"已完成|已办完|已结束|已收口|已闭环|已解决|做完了|完成了|办完了|可以关")   # 对不上的不许这样写
+DONE_WORDS = re.compile(r"已完成|已办完|已办结|办结|已结束|已收口|已闭环|已解决|做完了|完成了|办完了|可以关")   # 对不上的不许这样写（辅助拦截）
+FACT_CHECK = "事实核对"               # 对不上的那一类，下一步必须写明交给事实核对（#409 审查 P2-03：只靠关键词拦不住「直接删掉那条」这类写法）
+DISPOSE_KINDS = ("row", "mismatch")
 
 
 def dispositions_path(folder=None):
@@ -1439,22 +1443,45 @@ def dispose(id_, fields, now=None, folder=None):
     if check <= now:
         raise Fail(f"下次检查时间 {stamp(check)} 不晚于现在 {stamp(now)}")
     if kind == "mismatch":
-        hit = next((label for key, label in DISPOSE_NEED + DISPOSE_MORE if DONE_WORDS.search(rec[key])), None)
+        # 处置本身（事实、卡在哪、下一步、怎样算完）不许写成已完成，下一步必须是交给事实核对；
+        # 出处和备注不查：备注里引常浩的原话（「别写成已完成」）不算宣称办完了（#409 审查 P2-03）
+        if FACT_CHECK not in rec["next"]:
+            raise Fail(f"{id_} 是「记录和事实对不上」：只能交给事实核对，下一步要写明「交给{FACT_CHECK}：…」")
+        hit = next((label for key, label in DISPOSE_NEED + DISPOSE_MORE if key not in ("ref", "note") and DONE_WORDS.search(rec[key])), None)
         if hit:
             raise Fail(f"{id_} 是「记录和事实对不上」：只能交给事实核对，处置的{hit}不能写成已完成")
     rec = {"at": iso(now), "id": id_, "kind": kind, **rec, "check_at": iso(check), "ledger_at": ledger.get("generated_at")}
     path = dispositions_path(folder)
     path.parent.mkdir(parents=True, exist_ok=True)
     line = (json.dumps(rec, ensure_ascii=False) + "\n").encode("utf-8")
-    with open(path, "ab") as f:
+    with open(path, "a+b") as f:
         fcntl.flock(f, fcntl.LOCK_EX)        # 几个会话同时记：整行写完再放锁，不交错
         try:
+            # 上一次写到一半断了（文件末尾没有换行）：先补一个换行，坏的那半行自成一行被跳过，不把这一条也拖坏（#409 审查 P2-01）
+            if f.seek(0, os.SEEK_END):
+                f.seek(-1, os.SEEK_END)
+                if f.read(1) != b"\n":
+                    f.write(b"\n")
             f.write(line)
             f.flush()
             os.fsync(f.fileno())
         finally:
             fcntl.flock(f, fcntl.LOCK_UN)
     return rec
+
+
+def valid_disposition(rec):
+    """一条处置记录的样子完整：dispose 写出来的每一项都在、类型和长度对、时间读得懂。
+    只是 JSON 读得懂还不够——缺项的（例如只有 id 和 at）会盖掉之前那条完整的，按坏行算（#409 审查 P2-02）。"""
+    if not (isinstance(rec, dict) and isinstance(rec.get("id"), str) and rec["id"] and rec.get("kind") in DISPOSE_KINDS):
+        return False
+    if not (parse_ts(rec.get("at")) and parse_ts(rec.get("check_at"))):
+        return False
+    for key, _ in DISPOSE_NEED + DISPOSE_MORE:
+        v = rec.get(key)
+        if not isinstance(v, str) or len(v) > DISPOSE_MAX or (not v and (key, _) in DISPOSE_NEED):
+            return False
+    return True
 
 
 def read_dispositions(folder=None):
@@ -1471,7 +1498,7 @@ def read_dispositions(folder=None):
             continue
         try:
             rec = json.loads(line)
-            ok = isinstance(rec, dict) and isinstance(rec.get("id"), str) and parse_ts(rec.get("at"))
+            ok = valid_disposition(rec)
         except ValueError:
             ok = False
         if not ok:
@@ -1484,8 +1511,13 @@ def read_dispositions(folder=None):
 
 
 def disposition_due(r, d, now):
-    """处置写的复查时间到了、记完以后这一行没有新证据（常浩 12-01 定，规格第 6 节）。证据时间取不到按没变算，宁可多报。"""
-    check, at, ev = parse_ts(d.get("check_at")), parse_ts(d.get("at")), parse_ts(r.get("evidence_at"))
+    """处置写的复查时间到了、记完以后这一行没有新证据（常浩 12-01 定，规格第 6 节）。证据时间取不到按没变算，宁可多报。
+    「这一行的证据」取这一行和并进来的各来源里最新的那个：行上的 evidence_at 只是主导来源的，
+    别的来源（会话、主线项）记完以后有了新动静也算有新证据（#409 审查 P1-01）。
+    时间都只到秒（parse_ts 去掉毫秒）：同一秒里先记处置、后有证据的，算没新证据——只会多报一次「停了」，不会漏报（审查 P3-01，按秒级接受）。"""
+    check, at = parse_ts(d.get("check_at")), parse_ts(d.get("at"))
+    evs = [t for t in (parse_ts(x.get("evidence_at")) for x in [r, *(r.get("parts") or [])]) if t]
+    ev = max(evs) if evs else None
     return bool(check and at and now >= check and (ev is None or ev <= at))
 
 
@@ -1790,7 +1822,21 @@ def main(argv=None):
     d.add_argument("--by", required=True, help="谁记的，如 猛鬼兽")
     d.add_argument("--ref", default="", help="出处：常浩那条消息的消息号、卡片版本等")
     d.add_argument("--note", default="", help="备注：他的原话和你的理解（原话里有受限内容的不抄）")
-    a = ap.parse_args(argv)
+    argv = sys.argv[1:] if argv is None else list(argv)
+    if argv[:1] == ["dispose"]:
+        # dispose 是给技能调的：参数写错也按约定只回一行 JSON、退出码 1，不出 argparse 的用法说明（#409 审查 P2-04）；-h 照常
+        err = io.StringIO()
+        try:
+            with contextlib.redirect_stderr(err):
+                a = ap.parse_args(argv)
+        except SystemExit as e:
+            if e.code in (0, None):
+                raise                                 # -h：照常打印用法、照常退出
+            why = (err.getvalue().strip().splitlines() or ["参数不对"])[-1]
+            print(json.dumps({"ok": False, "why": f"参数不对：{why}，处置没记上"}, ensure_ascii=False))
+            return 1
+    else:
+        a = ap.parse_args(argv)
     try:
         if a.cmd == "dispose":
             rec = dispose(a.id, {k: getattr(a, k) for k in ("fact", "blocked", "owner", "next", "check_at", "done_when", "by", "ref", "note")})

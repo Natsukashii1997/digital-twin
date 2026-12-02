@@ -1815,11 +1815,22 @@ class Disposition(Base):
         rec = self.dispose(m["id"], fact="PR #253 已合并，CURRENT 那节标题还写着待合并", next="交给事实核对：改 CURRENT 那节标题",
                            done_when="CURRENT 不再写待合并")
         self.assertEqual(rec["kind"], "mismatch")
-        for key in ("fact", "next", "done_when", "note"):
-            for word in ("已完成", "办完了", "已解决"):
-                with self.subTest(key=key, word=word), self.assertRaisesRegex(ol.Fail, "只能交给事实核对"):
-                    self.dispose(m["id"], **{key: f"这件事{word}"})
+        fc = "交给事实核对：改 CURRENT 那节标题"
+        for key in ("fact", "next", "done_when", "blocked"):
+            for word in ("已完成", "办完了", "已解决", "已经办结"):
+                with self.subTest(key=key, word=word), self.assertRaisesRegex(ol.Fail, "不能写成已完成"):
+                    kw = {"next": fc, key: (fc + "，这件事" if key == "next" else "这件事") + word}
+                    self.dispose(m["id"], **kw)
+        # 第 2 轮 P2-03：下一步必须写明交给事实核对，不只靠关键词（「直接删掉那条」不含完成字样也拦）
+        for nxt in ("直接删除 CURRENT 里的这条记录", "直接关闭这件事", "猛鬼兽明天再看"):
+            with self.subTest(next=nxt), self.assertRaisesRegex(ol.Fail, "下一步要写明「交给事实核对"):
+                self.dispose(m["id"], next=nxt)
         self.assertEqual(len(self.lines()), 1)
+        # 备注、出处不查：引常浩的原话「别写成已完成」不算宣称办完了
+        quoted = self.dispose(m["id"], fact=rec["fact"], done_when=rec["done_when"], next=fc, note="常浩说「不要把这件事写成已完成，先交给事实核对」", ref="om_已完成_1",
+                              now=self.LATER + dt.timedelta(seconds=1))
+        self.assertEqual(len(self.lines()), 2)
+        rec = quoted
         self.dispose("pr:dt#1", next="已完成也不拦：只有对不上的那一类不许")                 # 普通行不查这条
         after = self.scan(now=NOW)
         self.assertEqual(after["mismatches"][0]["disposition"], rec)
@@ -1837,6 +1848,60 @@ class Disposition(Base):
         row = self.rows(down)["pr:dt#1"]
         self.assertTrue(row["carried"])
         self.assertEqual(row["disposition"], one)
+
+    def test_new_evidence_on_a_merged_part_is_not_stalled(self):
+        """#409 第 2 轮 P1-01：一行由几个来源并成（PR 主导），记完处置以后只有并进来的会话 / 主线项有了新动静，
+        到复查时间也不算停了——比的是这一行所有来源里最新的证据，不只是主导来源的。"""
+        rec = {"at": "2026-11-20T16:05:00+08:00", "check_at": "2026-11-20T18:00:00+08:00"}
+        late = dt.datetime(2026, 11, 20, 18, 0, tzinfo=ol.TZ)
+        old, new = "2026-11-20T15:00:00+08:00", "2026-11-20T17:00:00+08:00"
+        row = {"evidence_at": old, "parts": [{"id": "pr:dt#218", "evidence_at": old}, {"id": "mainline:dt:x", "evidence_at": new}]}
+        self.assertFalse(ol.disposition_due(row, rec, late))
+        row["parts"][1]["evidence_at"] = old                                           # 都没动：算停了
+        self.assertTrue(ol.disposition_due(row, rec, late))
+        row["parts"][1]["evidence_at"] = None                                          # 有一个取不到：按别的里最新的算
+        self.assertTrue(ol.disposition_due(row, rec, late))
+        # 走一遍 attach：PR 主导、主线项在记完以后才有新证据
+        led = {"rows": [{"id": "pr:dt#218", "state": "等你", "stalled": False, "check_at": None, "evidence_at": old,
+                         "parts": [{"id": "pr:dt#218", "evidence_at": old}, {"id": "mainline:dt:x", "evidence_at": new}]}],
+               "mismatches": [], "counts": {"停了": 0}}
+        self.out.mkdir(parents=True, exist_ok=True)
+        full = {**{k: "x" for k, _ in ol.DISPOSE_NEED}, **{k: "" for k, _ in ol.DISPOSE_MORE}, "id": "pr:dt#218", "kind": "row", **rec}
+        (self.out / "dispositions.jsonl").write_text(json.dumps(full, ensure_ascii=False) + "\n", encoding="utf-8")
+        ol.attach(led, self.out, late)
+        self.assertEqual((led["rows"][0]["disposition_due"], led["rows"][0]["stalled"], led["counts"]["停了"]), (False, False, 0))
+
+    def test_half_written_tail_does_not_swallow_the_next_record(self):
+        """#409 第 2 轮 P2-01：上一次写到一半断了（末尾没有换行），下一条 dispose 先补换行，自己完整落成一行。"""
+        self.scan()
+        first = self.dispose("pr:dt#1", fact="第一条")
+        with open(self.out / "dispositions.jsonl", "a", encoding="utf-8") as f:
+            f.write('{"at": "2026-11-20T16:06:00+08:00", "id": "pr:dt#1", "fa')           # 断在半行、没有换行
+        second = self.dispose("pr:dt#1", fact="第二条", now=self.LATER + dt.timedelta(minutes=2))
+        led = self.scan(now=NOW)
+        self.assertEqual(self.rows(led)["pr:dt#1"]["disposition"], second)
+        self.assertEqual(led["coverage"]["dispositions"]["bad"], 1)
+        self.assertNotEqual(first, second)
+        self.assertTrue((self.out / "dispositions.jsonl").read_bytes().endswith(b"\n"))
+
+    def test_incomplete_record_is_bad_and_does_not_override(self):
+        """#409 第 2 轮 P2-02：JSON 读得懂但缺项、类型不对、超长的，算坏行，不能盖掉之前那条完整的。"""
+        self.scan()
+        good = self.dispose("pr:dt#1")
+        later = "2026-11-20T17:00:00+08:00"
+        bad = [{"id": "pr:dt#1", "at": later},
+               {**good, "at": later, "kind": "别的"},
+               {**good, "at": later, "check_at": "明天"},
+               {**good, "at": later, "owner": ""},
+               {**good, "at": later, "fact": 3},
+               {**good, "at": later, "note": "长" * 201},
+               {k: v for k, v in {**good, "at": later}.items() if k != "blocked"}]
+        with open(self.out / "dispositions.jsonl", "a", encoding="utf-8") as f:
+            for b in bad:
+                f.write(json.dumps(b, ensure_ascii=False) + "\n")
+        led = self.scan(now=NOW)
+        self.assertEqual(self.rows(led)["pr:dt#1"]["disposition"], good)
+        self.assertEqual(led["coverage"]["dispositions"]["bad"], len(bad))
 
     def test_bad_lines_are_skipped_and_reported(self):
         self.scan()
@@ -1879,6 +1944,19 @@ class Disposition(Base):
             self.assertEqual(out["ok"], want["ok"], out)
         self.assertEqual(out["why"].split("（")[0], "账本里没有 nope")
         self.assertEqual([x["blocked"] for x in self.lines()], [""])
+        # 第 2 轮 P2-04：参数本身写错（缺必填、多了不认识的）也只回一行 JSON、退出码 1，不出用法说明
+        no_owner = [x for i, x in enumerate(args) if i not in (args.index("--owner"), args.index("--owner") + 1)]
+        for argv in (no_owner, args + ["--bogus", "1"], ["dispose"]):
+            out, err = io.StringIO(), io.StringIO()
+            with self.subTest(argv=argv), mock.patch.dict(os.environ, env), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                self.assertEqual(ol.main(argv), 1)
+            lines = out.getvalue().splitlines()
+            self.assertEqual(len(lines), 1, out.getvalue())
+            got = json.loads(lines[0])
+            self.assertEqual(got["ok"], False)
+            self.assertIn("参数不对", got["why"])
+            self.assertEqual(err.getvalue(), "")
+        self.assertEqual(len(self.lines()), 1)                                          # 都没记上
 
 
 if __name__ == "__main__":
