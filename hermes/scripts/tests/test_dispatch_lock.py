@@ -8,7 +8,6 @@ import _isolation  # noqa: F401  统一测试隔离（#212），必须是第一�
 import fcntl
 import json
 import os
-import re
 import signal
 import subprocess
 import sys
@@ -71,9 +70,12 @@ class Base(unittest.TestCase):
         except ProcessLookupError:
             pass
         own = os.getpgrp()
+        unsure = None
         try:
             for pid in self.descendants(p.pid):
                 self.kill_one(pid, own)
+        except RuntimeError as e:
+            unsure = e                               # 找不全后代：照样杀测试桩、扫车间，最后让测试失败（第 10 轮 P3-01）
         finally:
             p.kill()                                 # 找后代出错也照样杀测试桩
             self.sweep()                             # 先扫：漏网的子进程拿着测试桩的输出管道，不先杀掉读管道会一直等
@@ -84,33 +86,52 @@ class Base(unittest.TestCase):
                     if f:
                         f.close()
                 p.wait()
+        if unsure:
+            self.fail(f"确认不了测试桩的子进程都收掉了：{unsure}")
 
     def sweep(self, wait=10):
-        """命令行里有一个参数就是这个测试的临时目录、或在它下面的进程一律强杀，等它们都没了（最多 wait 秒）。
-        车间的参数里都有这个目录（--cwd、--task-file、--out），测试桩先退出、车间已经挂到 launchd 下的也找得到（第 8 轮 P3-01）。
-        只杀命中的那一个进程，不按进程组连带；目录要整段对上（后面是 / 或参数结束），别的测试的 …-abc-other 不算（第 9 轮 P3-01）。
-        ps 扫不了不当成「没有了」：重试到 wait 秒，还是扫不了就让测试失败——确认不了清干净，不能报清干净。"""
-        mark = re.compile(r"(?:^|\s)" + re.escape(str(self.root)) + r"(?=/|\s|$)")
-        me = os.getpid()
+        """按这个测试自己记下的车间身份收尾：测试目录里每份 worker.json（车间起来第一件事就写，记着 pid、进程组、会话），
+        进程还在、而且进程组和会话都还是记下的那个（车间 start_new_session，三者相等），才整组强杀，等到没了（最多 wait 秒）。
+        测试桩先退出、车间已经挂到 launchd 下的也找得到（第 8 轮 P3-01）。不再在全系统的命令行文本里搜目录名——
+        拼起来的命令行分不清参数边界，别的进程的代码字符串里出现这个目录也会被当成车间（第 10 轮 P3-01）。"""
         deadline = time.monotonic() + wait
         while True:
-            try:
-                left = [pid for pid, _, cmd in self.procs() if mark.search(cmd) and pid != me]
-            except RuntimeError as e:
-                if time.monotonic() > deadline:
-                    self.fail(f"确认不了测试目录里的进程清干净了：{e}")
-                time.sleep(0.2)
-                continue
+            left = [w for w in self.recorded_workers() if self.still_that_worker(w)]
             if not left:
                 return
             if time.monotonic() > deadline:
-                self.fail(f"测试目录里的进程 {left} 杀不掉")
-            for pid in left:
+                self.fail(f"车间 {[w['pid'] for w in left]} 杀不掉")
+            for w in left:
                 try:
-                    os.kill(pid, signal.SIGKILL)
+                    os.killpg(w["pgid"], signal.SIGKILL)
                 except ProcessLookupError:
                     pass
             time.sleep(0.05)
+
+    def recorded_workers(self):
+        found = []
+        for f in self.root.glob("**/worker.json"):
+            try:
+                w = json.loads(f.read_text())
+            except (OSError, ValueError):
+                continue                             # 正在写：下一轮再读
+            if all(isinstance(w.get(k), int) and w[k] > 1 for k in ("pid", "pgid", "sid")):
+                found.append(w)
+        return found
+
+    @staticmethod
+    def still_that_worker(w):
+        """进程还在，而且还是记下的那个车间：自己是进程组和会话的头、和记下的对得上；pid 被别的进程重用了对不上就不碰。
+        测试自己所在的进程、进程组、会话一律不碰：有的测试在本进程里写 worker.json（test_write_identity_matches_ps），
+        测试程序本身是会话头时（独立会话里跑），这份记录看着就像一个车间（第 10 轮改坏试验查出来的）。"""
+        if not (w["pid"] == w["pgid"] == w["sid"]):
+            return False
+        if w["pid"] == os.getpid() or w["pgid"] == os.getpgrp() or w["sid"] == os.getsid(0):
+            return False
+        try:
+            return os.getpgid(w["pid"]) == w["pgid"] and os.getsid(w["pid"]) == w["sid"]
+        except (ProcessLookupError, PermissionError):
+            return False
 
     @staticmethod
     def kill_one(pid, own):
@@ -125,18 +146,28 @@ class Base(unittest.TestCase):
 
     @staticmethod
     def procs():
-        """[(pid, ppid, 命令行)]；ps 跑不了或出错抛 RuntimeError（空列表只表示真的一个都没有）。"""
+        """[(pid, ppid, 命令行)]；ps 跑不了、出错或输出不完整都抛 RuntimeError。"""
         try:
             r = subprocess.run(["ps", "-axww", "-o", "pid=,ppid=,command="], capture_output=True, text=True, timeout=30)
         except (OSError, subprocess.SubprocessError) as e:
             raise RuntimeError(f"ps 跑不了：{e}") from e
         if r.returncode != 0:
             raise RuntimeError(f"ps 退出码 {r.returncode}")
+        return Base.parse_ps(r.stdout, os.getpid())
+
+    @staticmethod
+    def parse_ps(text, me):
+        """ps 输出 → [(pid, ppid, 命令行)]。有一行读不懂、或输出里没有测试自己，都算这次扫描不完整，抛 RuntimeError（第 10 轮 P3-01）。"""
         out = []
-        for line in r.stdout.splitlines():
+        for line in text.splitlines():
+            if not line.strip():
+                continue
             parts = line.split(None, 2)
-            if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
-                out.append((int(parts[0]), int(parts[1]), parts[2] if len(parts) == 3 else ""))
+            if len(parts) < 2 or not (parts[0].isdigit() and parts[1].isdigit()):
+                raise RuntimeError(f"ps 输出有一行读不懂：{line[:80]!r}")
+            out.append((int(parts[0]), int(parts[1]), parts[2] if len(parts) == 3 else ""))
+        if not any(pid == me for pid, _, _ in out):
+            raise RuntimeError("ps 输出里没有测试自己，扫描不完整")
         return out
 
     @classmethod
@@ -297,8 +328,9 @@ class IdentityTests(Base):
         left = [pid for pid, _, cmd in self.procs() if str(self.root) in cmd]
         self.assertEqual(left, [])
 
-    def test_sweep_fails_when_ps_cannot_tell(self):
-        """#405 第 9 轮 P3-01：ps 扫不了时清理兜底不能当成「没有残留」，要让测试失败。"""
+    def test_reap_fails_when_ps_cannot_tell(self):
+        """#405 第 9、10 轮 P3-01：找后代的 ps 扫不了时，照样杀掉测试桩，但要让测试失败——确认不了收干净，不能报收干净。"""
+        p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         real = Base.__dict__["procs"]               # 取原样的 staticmethod，放回去才不会变成实例方法
 
         def broken():
@@ -306,22 +338,52 @@ class IdentityTests(Base):
         try:
             Base.procs = staticmethod(broken)
             with self.assertRaises(self.failureException) as ctx:
-                self.sweep(wait=0.3)
+                self.reap(p, grace=0)
         finally:
             Base.procs = real
+            if p.returncode is None:
+                p.kill()
+                p.communicate()
         self.assertIn("确认不了", str(ctx.exception))
+        self.assertIsNotNone(p.returncode)
 
-    def test_sweep_only_takes_this_test_dir_exactly(self):
-        """#405 第 9 轮 P3-01：目录名只是前缀相同（…-other）的进程不算这个测试的，不杀；在目录下的路径算。"""
-        other = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", str(self.root) + "-other"])
-        inside = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", str(self.root / "repo")])
+    def test_incomplete_ps_output_is_not_an_empty_list(self):
+        """#405 第 10 轮 P3-01：ps 退出码 0 但输出空、有读不懂的行、没有测试自己，都算扫描不完整，不能当成「没有进程」。"""
+        me = os.getpid()
+        for text in ("", "\n", f"{me} 1 python\n乱码\n", "123 1 sleep\n"):
+            with self.subTest(text=text):
+                with self.assertRaises(RuntimeError):
+                    Base.parse_ps(text, me)
+        self.assertEqual(Base.parse_ps(f"  {me}   1 python -m unittest\n", me), [(me, 1, "python -m unittest")])
+
+    def test_sweep_only_takes_recorded_workers(self):
+        """#405 第 10 轮 P3-01：收尾只认测试目录里 worker.json 记下的车间。命令行里带测试目录的别的进程（独立参数、-c 代码字符串里）
+        一律不碰；记下的 pid 已经换成别的进程（进程组、会话对不上）也不碰。"""
+        code = f"import time; time.sleep(60)  # {self.root}/fake"
+        others = [subprocess.Popen([sys.executable, "-c", code]),
+                  subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", str(self.root / "repo")])]
+        fake = self.root / "dispatch" / "D-x" / "out"
+        fake.mkdir(parents=True)
+        (fake / "worker.json").write_text(json.dumps({"pid": others[1].pid, "pgid": others[1].pid, "sid": others[1].pid}))
         try:
-            self.sweep()
-            self.assertIsNone(other.poll())
-            self.assertIsNotNone(inside.wait(10))
+            self.sweep(wait=1)
+            for o in others:
+                self.assertIsNone(o.poll())
         finally:
-            other.kill()
-            other.wait()
+            for o in others:
+                o.kill()
+                o.wait()
+
+    def test_sweep_never_takes_the_test_itself(self):
+        """#405 第 10 轮：worker.json 记的是测试自己（本进程写的、测试程序又正好是会话头），收尾也不能把测试自己杀了。"""
+        me = os.getpid()
+        out = self.root / "self-out"
+        out.mkdir()
+        (out / "worker.json").write_text(json.dumps({"pid": me, "pgid": me, "sid": me}))
+        self.assertFalse(Base.still_that_worker({"pid": me, "pgid": me, "sid": me}))
+        own = os.getpgrp()
+        self.assertFalse(Base.still_that_worker({"pid": own, "pgid": own, "sid": own}))
+        self.sweep(wait=0.5)                         # 不抛错、也没把自己杀掉
 
     def test_write_identity_matches_ps(self):
         import importlib.util
