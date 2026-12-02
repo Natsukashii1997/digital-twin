@@ -35,11 +35,18 @@
 
 | 名称 | 仓库 |
 |---|---|
-| NiumaHome 牛马之家 | work-desk |
-| DigiWorld 数码世界 | personal-ai-workbench |
+| NiumaHome 牛马之家 | work-desk（文件夹与仓库 niuma-home） |
+| DigiWorld 数码世界 | personal-ai-workbench（文件夹与仓库 digiworld） |
+| TraineeHub 管培生工作台 | trainee-hub |
 | Agent Kit 协作底座 | agent-kit |
-| GitHub Tidings 快速中心 | github-center（文件夹与仓库 github-tidings） |
+| My Skills 自建技能库 | my-skills |
 | DigitalTwin 数字分身 | digital-twin（Hermes） |
+| CarvoMOTO 汽配出海 | carvomoto |
+| PostPane 驿窗 | postpane |
+| Agent Autoloop 执行中台 | agent-autoloop |
+| Personal AI OS 个人 AI 底座 | personal-ai-os |
 | 知识库 | Obsidian Vault（不在名册里，日报里出现时用这个名字） |
+
+2026-12-02 名册精简后，GitHub Tidings、ChatGPT Clipper、DiskSlim、GET Index、Little Steps、Obsidian KB、UI System、Hermes 本体补丁移到名册 inventory（冻结），不再单列；日报里出现时写「其他」。
 
 注意：公司里的「数字人 / 销售侧边栏」归 AI协同 或 中台，不要写成「数字分身」。
