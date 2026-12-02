@@ -247,7 +247,7 @@ def card_text(raw):
     """发出去的卡片 JSON → 卡片上看得到的文字。只取展示用的：文字元素（plain_text / markdown / lark_md）的 content、
     表格的列标题和单元格；链接地址、按钮回调、样式这些字段不取。折叠面板里的照样取：日报把「每类涉及哪些项目」放在
     默认收起的面板里（常浩定稿的乙版），点开就能看，算报过（报过 = 发出去的卡片上拿得到，不等于他读了）。每个文字元素、
-    每个单元格各成一块，块之间用 CUT 隔开，同一块里照常跨行认；markdown 链接只留文字，正文里的网址换成 CUT；
+    每个单元格各成一块，块之间用 CUT 隔开（卡片里原有的 NUL 也留着当边界），同一块里照常跨行认；markdown 链接只留文字，正文里的网址换成 CUT；
     只去 <font> 标签、加粗、删除线和行内代码，全角＃换成 #。读不成 JSON 返回空串。"""
     try:
         card = json.loads(raw)
@@ -276,7 +276,7 @@ def card_text(raw):
     walk(card)
 
     def clean(block):
-        block = block.replace(CUT, "").replace("＃", "#")
+        block = block.replace("＃", "#")   # 卡片里原有的 NUL 不删：它本身就是跨不过去的边界，删了反而把两边拼起来
         block = re.sub(r"\[([^\]\n]*)\]\([^)\s]*\)", r"\1", block)      # [文字](地址) → 文字
         block = re.sub(r"https?://\S+", CUT, block)
         block = re.sub(r"</?font\b[^<>\n]*>", "", block)

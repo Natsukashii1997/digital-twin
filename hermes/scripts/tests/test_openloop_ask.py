@@ -244,6 +244,15 @@ class Judge(Base):
                                                  "rows": [{"a": "数字分身", "b": "x"}, {"a": "#211", "b": "y"}]}), {"数字分身"}, "211"))
         self.assertTrue(oa.card_mentions(shown(md("**数字分身**\n#211")), {"数字分身"}, "211"))
 
+    def test_raw_nul_in_a_card_stays_a_boundary(self):
+        # 审查 DT309-P2-03 第 4 轮：卡片原文自带 NUL 不能被删掉后把两边拼起来，日报和旧午晚单两条路都要挡住
+        when = "2026-11-21T11:00:00+08:00"
+        self.write(self.daily / "2026-11-20.card.sent.json", {"body": {"elements": [{"tag": "markdown", "content": "数字分身\x00 #211"}]}})
+        self.assertEqual(self.verdict("pr:digital-twin#211", when)["verdict"], "追问")
+        self.slip({"slot": "2026-11-21-午", "at": "2026-11-21T12:30:05+08:00", "result": "sent"},
+                  card={"body": {"elements": [{"tag": "table", "columns": [{"name": "what"}], "rows": [{"what": "digital-twin\x00#211 0D"}]}]}})
+        self.assertEqual(oa.slips_before({"id": "pr:digital-twin#211"}, at("2026-11-22T09:00:00+08:00")), [])
+
     def test_bold_project_name_on_the_sent_card_counts(self):
         when = "2026-11-21T11:00:00+08:00"
         self.write(self.daily / "2026-11-20.card.sent.json", {"body": {"elements": [{"tag": "markdown",
