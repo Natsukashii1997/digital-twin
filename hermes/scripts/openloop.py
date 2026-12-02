@@ -1399,6 +1399,7 @@ DISPOSE_MORE = (("blocked", "卡在哪"), ("ref", "出处"), ("note", "备注"))
 DISPOSE_MAX = 200                     # 每项最多这么多字：处置是一句话，不是报告；超了拒绝，不悄悄截
 DONE_WORDS = re.compile(r"已完成|已办完|已办结|办结|已结束|已收口|已闭环|已解决|做完了|完成了|办完了|可以关")   # 对不上的不许这样写（辅助拦截）
 FACT_CHECK = "事实核对"               # 对不上的那一类，下一步必须写明交给事实核对（#409 审查 P2-03：只靠关键词拦不住「直接删掉那条」这类写法）
+FACT_CHECK_NEXT = re.compile(rf"交给{FACT_CHECK}[：:]\s*\S")   # 必须以它开头：只「含」这几个字的，「不要交给事实核对，直接删掉」也能过（第 2 轮）
 DISPOSE_KINDS = ("row", "mismatch")
 
 
@@ -1445,7 +1446,7 @@ def dispose(id_, fields, now=None, folder=None):
     if kind == "mismatch":
         # 处置本身（事实、卡在哪、下一步、怎样算完）不许写成已完成，下一步必须是交给事实核对；
         # 出处和备注不查：备注里引常浩的原话（「别写成已完成」）不算宣称办完了（#409 审查 P2-03）
-        if FACT_CHECK not in rec["next"]:
+        if not FACT_CHECK_NEXT.match(rec["next"]):
             raise Fail(f"{id_} 是「记录和事实对不上」：只能交给事实核对，下一步要写明「交给{FACT_CHECK}：…」")
         hit = next((label for key, label in DISPOSE_NEED + DISPOSE_MORE if key not in ("ref", "note") and DONE_WORDS.search(rec[key])), None)
         if hit:
@@ -1475,11 +1476,12 @@ def valid_disposition(rec):
     只是 JSON 读得懂还不够——缺项的（例如只有 id 和 at）会盖掉之前那条完整的，按坏行算（#409 审查 P2-02）。"""
     if not (isinstance(rec, dict) and isinstance(rec.get("id"), str) and rec["id"] and rec.get("kind") in DISPOSE_KINDS):
         return False
-    if not (parse_ts(rec.get("at")) and parse_ts(rec.get("check_at"))):
+    at, check = parse_ts(rec.get("at")), parse_ts(rec.get("check_at"))
+    if not (at and check and check > at):     # dispose 只写复查时间晚于记录时间的；反过来的不是它写的（第 2 轮 P2-05）
         return False
     for key, _ in DISPOSE_NEED + DISPOSE_MORE:
         v = rec.get(key)
-        if not isinstance(v, str) or len(v) > DISPOSE_MAX or (not v and (key, _) in DISPOSE_NEED):
+        if not isinstance(v, str) or len(v) > DISPOSE_MAX or (not v.strip() and (key, _) in DISPOSE_NEED):
             return False
     return True
 

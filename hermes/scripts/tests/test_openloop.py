@@ -1822,7 +1822,10 @@ class Disposition(Base):
                     kw = {"next": fc, key: (fc + "，这件事" if key == "next" else "这件事") + word}
                     self.dispose(m["id"], **kw)
         # 第 2 轮 P2-03：下一步必须写明交给事实核对，不只靠关键词（「直接删掉那条」不含完成字样也拦）
-        for nxt in ("直接删除 CURRENT 里的这条记录", "直接关闭这件事", "猛鬼兽明天再看"):
+        for nxt in ("直接删除 CURRENT 里的这条记录", "直接关闭这件事", "猛鬼兽明天再看",
+                    # 第 2 轮：只「含」事实核对几个字的也不算（否定、先做别的再通知、空着冒号）
+                    "不要交给事实核对，直接删除 CURRENT 里的这条记录", "事实核对不需要做，直接关闭", "先删除记录，再通知事实核对",
+                    "交给事实核对：", "交给事实核对"):
             with self.subTest(next=nxt), self.assertRaisesRegex(ol.Fail, "下一步要写明「交给事实核对"):
                 self.dispose(m["id"], next=nxt)
         self.assertEqual(len(self.lines()), 1)
@@ -1895,7 +1898,10 @@ class Disposition(Base):
                {**good, "at": later, "owner": ""},
                {**good, "at": later, "fact": 3},
                {**good, "at": later, "note": "长" * 201},
-               {k: v for k, v in {**good, "at": later}.items() if k != "blocked"}]
+               {k: v for k, v in {**good, "at": later}.items() if k != "blocked"},
+               {**good, "at": later, "check_at": "2026-11-20T15:00:00+08:00"},              # 第 2 轮 P2-05：复查时间早于记录时间
+               {**good, "at": later, "check_at": later},                                    # 等于也不行
+               {**good, "at": later, "owner": "   "}]                                      # 必填只有空格
         with open(self.out / "dispositions.jsonl", "a", encoding="utf-8") as f:
             for b in bad:
                 f.write(json.dumps(b, ensure_ascii=False) + "\n")

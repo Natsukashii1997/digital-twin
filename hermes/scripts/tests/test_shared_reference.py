@@ -184,7 +184,8 @@ class References(unittest.TestCase):
             self.assertIn(label, item)
         for w in ("不会因为你记了就变成已处理", "不能写成已完成（脚本会拒绝", "原话里有受限内容的不抄"):
             self.assertIn(w, item)
-        self.assertIn(f"「交给{openloop.FACT_CHECK}：…」", item)       # 对不上的那一类：下一步写法和脚本要求的一致（#409 P2-03）
+        self.assertIn(f"以「交给{openloop.FACT_CHECK}：」开头", item)   # 对不上的那一类：下一步写法和脚本要求的一致（#409 P2-03）
+        self.assertTrue(openloop.FACT_CHECK_NEXT.match(f"交给{openloop.FACT_CHECK}：改 CURRENT 那节标题"))
 
     def test_ledger_exception_keeps_own_approval(self):
         # 没地方存时的那条例外：只是先产生第一份记录，派单通道自己的批准照旧（#383 第 3 轮 P2-03）
