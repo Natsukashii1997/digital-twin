@@ -373,7 +373,7 @@ class MergeAct(Fixture, unittest.TestCase):
         self.assert_stopped("草稿", before=lambda: self.update_pr(isDraft=True))
 
     def test_stop_when_l3(self):
-        self.assert_stopped("L3", todo="在电脑上交给 Claude 会话处理", before=lambda: self.update_pr(files=[{"path": ".github/workflows/x.yml"}]))
+        self.assert_stopped("L3", todo="在电脑上交给 Claude 会话处理", before=lambda: self.update_pr(files=[{"path": "ops/x.plist"}]))
 
     def test_stop_when_local_main_unpushed(self):
         def local_commit():

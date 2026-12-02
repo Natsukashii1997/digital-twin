@@ -3,7 +3,7 @@
 
 对名册（projects.json）里活跃仓库的 open PR，按带版本号的 merge_rules.json 给出「建议合并 / 退回 / 问常浩」，
 记进 agreement.csv；PR 有了真实结局（合并或关闭）后自动标出是否一致，按风险档（L0–L3）算一致率。
-「问常浩」就是例外：L3（敏感路径）、改定方向文档（direction_docs）、删改已定内容登记表原有的行（append_only_docs）、带 ask_labels 的标签。
+「问常浩」就是例外：L3（v4 起只剩凭据、密钥相关路径，读 merge_sensitive、merge_repo_sensitive）、改定方向文档（direction_docs，v4 清空）、删改已定内容登记表原有的行（append_only_docs）、带 ask_labels 的标签。
 判定思路取自 orca/merge_gate.py（在 claude/37-* 分支）：绑定完整 HEAD/base、敏感路径交给人、有硬性问题一律退回
 （不能靠「交给人」绕过）；风险档按 docs/DT-ORC/ARCHITECTURE.md 4.2，路径只能上调风险。
 
@@ -143,9 +143,18 @@ def facts_of(repo, pr):
     }
 
 
+def merge_sensitive(rules, name):
+    """判 L3 用的路径表。v4（ADR-016 修订 3）起合并有自己的两张表 merge_sensitive、merge_repo_sensitive（只留凭据、密钥相关）；
+    sensitive、repo_sensitive 不动，仍给执行底座发布边界（autoloop_publish）和托管合并用。
+    规则文件里没有 merge_ 开头的两项（旧规则、旧测试夹具）就照旧读 sensitive、repo_sensitive。"""
+    if "merge_sensitive" in rules or "merge_repo_sensitive" in rules:
+        return list(rules.get("merge_sensitive") or []) + list((rules.get("merge_repo_sensitive") or {}).get(name, []))
+    return rules["sensitive"] + rules.get("repo_sensitive", {}).get(name, [])
+
+
 def tier_of(repo, paths, rules):
     name = repo.split("/")[-1]
-    sens = rules["sensitive"] + rules.get("repo_sensitive", {}).get(name, [])
+    sens = merge_sensitive(rules, name)
     if any(_any(sens, p) for p in paths):
         return "L3"
     if paths and all(_any(rules["l0_paths"], p) and not _any(rules["rule_docs"], p) for p in paths):
@@ -167,7 +176,7 @@ def exception_reasons(f, rules):
     tier = tier_of(f["repo"], paths, rules)
     if tier == "L3":
         name = f["repo"].split("/")[-1]
-        sens = rules["sensitive"] + rules.get("repo_sensitive", {}).get(name, [])
+        sens = merge_sensitive(rules, name)
         ask.append("改动敏感路径：" + "、".join([p for p in paths if _any(sens, p)][:5]))
     docs = [p for p in paths if _any(rules.get("direction_docs") or [], p)]
     if docs:
