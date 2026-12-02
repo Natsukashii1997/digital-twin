@@ -402,7 +402,7 @@
 - 装机：主目录拉到 `d5aedf2`；`~/.hermes/scripts/openloop_ask.py` 已装、和 main 一致（旧版备份在 evidence/2026-12-02-pr309-rework/）。
 - 重判（真写）：`recheck` 追加 1 行更正，`11-22T10:24 追问 → 已报过｜pr:digital-twin#211｜报过：日报 2026-11-21（卡片提到）`；asks.jsonl 从 10 行变 11 行，原来 10 行一字未动（和备份逐字比对），最新结论里那一件是「已报过 / 确认」；再跑 `recheck --dry-run` 是 0 条。**验收句「asks.jsonl 多一行、分类正确」：通过**（真实环境）。
 - 每周基线定时任务 551a1a522923：11-23、11-30 两次都跑成功（last_status ok），写了 `weekly/2026-11-22.json`、`weekly/2026-11-29.json`；发到私聊没核实（jobs.json 里没有送达状态）。11-23 那份是按更正前的结论算的，没重发。
-- 遗留：#475（12-02）把冻结项目挪到名册 `inventory`，`openloop_ask.roster_all` 只读 `projects`，冻结项目的撞名检查看不到它们，另开 PR 补。
+- 合并后自查：#475（12-02）把冻结项目挪到名册 `inventory`，`openloop_ask.roster_all` 只读 `projects`，冻结项目的撞名检查看不到它们（真实名册没有撞名，没造成误判）。补在 PR #480（关 #478）：读 `projects` 加 `inventory`；同一审查链 ChatGPT 第 1 轮对 `718f6e5` 出口「通过」、记为 DT309-P2-02 追加项已关闭；CI 通过后合并执行器合并 `b954dde`；主目录已拉、`~/.hermes/scripts/openloop_ask.py` 已装且和 main 一致；装好的版本读真实名册全集 18 个（10 活跃 + 8 冻结），`recheck --dry-run` 0 条变化。
 
 ## 2026-11-22 · 批 2 派单技能 autoloop：已写，未安装（#195）
 
