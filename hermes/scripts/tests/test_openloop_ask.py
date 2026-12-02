@@ -174,6 +174,17 @@ class Judge(Base):
             self.assertEqual(got["verdict"], "追问", target)
         self.assertEqual(oa.card_names(oa.roster_all(active))["legacy"], {"A 旧"})   # 仓库名 legacy 和 B 的别名撞了，只剩全名
 
+    def test_unreadable_roster_turns_card_names_off(self):
+        # 审查 DT309-P2-02 第 3 轮：名册读不了时只剩活跃项目，查不出和冻结项目撞名，干脆不按卡片认
+        active = PROJECTS + [{"id": "b", "name": "B 项目", "aliases": ["legacy"], "github": "o/b-proj", "category": "活跃"}]
+        (self.tmp / "projects.json").write_text("{坏的", encoding="utf-8")
+        self.assertEqual(oa.roster_all(active), [])
+        self.write(self.daily / "2026-11-20.card.sent.json", {"body": {"elements": [{"tag": "markdown", "content": "legacy #211"}]}})
+        self.snap("2026-11-20", ledger([PR, {**PR, "id": "pr:b-proj#211"}], "2026-11-20T21:00:00+08:00"))
+        self.assertEqual(oa.judge("pr:b-proj#211", at("2026-11-21T11:00:00+08:00"), active)["verdict"], "追问")
+        self.write(self.tmp / "projects.json", {"projects": "不是列表"})
+        self.assertEqual(oa.roster_all(active), [])
+
     def test_names_shared_by_two_projects_do_not_count(self):
         two = [{"id": "a", "name": "工作台（数码世界）", "github": "o/digiworld"},
                {"id": "b", "name": "数码世界（旧版）", "github": "o/digiworld-old"}]
@@ -221,6 +232,17 @@ class Judge(Base):
         self.assertTrue(oa.card_mentions(text, {"驿窗"}, "442"))                  # 默认收起的面板里也算：点开就看得到
         self.assertIn("查看完整报告", text)
         self.assertIn("指标", text)
+
+    def test_card_text_keeps_blocks_and_urls_apart(self):
+        # 审查 DT309-P2-03 第 3 轮：去掉的网址、两个元素、两个单元格之间都不能把「项目名」和「#号」拼起来；同一块里跨行照常认
+        def shown(*elements):
+            return oa.card_text(json.dumps({"body": {"elements": list(elements)}}, ensure_ascii=False))
+        md = lambda c: {"tag": "markdown", "content": c}
+        self.assertFalse(oa.card_mentions(shown(md("数字分身 https://example.com/other-project #211")), {"数字分身"}, "211"))
+        self.assertFalse(oa.card_mentions(shown(md("数字分身"), md("#211")), {"数字分身"}, "211"))
+        self.assertFalse(oa.card_mentions(shown({"tag": "table", "columns": [{"name": "a"}, {"name": "b"}],
+                                                 "rows": [{"a": "数字分身", "b": "x"}, {"a": "#211", "b": "y"}]}), {"数字分身"}, "211"))
+        self.assertTrue(oa.card_mentions(shown(md("**数字分身**\n#211")), {"数字分身"}, "211"))
 
     def test_bold_project_name_on_the_sent_card_counts(self):
         when = "2026-11-21T11:00:00+08:00"

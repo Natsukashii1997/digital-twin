@@ -216,11 +216,14 @@ def names_of(p):
 
 
 def roster_all(projects):
-    """认卡片用的项目全集：名册里所有项目（冻结的也算，recheck 会重判以前的事），读不了就用传进来的活跃项目。"""
+    """认卡片用的项目全集：名册里所有项目（冻结的也算，recheck 会重判以前的事）。读不了名册返回空：只凭活跃项目
+    查不出和冻结项目撞名，宁可这次不按卡片认（拍板出处、风险例子照常判）。"""
     try:
         everyone = json.loads(ol.progress_data.ROSTER.read_text(encoding="utf-8"))["projects"]
+        if not isinstance(everyone, list):
+            return []
     except (OSError, ValueError, KeyError, TypeError):
-        return projects
+        return []
     keys = {ol.key_of(p) for p in everyone if isinstance(p, dict) and (p.get("github") or p.get("id"))}
     return [p for p in everyone if isinstance(p, dict) and (p.get("github") or p.get("id"))] + \
         [p for p in projects if ol.key_of(p) not in keys]
@@ -237,12 +240,14 @@ def card_names(projects):
 
 
 SHOWN = {"plain_text", "markdown", "lark_md"}
+CUT = "\x00"   # 块与块之间、去掉的网址处放这个：不是空白（\x1c–\x1f 在 \s 里算空白，不能用），card_mentions 的 \s* 跨不过去，「项目名」和「#号」不会被拼到一起
 
 
 def card_text(raw):
     """发出去的卡片 JSON → 卡片上看得到的文字。只取展示用的：文字元素（plain_text / markdown / lark_md）的 content、
     表格的列标题和单元格；链接地址、按钮回调、样式这些字段不取。折叠面板里的照样取：日报把「每类涉及哪些项目」放在
-    默认收起的面板里（常浩定稿的乙版），点开就能看，算报过。markdown 链接只留文字、去掉地址，正文里的网址去掉；
+    默认收起的面板里（常浩定稿的乙版），点开就能看，算报过（报过 = 发出去的卡片上拿得到，不等于他读了）。每个文字元素、
+    每个单元格各成一块，块之间用 CUT 隔开，同一块里照常跨行认；markdown 链接只留文字，正文里的网址换成 CUT；
     只去 <font> 标签、加粗、删除线和行内代码，全角＃换成 #。读不成 JSON 返回空串。"""
     try:
         card = json.loads(raw)
@@ -269,11 +274,14 @@ def card_text(raw):
             if isinstance(v, (dict, list)) and k != "rows":
                 walk(v)
     walk(card)
-    text = "\n".join(parts).replace("＃", "#")
-    text = re.sub(r"\[([^\]\n]*)\]\([^)\s]*\)", r"\1", text)      # [文字](地址) → 文字
-    text = re.sub(r"https?://\S+", " ", text)
-    text = re.sub(r"</?font\b[^<>\n]*>", "", text)
-    return re.sub(r"\*\*|~~|`", "", text)
+
+    def clean(block):
+        block = block.replace(CUT, "").replace("＃", "#")
+        block = re.sub(r"\[([^\]\n]*)\]\([^)\s]*\)", r"\1", block)      # [文字](地址) → 文字
+        block = re.sub(r"https?://\S+", CUT, block)
+        block = re.sub(r"</?font\b[^<>\n]*>", "", block)
+        return re.sub(r"\*\*|~~|`", "", block)
+    return CUT.join(clean(b) for b in parts)
 
 
 def card_mentions(text, names, n):
