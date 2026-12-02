@@ -396,11 +396,11 @@ class MergeAct(Fixture, unittest.TestCase):
         self.assert_stopped("改动清单不满足合并条件：改动清单的结论是「不能合并（1 项未审）」", step="核对改动清单",
                             todo="交回开这个 PR 的会话照这句话补齐改动清单，补好后再点一次合并")
         (call,) = self.guarded()
-        self.assertEqual(call["args"][1:], ["merge-check"])
+        self.assertEqual(call["args"][1:], ["merge-check", "--dir", str(self.main)])
         self.assertTrue(call["args"][0].endswith("agent-kit/runtime/git-hooks/change-guard.mjs"), call["args"])
         got = call["input"]
-        self.assertEqual((got["repo"], got["number"], got["headRefOid"], got["files"], got["changedFiles"]),
-                         ("o/app", 5, self.head, ["docs/a.md"], 1))
+        self.assertEqual((got["repo"], got["number"], got["headRefOid"], got["baseRefOid"], got["baseRefName"], got["files"],
+                          got["changedFiles"]), ("o/app", 5, self.head, self.base, "main", ["docs/a.md"], 1))
         self.assertIn("body", got)
 
     def test_stop_when_change_list_check_cannot_run(self):

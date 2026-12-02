@@ -26,8 +26,9 @@
   4. 仓库登记了 ci，且这个 HEAD 的 GitHub 检查全部通过（还在跑、没过、一项都没有都停下）；
      主账号不执行 PR 里的代码（#190 不变量 2）：没登记 ci 的仓库不走飞书合并，也不在本机跑测试；
   5. 合并命令带 --match-head-commit（服务端再校验一次 HEAD），合并后回读确认已合并；
-  6. 改动清单（agent-kit#210，require_change_list）：有代码或测试改动的 PR，正文要有 agent-kit 脚本生成、对应当前 HEAD、
-     结论可以合并的改动清单；判定交给本机装好的 agent-kit（change-guard.mjs merge-check），和会话里 guard-git 拦合并同一套；
+  6. 改动清单（agent-kit#210，require_change_list）：有代码或测试改动的 PR，正文要有 agent-kit 脚本生成、对应当前 HEAD 的
+     改动清单，且在本机仓库目录里按 PR 真实版本重算的结论是可以合并；判定交给本机装好的 agent-kit（change-guard.mjs
+     merge-check --dir），和会话里 guard-git 拦合并同一套；
      核对跑不成也停。卡片合并、按策略合并、巡视补合都要过；撤回 PR（按策略合并的撤回内容核对过的、托管合并的撤销 PR）不要求。
 连 GitHub 的只读调用（取状态、回读）碰到网络瞬断（EOF、SSL_ERROR_SYSCALL、超时、connection reset）时隔 3 秒、5 秒各重试一次；
 合并、留言这类写操作不重试，合并靠 --match-head-commit 和回读确认，不会重复合并。
@@ -354,13 +355,16 @@ def require_ci_passed(p):
 def require_change_list(p, repo):
     """改动清单核对（agent-kit#210）：有代码或测试改动的 PR，正文要有脚本生成、对应当前版本、结论可以合并的改动清单
     （没有测试保护的大改先补测试；删改原有测试这类改变已有行为的项由另一家模型审过）。判定在 agent-kit 的
-    git-hooks/change-guard.mjs（merge-check），这里只转交、照它的结论停。核对跑不成（没装、node 找不到、超时）也停：
-    宁可这次不合，不在核对缺席时放行。"""
+    git-hooks/change-guard.mjs（merge-check），这里只转交、照它的结论停：它在本机仓库目录里按 PR 的基线和当前版本
+    重算一遍，正文写的结论只用来核对版本。核对跑不成（没装、node 找不到、超时）也停：宁可这次不合，不在核对缺席时放行。"""
     at("核对改动清单")
+    path, _ = project_of(repo.split("/")[-1])
     data = json.dumps({"repo": repo, "number": p.get("number"), "body": p.get("body") or "", "headRefOid": p.get("headRefOid"),
+                       "baseRefOid": p.get("baseRefOid"), "baseRefName": p.get("baseRefName"),
                        "files": [f.get("path", "") for f in p.get("files") or []], "changedFiles": p.get("changedFiles")})
     try:
-        r = subprocess.run([NODE, str(CHANGE_GUARD), "merge-check"], input=data, capture_output=True, text=True, timeout=60)
+        r = subprocess.run([NODE, str(CHANGE_GUARD), "merge-check", "--dir", str(path)], input=data, capture_output=True,
+                           text=True, timeout=120)
     except (OSError, subprocess.SubprocessError) as e:
         raise Stop(f"改动清单的核对没跑成（{clip(str(e))}）",
                    "在电脑上交给 Claude 会话：确认本机装好了 agent-kit（node tools/install.mjs --apply），之后{again}")
