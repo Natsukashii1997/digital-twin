@@ -3,6 +3,7 @@
 H_DELAY（next_no / orders 读完后睡几秒，拉大竞态窗口）、H_GO（这个文件出现才开始，几个进程同时起跑）、H_LOCK_WAIT（等锁上限）、
 H_PRELOCK_DELAY（拿派单锁之前先睡几秒：模拟锁前的 git fetch / gh 拖很久）、H_DONE_FILE（进程退出时写这个文件和退出码）、
 H_PRELOCK_MARK / H_PRELOCK_RELEASE（拿派单锁之前写记号文件，再等放行文件出现：测试按握手排先后，不靠睡眠）。
+自己会设 H_DISPATCH_PID = 本进程号（= order.json 的 dispatch_pid），车间随环境继承。
 不碰 ~/.hermes、真实工单与外部服务。"""
 import atexit
 import importlib.util
@@ -16,6 +17,7 @@ SPEC = importlib.util.spec_from_file_location("dispatch", HERE.parent / "dispatc
 d = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(d)
 root = Path(os.environ["H_ROOT"])
+os.environ["H_DISPATCH_PID"] = str(os.getpid())   # 车间启动时随环境带走：假车间据此记是哪一轮（#405 第 12 轮），不靠它起来后再问 getppid
 d.ROOT, d.WT_ROOT, d.ROSTER = root / "dispatch", root / "worktrees", root / "roster.json"
 d.WORKER = Path(os.environ.get("H_WORKER", HERE / "fake_worker_proc.py"))
 if os.environ.get("H_LOCK_WAIT") and hasattr(d, "LOCK_WAIT"):

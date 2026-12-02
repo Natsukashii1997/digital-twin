@@ -9,7 +9,9 @@ import os
 import time
 from pathlib import Path
 
-parent = os.getppid()                            # 一起来就记下是哪个 dispatch 起的：它先死了以后 getppid() 就变成 launchd 了
+# 是哪个 dispatch 起的这一轮：测试桩把自己的进程号放在环境里（启动时就带进来，不怕测试桩先死）；
+# 没有这个变量（别的测试直接起假车间）才退回问父进程（#405 第 12 轮 P3-01）
+parent = int(os.environ.get("H_DISPATCH_PID") or os.getppid())
 HERE = Path(__file__).resolve().parent
 SPEC = importlib.util.spec_from_file_location("run_worker", HERE.parent / "run_worker.py")
 rw = importlib.util.module_from_spec(SPEC)
