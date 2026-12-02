@@ -18,7 +18,8 @@ week：一周基线（第 10 节）：你主动追问率，加上现在已经能
 「当时的账本」= 问的时刻之前最近的一份（ledger.json 或 history/<日期>.json；history 每天只留最后一次扫描）。
 「报过」= 问之前发出的午晚单列着它（runs.jsonl 记的 ids；旧记录没有 ids 的按卡片文字找），或问之前发出的日报
 拍板快照的出处写着它（「未闭环账本 <编号>」，PR 照日报去重的办法按项目和号找），或那天日报的账本风险拿它当了例子，
-或发出去的日报卡片上写着「项目名 #号」（PR 才认，如风险表里「PR 开着超过 2 天：数字分身 #210 #211」）。
+或发出去的日报卡片上写着「项目名 #号」（PR 才认，如风险表里「PR 开着超过 2 天：数字分身 #210 #211」；先解析卡片取出看得到的
+文字再找，几个项目共用的叫法不算、项目名前面紧挨着别的字也不算）。
 
 只读：账本、午晚单、日报、会话记录、合并账本都只读，写的只有 asks.jsonl 和 weekly/。不调 AI，不发飞书。未安装。
 """
@@ -193,37 +194,73 @@ def slips_before(r, at):
         if "ids" in rec:
             hit = bool(mine & set(rec.get("ids") or []) | mine & set(rec.get("ids_gone") or []))
         else:
-            try:   # 卡片是 ensure_ascii=False 写的，原文就能按字找
-                text = (folder / f"{rec.get('slot')}.card.json").read_text(encoding="utf-8")
+            try:   # 先取卡片上看得到的文字再找；「仓库#号」前后不能紧挨着别的字（#21 不认 #211）
+                text = card_text((folder / f"{rec.get('slot')}.card.json").read_text(encoding="utf-8"))
             except OSError:
                 continue
-            hit = any(n in text for n in needles(r))
+            hit = any(re.search(r"(?<![\w\-./])" + re.escape(n) + r"(?!\d)", text) for n in needles(r))
         if hit:
             hits.append({"where": f"{'晚间单' if str(rec.get('slot')).endswith('晚') else '午间单'} {rec.get('slot')}", "at": rec.get("at")})
     return hits
 
 
 def names_of(p):
-    """项目在卡片上可能的叫法：名册全名、括号里的、括号前的（「个人 AI 工作台（数码世界）」→ 三种都认），再加仓库名。"""
+    """项目在卡片上可能的叫法：名册全名、括号里的、括号前的（「个人 AI 工作台（数码世界）」→ 三种都认），名册的 aliases
+    （「DigitalTwin 数字分身」的卡片上写「数字分身」，靠它认），再加仓库名。"""
     full = str(p.get("name") or "").strip()
-    out = {full, ol.key_of(p)}
+    out = {full, ol.key_of(p), *(str(a).strip() for a in p.get("aliases") or [] if isinstance(a, str))}
     m = re.match(r"^(.*?)[（(](.+?)[）)]\s*$", full)
     if m:
         out |= {m.group(1).strip(), m.group(2).strip()}
     return {n for n in out if n}
 
 
+def card_names(projects):
+    """每个项目能拿来认卡片的叫法；几个项目共用的叫法谁都不算（认不出号是谁的，就不判报过）。"""
+    owners = {}
+    for p in projects:
+        for n in names_of(p):
+            owners.setdefault(n, set()).add(ol.key_of(p))
+    return {ol.key_of(p): {n for n in names_of(p) if len(owners[n]) == 1} for p in projects}
+
+
+def card_text(raw):
+    """发出去的卡片 JSON → 卡片上看得到的文字：取出所有字符串字段，去掉 markdown 加粗、删除线、行内代码和 <font> 这类标签，
+    全角＃换成 #。读不成 JSON 返回空串（宁可漏认，不在原始 JSON 文本上硬找）。"""
+    try:
+        card = json.loads(raw)
+    except ValueError:
+        return ""
+    parts = []
+
+    def walk(x):
+        if isinstance(x, str):
+            parts.append(x)
+        elif isinstance(x, dict):
+            for v in x.values():
+                walk(v)
+        elif isinstance(x, list):
+            for v in x:
+                walk(v)
+    walk(card)
+    text = "\n".join(parts).replace("＃", "#")
+    text = re.sub(r"<[^<>\n]+>", "", text)
+    return re.sub(r"\*\*|__|~~|`", "", text)
+
+
 def card_mentions(text, names, n):
-    """卡片上写了「项目名 + 一串 PR 号」且其中有 #n（「数字分身 #173 #187 #211」）。项目名和号之间只许是空白和别的号，
-    「数字分身 #173｜自建技能库 #211」里的 #211 不算数字分身的。"""
-    return any(re.search(re.escape(name) + r"\s*(?:#\d+[\s、，,]*)*#" + n + r"(?!\d)", text) for name in names)
+    """卡片文字里写了「项目名 + 一串 PR 号」且其中有 #n（「数字分身 #173 #187 #211」）。项目名和号之间只许是空白和别的号，
+    「数字分身 #173｜自建技能库 #211」里的 #211 不算数字分身的；项目名前面不能紧挨着字母、数字、汉字或 - . /，
+    「新数字分身 #211」「my-digital-twin #211」不算数字分身 / digital-twin 的。text 是 card_text 取出的文字。"""
+    return any(re.search(r"(?<![\w\-./])" + re.escape(name) + r"\s*(?:#\d+[\s、，,]*)*#" + n + r"(?!\d)", text)
+               for name in names)
 
 
 def daily_before(r, at, projects):
     hits, folder = [], daily_dir()
     mine = ids_of(r)
     roster_id = {ol.key_of(p): p.get("id") for p in projects}
-    names = {ol.key_of(p): names_of(p) for p in projects}
+    names = card_names(projects)
     prs = {(roster_id.get(m.group(1)), m.group(2)) for i in mine for m in [re.match(r"pr:(.+)#(\d+)$", i)] if m}
     on_card = {(m.group(1), m.group(2)) for i in mine for m in [re.match(r"pr:(.+)#(\d+)$", i)] if m}
     sources = {f"未闭环账本 {i}" for i in mine}
@@ -245,10 +282,10 @@ def daily_before(r, at, projects):
                     how = "风险例子"
         if not how and on_card:
             try:   # 发出去的卡片原文（风险表、项目明细里写的「项目名 #号」）
-                card = (folder / f"{day}.card.sent.json").read_text(encoding="utf-8")
+                card = card_text((folder / f"{day}.card.sent.json").read_text(encoding="utf-8"))
             except OSError:
                 card = ""
-            if any(card_mentions(card, names.get(repo) or {repo}, n) for repo, n in on_card):
+            if any(card_mentions(card, names.get(repo, {repo}), n) for repo, n in on_card):
                 how = "卡片提到"
         if how:
             hits.append({"where": f"日报 {day}（{how}）", "at": d.get("at")})

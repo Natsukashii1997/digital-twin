@@ -18,7 +18,7 @@ import openloop_ask as oa  # noqa: E402
 
 SCRIPT = SCRIPTS / "openloop_ask.py"
 TZ = ol.TZ
-PROJECTS = [{"id": "dt", "name": "数字分身", "github": "o/digital-twin", "category": "活跃", "path": "/x/digital-twin"}]
+PROJECTS = [{"id": "dt", "name": "DigitalTwin 数字分身", "aliases": ["数字分身"], "github": "o/digital-twin", "category": "活跃", "path": "/x/digital-twin"}]
 
 
 def at(text):
@@ -141,10 +141,55 @@ class Judge(Base):
 
     def test_card_mentions_and_names(self):
         self.assertTrue(oa.card_mentions("数字分身 #173 #211", {"数字分身"}, "211"))
+        self.assertTrue(oa.card_mentions("风险：数字分身 #211", {"数字分身"}, "211"))
         self.assertFalse(oa.card_mentions("数字分身 #173｜驿窗 #211", {"数字分身"}, "211"))
         self.assertFalse(oa.card_mentions("数字分身 #2110", {"数字分身"}, "211"))
+        # 名字前面紧挨着别的字：是别的项目（审查 DT309-P2-02）
+        self.assertFalse(oa.card_mentions("新数字分身 #211", {"数字分身"}, "211"))
+        self.assertFalse(oa.card_mentions("GenAI #211", {"AI"}, "211"))
+        self.assertFalse(oa.card_mentions("my-digital-twin #211", {"digital-twin"}, "211"))
+        self.assertFalse(oa.card_mentions("o2.digital-twin #211", {"digital-twin"}, "211"))
         self.assertEqual(oa.names_of({"name": "个人 AI 工作台（数码世界）", "github": "o/digiworld"}),
                          {"个人 AI 工作台（数码世界）", "个人 AI 工作台", "数码世界", "digiworld"})
+        # 名册 #423 起叫「英文 中文」，卡片上写的短名在 aliases 里
+        self.assertEqual(oa.names_of({"name": "DigitalTwin 数字分身", "aliases": ["数字分身", "DigitalTwin"],
+                                      "github": "o/digital-twin"}),
+                         {"DigitalTwin 数字分身", "数字分身", "DigitalTwin", "digital-twin"})
+
+    def test_names_shared_by_two_projects_do_not_count(self):
+        two = [{"id": "a", "name": "工作台（数码世界）", "github": "o/digiworld"},
+               {"id": "b", "name": "数码世界（旧版）", "github": "o/digiworld-old"}]
+        got = oa.card_names(two)
+        self.assertEqual(got["digiworld"], {"工作台（数码世界）", "工作台", "digiworld"})        # 「数码世界」两家都叫，谁都不算
+        self.assertEqual(got["digiworld-old"], {"数码世界（旧版）", "旧版", "digiworld-old"})
+
+    def test_old_slip_card_needs_the_whole_number(self):
+        # 旧午晚单记录没有 ids，按卡片文字找：11-21 午间单写着 digital-twin#211，#21 不能跟着算报过（同类于 DT309-P2-02）
+        self.assertEqual(oa.slips_before({"id": "pr:digital-twin#21"}, at("2026-11-22T09:00:00+08:00")), [])
+        self.assertEqual([x["where"] for x in oa.slips_before({"id": "pr:digital-twin#211"}, at("2026-11-22T09:00:00+08:00"))],
+                         ["午间单 2026-11-21-午"])
+
+    def test_card_text_reads_what_is_shown(self):
+        # 审查 DT309-P2-01：换行在 JSON 里转义了、项目名加粗、全角＃、<font> 标签，都要认出来
+        card = {"body": {"elements": [
+            {"tag": "markdown", "content": "**数字分身**\n#173 #211"},
+            {"tag": "table", "rows": [{"what": "<font color='red'>驿窗</font> ＃442"}]},
+            {"tag": "markdown", "content": "~~自建技能库~~ `#81`"}]}}
+        text = oa.card_text(json.dumps(card, ensure_ascii=False))
+        self.assertTrue(oa.card_mentions(text, {"数字分身"}, "211"))
+        self.assertTrue(oa.card_mentions(text, {"驿窗"}, "442"))
+        self.assertTrue(oa.card_mentions(text, {"自建技能库"}, "81"))
+        self.assertFalse(oa.card_mentions(json.dumps(card, ensure_ascii=False), {"数字分身"}, "211"))   # 原始 JSON 文本上认不出
+        self.assertEqual(oa.card_text("{坏的"), "")
+
+    def test_bold_project_name_on_the_sent_card_counts(self):
+        when = "2026-11-21T11:00:00+08:00"
+        self.write(self.daily / "2026-11-20.card.sent.json", {"body": {"elements": [{"tag": "markdown",
+                   "content": "**数字分身**\n#210 #211"}]}})
+        self.assertEqual([x["where"] for x in self.verdict("pr:digital-twin#211", when)["reported"]], ["日报 2026-11-20（卡片提到）"])
+        self.write(self.daily / "2026-11-20.card.sent.json", {"body": {"elements": [{"tag": "markdown",
+                   "content": "新数字分身 #211"}]}})
+        self.assertEqual(self.verdict("pr:digital-twin#211", when)["verdict"], "追问")
 
     def test_only_things_sent_before_the_ask_count(self):
         got = self.verdict(SLIPPED["id"], "2026-11-20T21:00:30+08:00")   # 用的是 11-20 21:00 那份账本，单子 21:00:05 已发
@@ -217,6 +262,21 @@ class Recheck(Base):
         with mock.patch.object(oa, "evidence_coverage", return_value={"done": 0, "with_evidence": 0, "rate": None, "projects": {}, "failed": {}}):
             w = oa.week(dt.date(2026, 11, 21), PROJECTS)
         self.assertEqual((w["metrics"]["你主动追问率"]["defects"], w["asks"]["确认"]["已报过"]), (0, 1))
+
+    def test_corrections_chain_and_keep_the_status(self):
+        when = oa.ol.parse_ts("2026-11-21T11:00:00+08:00")
+        oa.record("0D 呢", "会话", when, target="pr:digital-twin#211", status="待核", key="claude:s:u1", projects=PROJECTS)
+        card = self.daily / "2026-11-20.card.sent.json"
+        self.write(card, {"body": {"elements": [{"tag": "markdown", "content": "数字分身 #211"}]}})
+        self.assertEqual(len(oa.recheck(PROJECTS)), 1)                         # A → B
+        card.unlink()
+        with mock.patch.dict(os.environ, {"DT_NOW": "2026-11-22T12:05:00+08:00"}):
+            self.assertEqual(len(oa.recheck(PROJECTS)), 1)                     # B → C（卡片没了，回到追问）
+        a = self.asks()
+        self.assertEqual([x["verdict"] for x in a], ["追问", "已报过", "追问"])
+        self.assertEqual((a[1]["supersedes"], a[2]["supersedes"]), (oa.rec_key(a[0]), oa.rec_key(a[1])))
+        self.assertEqual([(x["verdict"], x["status"]) for x in oa.live(a)], [("追问", "待核")])   # 只留最新，待核不变成确认
+        self.assertEqual(oa.recheck(PROJECTS), [])                              # 再跑不重复
 
 
 class FakeInbox(types.SimpleNamespace):
