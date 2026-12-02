@@ -90,17 +90,27 @@ class Base(unittest.TestCase):
             self.fail(f"确认不了测试桩的子进程都收掉了：{unsure}")
 
     def sweep(self, wait=10):
-        """按这个测试自己记下的车间身份收尾：测试目录里每份 worker.json（车间起来第一件事就写，记着 pid、进程组、会话），
-        进程还在、而且进程组和会话都还是记下的那个（车间 start_new_session，三者相等），才整组强杀，等到没了（最多 wait 秒）。
-        测试桩先退出、车间已经挂到 launchd 下的也找得到（第 8 轮 P3-01）。不再在全系统的命令行文本里搜目录名——
-        拼起来的命令行分不清参数边界，别的进程的代码字符串里出现这个目录也会被当成车间（第 10 轮 P3-01）。"""
+        """按这个测试自己记下的车间身份收尾：测试目录里每份 worker.json（假车间起来第一件事就写，写不成就退出），
+        进程还在、进程组和会话都还是记下的那个（车间 start_new_session，三者相等）、启动时间也对得上，才整组强杀，等到没了（最多 wait 秒）。
+        测试桩先退出、车间已经挂到 launchd 下的也找得到（第 8 轮）；不在全系统命令行文本里搜目录名（第 10 轮）。
+        确认不了就让测试失败，不报收干净（第 11 轮 P3-01）：身份记录读不了、不完整，身份查不了，
+        或者派单已经写成「在跑」、车间却一直没有身份记录（身份写出来之前测试桩就死了）。"""
         deadline = time.monotonic() + wait
         while True:
-            left = [w for w in self.recorded_workers() if self.still_that_worker(w)]
-            if not left:
+            try:
+                left = [w for w in self.recorded_workers() if self.still_that_worker(w)]
+                unknown = self.runs_without_identity()
+            except RuntimeError as e:
+                if time.monotonic() > deadline:
+                    self.fail(f"确认不了车间都收掉了：{e}")
+                time.sleep(0.1)
+                continue
+            if not left and not unknown:
                 return
             if time.monotonic() > deadline:
-                self.fail(f"车间 {[w['pid'] for w in left]} 杀不掉")
+                if left:
+                    self.fail(f"车间 {[w['pid'] for w in left]} 杀不掉")
+                self.fail(f"确认不了车间都收掉了：派单 {unknown} 在跑，却没有车间身份记录")
             for w in left:
                 try:
                     os.killpg(w["pgid"], signal.SIGKILL)
@@ -109,29 +119,72 @@ class Base(unittest.TestCase):
             time.sleep(0.05)
 
     def recorded_workers(self):
+        """测试目录下每份 worker.json；有一份读不了、不是对象、pid / pgid / sid 不是正整数，都抛 RuntimeError，不跳过。"""
         found = []
         for f in self.root.glob("**/worker.json"):
             try:
                 w = json.loads(f.read_text())
-            except (OSError, ValueError):
-                continue                             # 正在写：下一轮再读
-            if all(isinstance(w.get(k), int) and w[k] > 1 for k in ("pid", "pgid", "sid")):
-                found.append(w)
+            except (OSError, ValueError) as e:
+                raise RuntimeError(f"读不了身份记录 {f}：{e}") from e
+            if not (isinstance(w, dict) and all(isinstance(w.get(k), int) and w[k] > 0 for k in ("pid", "pgid", "sid"))):
+                raise RuntimeError(f"身份记录 {f} 不完整")
+            found.append(w)
         return found
+
+    def runs_without_identity(self):
+        """派单记录写成「在跑」（dispatch 在启动车间之前写），车间结果目录里却还没有 worker.json 的单号。"""
+        out = []
+        for f in (self.root / "dispatch").glob("*/order.json"):
+            try:
+                o = json.loads(f.read_text())
+            except (OSError, ValueError) as e:
+                raise RuntimeError(f"读不了派单记录 {f}：{e}") from e
+            if o.get("status") == "running" and not (f.parent / "out" / "worker.json").exists():
+                out.append(f.parent.name)
+        return out
 
     @staticmethod
     def still_that_worker(w):
-        """进程还在，而且还是记下的那个车间：自己是进程组和会话的头、和记下的对得上；pid 被别的进程重用了对不上就不碰。
+        """进程还在，而且还是记下的那个车间：自己是进程组和会话的头、和记下的对得上，启动时间也一样（防 PID 复用，第 11 轮）。
         测试自己所在的进程、进程组、会话一律不碰：有的测试在本进程里写 worker.json（test_write_identity_matches_ps），
-        测试程序本身是会话头时（独立会话里跑），这份记录看着就像一个车间（第 10 轮改坏试验查出来的）。"""
+        测试程序本身是会话头时（独立会话里跑），这份记录看着就像一个车间（第 10 轮改坏试验查出来的）。
+        身份查不了（没权限、ps 读不到启动时间）、记录里没有启动时间，都抛 RuntimeError，不当成「不是它」。"""
         if not (w["pid"] == w["pgid"] == w["sid"]):
             return False
         if w["pid"] == os.getpid() or w["pgid"] == os.getpgrp() or w["sid"] == os.getsid(0):
             return False
         try:
-            return os.getpgid(w["pid"]) == w["pgid"] and os.getsid(w["pid"]) == w["sid"]
-        except (ProcessLookupError, PermissionError):
+            if os.getpgid(w["pid"]) != w["pgid"] or os.getsid(w["pid"]) != w["sid"]:
+                return False
+        except ProcessLookupError:
             return False
+        except PermissionError as e:
+            raise RuntimeError(f"查不了进程 {w['pid']} 的身份：{e}") from e
+        started = Base.lstart(w["pid"])
+        if started is None:
+            return False
+        if not w.get("started"):
+            raise RuntimeError(f"车间 {w['pid']} 的记录没有启动时间，核不了是不是同一个进程")
+        return started == w["started"]
+
+    @staticmethod
+    def lstart(pid):
+        """进程的启动时间（和 run_worker.write_identity 同一种写法）；进程已经没了返回 None，读不到抛 RuntimeError。"""
+        try:
+            r = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True, timeout=30,
+                               env={**os.environ, "LC_ALL": "C"})
+        except (OSError, subprocess.SubprocessError) as e:
+            raise RuntimeError(f"ps 读不了进程 {pid} 的启动时间：{e}") from e
+        text = " ".join(r.stdout.split())
+        if text:
+            return text
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return None
+        except PermissionError:
+            pass
+        raise RuntimeError(f"ps 读不到进程 {pid} 的启动时间（退出码 {r.returncode}）")
 
     @staticmethod
     def kill_one(pid, own):
@@ -373,6 +426,85 @@ class IdentityTests(Base):
             for o in others:
                 o.kill()
                 o.wait()
+
+    def test_harness_dies_before_worker_identity(self):
+        """#405 第 11 轮 P3-01：车间已经起来、身份还没写出来时测试桩就死了。收尾要等到身份出现再收掉车间；
+        一直等不到就让测试失败，不能报收干净。"""
+        for delay, wait, caught in ((1.5, 10, True), (120, 1, False)):
+            with self.subTest(delay=delay):
+                a = self.new()
+                p = self.spawn("run", a, H_WORK=120, H_IDENTITY_DELAY=delay)
+                info = self.ledger / a / "out" / "worker.json"
+                deadline = time.monotonic() + 30
+                kids = []
+                while not kids:                          # 等车间进程起来（这时还在睡、没写身份）
+                    self.assertLess(time.monotonic(), deadline, "车间一直没起来")
+                    kids = self.descendants(p.pid)
+                    time.sleep(0.05)
+                self.assertFalse(info.exists())
+                p.kill()
+                p.communicate()
+                try:
+                    if caught:
+                        self.sweep(wait=wait)            # 等到身份出现、核对后整组杀掉
+                    else:
+                        with self.assertRaises(self.failureException) as ctx:
+                            self.sweep(wait=wait)
+                        self.assertIn("没有车间身份记录", str(ctx.exception))
+                finally:
+                    for k in kids:                       # 一直等不到的那种：测试自己按起来时记下的进程号收掉
+                        try:
+                            os.killpg(k, signal.SIGKILL)
+                        except (ProcessLookupError, PermissionError):
+                            pass
+                    order = self.ledger / a / "order.json"
+                    o = json.loads(order.read_text())
+                    o["status"] = "failed"               # 这张单不再算「在跑」，后面的收尾不再等它
+                    order.write_text(json.dumps(o))
+                if caught:
+                    w = json.loads(info.read_text())
+                    with self.assertRaises(ProcessLookupError):
+                        os.kill(w["pid"], 0)
+
+    def test_unreadable_or_unverifiable_identity_fails_closed(self):
+        """#405 第 11 轮 P3-01：身份记录读不了、不完整，身份查不了，都让收尾失败；启动时间对不上（PID 被重用）就不碰。"""
+        out = self.root / "x" / "out"
+        out.mkdir(parents=True)
+        for text in ("{坏的", "[]", json.dumps({"pid": "1", "pgid": 1, "sid": 1})):
+            with self.subTest(text=text):
+                (out / "worker.json").write_text(text)
+                with self.assertRaises(self.failureException):
+                    self.sweep(wait=0.3)
+        other = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True)
+        try:
+            pid = other.pid
+            deadline = time.monotonic() + 10
+            while Base.lstart(pid) is None:
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.05)
+            self.assertFalse(Base.still_that_worker({"pid": pid, "pgid": pid, "sid": pid, "started": "Mon Jan 1 00:00:00 2001"}))
+            self.assertTrue(Base.still_that_worker({"pid": pid, "pgid": pid, "sid": pid, "started": Base.lstart(pid)}))
+            with self.assertRaises(RuntimeError):
+                Base.still_that_worker({"pid": pid, "pgid": pid, "sid": pid})         # 没有启动时间：核不了
+            real = os.getsid
+
+            def denied(p=0):
+                if p:
+                    raise PermissionError("不许查")
+                return real(p)
+            try:
+                os.getsid = denied
+                with self.assertRaises(RuntimeError):
+                    Base.still_that_worker({"pid": pid, "pgid": pid, "sid": pid, "started": "x"})
+            finally:
+                os.getsid = real
+            (out / "worker.json").write_text(json.dumps({"pid": pid, "pgid": pid, "sid": pid, "started": "Mon Jan 1 00:00:00 2001"}))
+            self.sweep(wait=0.5)
+            self.assertIsNone(other.poll())              # 启动时间对不上：不是那个车间，不碰
+        finally:
+            other.kill()
+            other.wait()
+            (out / "worker.json").unlink()
 
     def test_sweep_never_takes_the_test_itself(self):
         """#405 第 10 轮：worker.json 记的是测试自己（本进程写的、测试程序又正好是会话头），收尾也不能把测试自己杀了。"""
