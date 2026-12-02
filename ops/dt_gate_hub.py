@@ -59,6 +59,7 @@ DT_GATE_WORKER_ACCOUNT、DT_GATE_USERS、DT_GATE_NODE_TEAM、DT_GATE_READONLY_PO
 DT_GATE_ANY_COPY（测试里允许从仓库跑 stage 以外的命令）。
 """
 import argparse
+import ast
 import datetime as dt
 import errno
 import hashlib
@@ -1529,7 +1530,8 @@ def cmd_update(host, a):
 
 def gatekeeper_deps(src_dir):
     """新副本里 gatekeeper.py 连同它直接、间接导入的同目录脚本（函数里临时导入的也算）。2026-11-30 真机：
-    新版 autoloop_exits 要 gate_github，门卫目录原来没有，只换已有文件就漏了，门卫每 10 秒报错、不领卡。"""
+    新版 autoloop_exits 要 gate_github，门卫目录原来没有，只换已有文件就漏了，门卫每 10 秒报错、不领卡。
+    门卫目录要哪些文件只认这一处（#405 起不再另维护清单）：按语法树找 import，注释和文档字符串里的字不算；有脚本解析不了就停下。"""
     out, todo = set(), ["gatekeeper"]
     while todo:
         name = todo.pop()
@@ -1537,10 +1539,15 @@ def gatekeeper_deps(src_dir):
         if name in out or not path.is_file():
             continue
         out.add(name)
-        text = path.read_text(encoding="utf-8", errors="replace")
-        todo += re.findall(r"^\s*from\s+([A-Za-z_]\w*)", text, re.M)
-        for names in re.findall(r"^\s*import\s+([\w ,]+)", text, re.M):
-            todo += [n.split()[0] for n in names.split(",") if n.strip()]
+        try:
+            tree = ast.parse(path.read_text(encoding="utf-8"), str(path))
+        except (SyntaxError, UnicodeDecodeError, ValueError) as e:
+            raise Stop(f"门卫依赖链上的 {path.name} 解析不了（{type(e).__name__}），门卫脚本一个都没换，请人工查看")
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                todo += [a.name.split(".")[0] for a in node.names]
+            elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
+                todo.append(node.module.split(".")[0])
     return {f"{n}.py" for n in out}
 
 

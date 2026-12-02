@@ -488,6 +488,28 @@ class ChecksTest(unittest.TestCase):
         self.assertEqual((gk / "gate_github.py").read_text(), "y = 2\n")
         self.assertFalse((gk / "unrelated.py").exists())
 
+    def test_gatekeeper_deps_on_real_scripts(self):
+        """门卫目录要哪些文件只认 gatekeeper_deps（#405 收掉了另维护的清单）：#358 的 task_brief.py、
+        autoloop_publish 顶层导入的 gate_github.py 都要在里面，算出来的每个文件都在仓库里。"""
+        src = REPO / "hermes/scripts"
+        deps = H.gatekeeper_deps(src)
+        for n in ("gatekeeper.py", "task_brief.py", "gate_github.py", "autoloop_grants.py"):
+            self.assertIn(n, deps)
+        for n in deps:
+            self.assertTrue((src / n).is_file(), n)
+
+    def test_gatekeeper_deps_ignores_text_and_stops_on_bad_script(self):
+        src = self.d / "src"
+        src.mkdir()
+        (src / "gatekeeper.py").write_text('"""\nimport unrelated\nfrom other import x\n"""\n# import alsonot\nfrom . import rel\nimport a.b\n')
+        (src / "a.py").write_text("def f():\n    from c import y\n")
+        for n in ("unrelated", "other", "alsonot", "rel", "c"):
+            (src / f"{n}.py").write_text("z = 1\n")
+        self.assertEqual(H.gatekeeper_deps(src), {"gatekeeper.py", "a.py", "c.py"})   # 文档字符串、注释、相对导入不算
+        (src / "c.py").write_text("def broken(:\n")
+        with self.assertRaises(H.Stop):
+            H.gatekeeper_deps(src)
+
     def test_all_good(self):
         r = self.run_checks(self.snap())
         self.assertTrue(all(r.values()), [m for m, ok in r.items() if not ok])
