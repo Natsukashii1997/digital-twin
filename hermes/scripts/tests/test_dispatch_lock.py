@@ -8,6 +8,7 @@ import _isolation  # noqa: F401  统一测试隔离（#212），必须是第一�
 import fcntl
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -85,23 +86,35 @@ class Base(unittest.TestCase):
                 p.wait()
 
     def sweep(self, wait=10):
-        """命令行里带这个测试的临时目录的进程一律强杀，等它们都没了（最多 wait 秒）。
+        """命令行里有一个参数就是这个测试的临时目录、或在它下面的进程一律强杀，等它们都没了（最多 wait 秒）。
         车间的参数里都有这个目录（--cwd、--task-file、--out），测试桩先退出、车间已经挂到 launchd 下的也找得到（第 8 轮 P3-01）。
-        扫不了（ps 出错）就算了：这里是兜底，不让清理本身出错盖掉测试结果。"""
-        mark, own, me = str(self.root), os.getpgrp(), os.getpid()
+        只杀命中的那一个进程，不按进程组连带；目录要整段对上（后面是 / 或参数结束），别的测试的 …-abc-other 不算（第 9 轮 P3-01）。
+        ps 扫不了不当成「没有了」：重试到 wait 秒，还是扫不了就让测试失败——确认不了清干净，不能报清干净。"""
+        mark = re.compile(r"(?:^|\s)" + re.escape(str(self.root)) + r"(?=/|\s|$)")
+        me = os.getpid()
         deadline = time.monotonic() + wait
         while True:
-            left = [pid for pid, _, cmd in self.procs() if mark in cmd and pid != me]
+            try:
+                left = [pid for pid, _, cmd in self.procs() if mark.search(cmd) and pid != me]
+            except RuntimeError as e:
+                if time.monotonic() > deadline:
+                    self.fail(f"确认不了测试目录里的进程清干净了：{e}")
+                time.sleep(0.2)
+                continue
             if not left:
                 return
             if time.monotonic() > deadline:
                 self.fail(f"测试目录里的进程 {left} 杀不掉")
             for pid in left:
-                self.kill_one(pid, own)
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
             time.sleep(0.05)
 
     @staticmethod
     def kill_one(pid, own):
+        """测试桩的后代：自己是进程组组长（车间 start_new_session）的整组杀，否则只杀它；不碰测试自己的进程组。"""
         try:
             if os.getpgid(pid) == pid != own:
                 os.killpg(pid, signal.SIGKILL)
@@ -112,13 +125,13 @@ class Base(unittest.TestCase):
 
     @staticmethod
     def procs():
-        """[(pid, ppid, 命令行)]；ps 跑不了返回空列表。"""
+        """[(pid, ppid, 命令行)]；ps 跑不了或出错抛 RuntimeError（空列表只表示真的一个都没有）。"""
         try:
             r = subprocess.run(["ps", "-axww", "-o", "pid=,ppid=,command="], capture_output=True, text=True, timeout=30)
-        except (OSError, subprocess.SubprocessError):
-            return []
+        except (OSError, subprocess.SubprocessError) as e:
+            raise RuntimeError(f"ps 跑不了：{e}") from e
         if r.returncode != 0:
-            return []
+            raise RuntimeError(f"ps 退出码 {r.returncode}")
         out = []
         for line in r.stdout.splitlines():
             parts = line.split(None, 2)
@@ -283,6 +296,32 @@ class IdentityTests(Base):
         self.assertIsNotNone(p.returncode)
         left = [pid for pid, _, cmd in self.procs() if str(self.root) in cmd]
         self.assertEqual(left, [])
+
+    def test_sweep_fails_when_ps_cannot_tell(self):
+        """#405 第 9 轮 P3-01：ps 扫不了时清理兜底不能当成「没有残留」，要让测试失败。"""
+        real = Base.__dict__["procs"]               # 取原样的 staticmethod，放回去才不会变成实例方法
+
+        def broken():
+            raise RuntimeError("ps 退出码 1")
+        try:
+            Base.procs = staticmethod(broken)
+            with self.assertRaises(self.failureException) as ctx:
+                self.sweep(wait=0.3)
+        finally:
+            Base.procs = real
+        self.assertIn("确认不了", str(ctx.exception))
+
+    def test_sweep_only_takes_this_test_dir_exactly(self):
+        """#405 第 9 轮 P3-01：目录名只是前缀相同（…-other）的进程不算这个测试的，不杀；在目录下的路径算。"""
+        other = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", str(self.root) + "-other"])
+        inside = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", str(self.root / "repo")])
+        try:
+            self.sweep()
+            self.assertIsNone(other.poll())
+            self.assertIsNotNone(inside.wait(10))
+        finally:
+            other.kill()
+            other.wait()
 
     def test_write_identity_matches_ps(self):
         import importlib.util

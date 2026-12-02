@@ -55,29 +55,38 @@ def missing(text):
 # 看不见、不占位的字符分两种处理：
 # 1. Unicode 的 Default_Ignorable_Code_Point（零宽、方向控制、变体选择符、标签字符和 U+2065、U+FFF0–FFF8、U+E0000 起的未分配码位等）：
 #    下表照 Unicode 15 的 DerivedCoreProperties.txt 抄全（#405 第 7 轮 P2-01）。删掉，或在「换成空格」那一份里换成空格。
-# 2. 其余的格式字符（Cf）、组合符号（Mn、Me）和运行时认不出的码位（Cn）：只删，不换空格。删 Cn 是为了不随 Python 版本变：
-#    Unicode 14、15 新加的组合符号（如 U+11F42），系统自带的 3.9（Unicode 13）还不认得、归 Cn，照样删掉（#405 第 8 轮 P2-01）；
-#    屏幕上看得见的组合符号（如 U+20DD 圆圈、U+0338 斜线）不当空格，免得把连着写的词拆开（第 8 轮 P3-02）。
+# 2. 其余的格式字符（Cf）、组合符号（Mn、Me）：只删，不换空格；屏幕上看得见的组合符号（如 U+20DD 圆圈、U+0338 斜线）
+#    不当空格，免得把连着写的词拆开（第 8 轮 P3-02）。
+#    分类按固定的 Unicode 版本，不随 Python 变：系统自带的 3.9 只认得 Unicode 13，之后新加的 Cf / Mn 它当成未分配（Cn）。
+#    这些码位列在 _NEW_MARKS（由 Python 3.14 的 unicodedata 16.0 生成：16.0 里归 Cf / Mn / Me、13.0 里是 Cn 的，192 个），照样删；
+#    其余 Cn 不删——之后新加的也有真文字（如 U+1E4D0 那格蒙达文字母），删了会把真字当成不存在（第 9 轮 P2-01）。
 # 另有几个显示成空白的填充字（韩文、高棉文、盲文空白），看着像空格，换成空格。换行、制表这些控制字符（Cc）不动，按行匹配要用。
 # 填充字要最先换（高棉文两个本身归 Mn，第 6 轮 P2-01）。
 _FILLERS = {0x115F, 0x1160, 0x3164, 0xFFA0, 0x17B4, 0x17B5, 0x2800}
 _IGNORABLE = ((0x00AD, 0x00AD), (0x034F, 0x034F), (0x061C, 0x061C), (0x115F, 0x1160), (0x17B4, 0x17B5), (0x180B, 0x180F),
               (0x200B, 0x200F), (0x202A, 0x202E), (0x2060, 0x206F), (0x3164, 0x3164), (0xFE00, 0xFE0F), (0xFEFF, 0xFEFF),
               (0xFFA0, 0xFFA0), (0xFFF0, 0xFFF8), (0x1BCA0, 0x1BCA3), (0x1D173, 0x1D17A), (0xE0000, 0xE0FFF))
-_DROP = ("Cf", "Mn", "Me", "Cn")
+_NEW_MARKS = ((0x0890, 0x0891), (0x0897, 0x089F), (0x08CA, 0x08D2), (0x0C3C, 0x0C3C), (0x0ECE, 0x0ECE), (0x180F, 0x180F),
+              (0x1AC1, 0x1ACE), (0x1DFA, 0x1DFA), (0x10D69, 0x10D6D), (0x10EFC, 0x10EFF), (0x10F82, 0x10F85), (0x11070, 0x11070),
+              (0x11073, 0x11074), (0x110C2, 0x110C2), (0x11241, 0x11241), (0x113BB, 0x113C0), (0x113CE, 0x113CE), (0x113D0, 0x113D0),
+              (0x113D2, 0x113D2), (0x113E1, 0x113E2), (0x11F00, 0x11F01), (0x11F36, 0x11F3A), (0x11F40, 0x11F40), (0x11F42, 0x11F42),
+              (0x11F5A, 0x11F5A), (0x13439, 0x13440), (0x13447, 0x13455), (0x1611E, 0x16129), (0x1612D, 0x1612F), (0x1CF00, 0x1CF2D),
+              (0x1CF30, 0x1CF46), (0x1E08F, 0x1E08F), (0x1E2AE, 0x1E2AE), (0x1E4EC, 0x1E4EF), (0x1E5EE, 0x1E5EF))
+_DROP = ("Cf", "Mn", "Me")
 
 
-def _ignorable(c):
+def _within(c, table):
     o = ord(c)
-    return any(a <= o <= b for a, b in _IGNORABLE)
+    return any(a <= o <= b for a, b in table)
 
 
 def _plain(s, gap=""):
     """比对前先归一：全角 / 兼容字符折成普通写法（NFKC），看不见的字符删掉；
-    给了 gap 时，默认不可见字符换成 gap，其余照样删（#405 第 4～8 轮 P2-01、P3-02）。"""
+    给了 gap 时，默认不可见字符换成 gap，其余照样删（#405 第 4～9 轮 P2-01、P3-02）。"""
     s = unicodedata.normalize("NFKC", s or "")
     s = "".join(" " if ord(c) in _FILLERS else c for c in s)
-    return "".join(gap if _ignorable(c) else "" if unicodedata.category(c) in _DROP else c for c in s)
+    return "".join(gap if _within(c, _IGNORABLE) else "" if unicodedata.category(c) in _DROP or _within(c, _NEW_MARKS) else c
+                   for c in s)
 
 
 def leaks(text):

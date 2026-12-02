@@ -6,6 +6,7 @@
 import _isolation  # noqa: F401  统一测试隔离（#212），必须是第一句：在导入任何被测脚本之前
 import sys
 import time
+import unicodedata
 import unittest
 from pathlib import Path
 
@@ -92,13 +93,35 @@ class Leaks(unittest.TestCase):
             for line in (f"sensi{c}tivity: restricted", f"见 Obsidian{c}Vault/a.md", f"见 Obsidian{c} Vault/a.md"):
                 with self.subTest(cp=hex(cp), line=line):
                     self.assertEqual(len(B.leaks(FULL + "\n" + line)), 1)
-        # 第 8 轮：Unicode 14、15 新加的组合符号（U+11F42 KAWI CONJOINER 归 Mn），系统自带的 3.9 还不认得、归 Cn，照样删
+        # 第 8、9 轮：Unicode 14 起新加的组合符号（U+11F42 KAWI CONJOINER 归 Mn），系统自带的 3.9 还不认得、归 Cn，照固定表删
         for line in ("sensi\U00011f42tivity: restricted", "见 Obsidian\U00011f42 Vault/a.md"):
             with self.subTest(line=line):
                 self.assertEqual(len(B.leaks(FULL + "\n" + line)), 1)
         for a, b in B._IGNORABLE:                    # 表里每一个都删得掉
             for cp in range(a, b + 1):
                 self.assertEqual(B._plain(f"sensi{chr(cp)}tivity").replace(" ", ""), "sensitivity", hex(cp))
+
+    def test_new_letters_are_kept_new_marks_are_dropped(self):
+        """#405 第 9 轮 P2-01：分类按固定版本，不随 Python 变。Unicode 14 起新加的真文字（U+1E4D0 那格蒙达文字母，3.9 里是 Cn）
+        不删：「Claude<字母>」不是固定写法，「sensi<字母>tivity」不是 sensitivity；新加的 Cf / Mn 照固定表删。"""
+        letter = "\U0001e4d0"
+        self.assertEqual(B.who_of(f"Claude{letter}"), (False, None))
+        self.assertEqual(B.leaks(FULL + f"\nsensi{letter}tivity: restricted"), [])
+        self.assertEqual(B.who_of("Clau\U00011f42de"), (True, "claude"))
+        for a, b in B._NEW_MARKS:
+            for cp in range(a, b + 1):
+                self.assertEqual(B._plain(f"sensi{chr(cp)}tivity"), "sensitivity", hex(cp))
+
+    def test_new_marks_table_matches_the_running_unicode(self):
+        """固定表和运行时的 Unicode 数据对得上：3.9（Unicode 13）里表上的全是未分配；更新的 Python 里全是 Cf / Mn / Me。"""
+        version = tuple(int(x) for x in unicodedata.unidata_version.split("."))
+        for a, b in B._NEW_MARKS:
+            for cp in range(a, b + 1):
+                cat = unicodedata.category(chr(cp))
+                if version < (14,):
+                    self.assertEqual(cat, "Cn", hex(cp))
+                elif version >= (16,):
+                    self.assertIn(cat, ("Cf", "Mn", "Me"), hex(cp))
 
     def test_joined_or_split_obsidian_vault_is_not_a_path(self):
         """#405 第 7 轮 P3-02：本来就连着写的 ObsidianVault（类名、示例）、跨行的两个词不算 Vault 路径。"""
