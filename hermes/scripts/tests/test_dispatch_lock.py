@@ -25,6 +25,7 @@ class Base(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory(prefix="digital-twin-dispatch-lock-")
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
+        self.addCleanup(self.sweep)                  # 先于删临时目录：测试目录里还有进程在跑就强杀（#405 第 8 轮 P3-01）
         (self.root / "repo").mkdir()
         (self.root / "roster.json").write_text(json.dumps({"projects": [
             {"id": "fixture", "name": "夹具", "path": str(self.root / "repo"), "main": "main", "write_allowed": False},
@@ -54,8 +55,9 @@ class Base(unittest.TestCase):
 
     def reap(self, p, grace=10):
         """子进程还没回收就先等一会，等不到就连它的后代一起强杀；管道读空，回收过的不再动（#405 第 6 轮 P3-01）。
-        dispatch.py run 把车间放进自己的会话（start_new_session），只杀测试桩它会留下来接着跑，
-        所以先按父子关系找出全部后代，后代自己是进程组组长的整组杀（第 7 轮 P3-01）；不碰测试自己所在的进程组。"""
+        dispatch.py run 把车间放进自己的会话（start_new_session），只杀测试桩它会留下来接着跑（第 7 轮 P3-01）：
+        先冻住测试桩（SIGSTOP），它就不能在找后代和杀它之间再起新进程；按父子关系找全后代，后代自己是进程组组长的整组杀，
+        最后杀测试桩，再按测试目录扫一遍漏下的（第 8 轮 P3-01）。不碰测试自己所在的进程组。"""
         if p.returncode is not None:
             return
         try:
@@ -63,27 +65,73 @@ class Base(unittest.TestCase):
             return
         except subprocess.TimeoutExpired:
             pass
+        try:
+            os.kill(p.pid, signal.SIGSTOP)
+        except ProcessLookupError:
+            pass
         own = os.getpgrp()
-        for pid in self.descendants(p.pid):          # 先找后代再杀父进程：父进程一死，后代就挂到 launchd 下找不到了
+        try:
+            for pid in self.descendants(p.pid):
+                self.kill_one(pid, own)
+        finally:
+            p.kill()                                 # 找后代出错也照样杀测试桩
+            self.sweep()                             # 先扫：漏网的子进程拿着测试桩的输出管道，不先杀掉读管道会一直等
             try:
-                if os.getpgid(pid) == pid != own:
-                    os.killpg(pid, signal.SIGKILL)
-                else:
-                    os.kill(pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-        p.kill()
-        p.communicate()
+                p.communicate(timeout=10)
+            except subprocess.TimeoutExpired:        # 还有人拿着管道（命令行里不带测试目录的后代）：不等了，关管道收尸
+                for f in (p.stdout, p.stderr):
+                    if f:
+                        f.close()
+                p.wait()
+
+    def sweep(self, wait=10):
+        """命令行里带这个测试的临时目录的进程一律强杀，等它们都没了（最多 wait 秒）。
+        车间的参数里都有这个目录（--cwd、--task-file、--out），测试桩先退出、车间已经挂到 launchd 下的也找得到（第 8 轮 P3-01）。
+        扫不了（ps 出错）就算了：这里是兜底，不让清理本身出错盖掉测试结果。"""
+        mark, own, me = str(self.root), os.getpgrp(), os.getpid()
+        deadline = time.monotonic() + wait
+        while True:
+            left = [pid for pid, _, cmd in self.procs() if mark in cmd and pid != me]
+            if not left:
+                return
+            if time.monotonic() > deadline:
+                self.fail(f"测试目录里的进程 {left} 杀不掉")
+            for pid in left:
+                self.kill_one(pid, own)
+            time.sleep(0.05)
 
     @staticmethod
-    def descendants(pid):
+    def kill_one(pid, own):
+        try:
+            if os.getpgid(pid) == pid != own:
+                os.killpg(pid, signal.SIGKILL)
+            else:
+                os.kill(pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+
+    @staticmethod
+    def procs():
+        """[(pid, ppid, 命令行)]；ps 跑不了返回空列表。"""
+        try:
+            r = subprocess.run(["ps", "-axww", "-o", "pid=,ppid=,command="], capture_output=True, text=True, timeout=30)
+        except (OSError, subprocess.SubprocessError):
+            return []
+        if r.returncode != 0:
+            return []
+        out = []
+        for line in r.stdout.splitlines():
+            parts = line.split(None, 2)
+            if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
+                out.append((int(parts[0]), int(parts[1]), parts[2] if len(parts) == 3 else ""))
+        return out
+
+    @classmethod
+    def descendants(cls, pid):
         """pid 下面还活着的全部后代（按 ps 的父子关系一层层找）。"""
-        ps = subprocess.run(["ps", "-axo", "pid=,ppid="], capture_output=True, text=True, timeout=30).stdout
         kids = {}
-        for line in ps.splitlines():
-            parts = line.split()
-            if len(parts) == 2:
-                kids.setdefault(int(parts[1]), []).append(int(parts[0]))
+        for c, parent, _ in cls.procs():
+            kids.setdefault(parent, []).append(c)
         found, todo = [], [pid]
         while todo:
             for c in kids.get(todo.pop(), []):
@@ -195,6 +243,46 @@ class IdentityTests(Base):
             time.sleep(0.05)
         else:
             self.fail(f"车间 {w['pid']} 还在跑")
+
+    def test_worker_left_behind_after_harness_dies_is_swept(self):
+        """#405 第 8 轮 P3-01：测试桩自己先死了（这时 reap 看它已回收、直接返回），挂到 launchd 下的车间也要被清理兜底找到、停掉。"""
+        a = self.new()
+        p = self.spawn("run", a, H_WORK=120)
+        info = self.ledger / a / "out" / "worker.json"
+        try:
+            deadline = time.monotonic() + 30
+            while not info.exists():
+                self.assertLess(time.monotonic(), deadline, "车间一直没起来")
+                time.sleep(0.05)
+            time.sleep(0.2)
+            w = json.loads(info.read_text())
+            p.kill()
+            p.communicate()
+            self.reap(p)                             # 测试桩已回收：reap 什么都不做
+            os.kill(w["pid"], 0)                     # 车间成了孤儿，还在跑
+        finally:
+            self.reap(p, grace=0)
+        self.sweep()
+        with self.assertRaises(ProcessLookupError):
+            os.kill(w["pid"], 0)
+
+    def test_reap_stops_a_parent_that_keeps_forking(self):
+        """#405 第 8 轮 P3-01：父进程在找后代的同时还在不停起新进程（每个都自成会话），收完后一个都不剩。"""
+        loop = ("import subprocess, sys, time\n"
+                "while True:\n"
+                "    subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)', sys.argv[1]], start_new_session=True)\n"
+                "    time.sleep(0.01)\n")
+        p = subprocess.Popen([sys.executable, "-c", loop, str(self.root)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        deadline = time.monotonic() + 30
+        while len(self.descendants(p.pid)) < 5:
+            self.assertLess(time.monotonic(), deadline, "父进程一直没起够子进程")
+            time.sleep(0.05)
+        started = time.monotonic()
+        self.reap(p, grace=0)
+        self.assertLess(time.monotonic() - started, 20, "收得太慢：有子进程漏网，等它自己退出才收完")
+        self.assertIsNotNone(p.returncode)
+        left = [pid for pid, _, cmd in self.procs() if str(self.root) in cmd]
+        self.assertEqual(left, [])
 
     def test_write_identity_matches_ps(self):
         import importlib.util

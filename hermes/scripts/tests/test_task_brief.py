@@ -92,13 +92,19 @@ class Leaks(unittest.TestCase):
             for line in (f"sensi{c}tivity: restricted", f"见 Obsidian{c}Vault/a.md", f"见 Obsidian{c} Vault/a.md"):
                 with self.subTest(cp=hex(cp), line=line):
                     self.assertEqual(len(B.leaks(FULL + "\n" + line)), 1)
+        # 第 8 轮：Unicode 14、15 新加的组合符号（U+11F42 KAWI CONJOINER 归 Mn），系统自带的 3.9 还不认得、归 Cn，照样删
+        for line in ("sensi\U00011f42tivity: restricted", "见 Obsidian\U00011f42 Vault/a.md"):
+            with self.subTest(line=line):
+                self.assertEqual(len(B.leaks(FULL + "\n" + line)), 1)
         for a, b in B._IGNORABLE:                    # 表里每一个都删得掉
             for cp in range(a, b + 1):
                 self.assertEqual(B._plain(f"sensi{chr(cp)}tivity").replace(" ", ""), "sensitivity", hex(cp))
 
     def test_joined_or_split_obsidian_vault_is_not_a_path(self):
         """#405 第 7 轮 P3-02：本来就连着写的 ObsidianVault（类名、示例）、跨行的两个词不算 Vault 路径。"""
-        for line in ("文档中使用 ObsidianVault 作为示例类名", "class ObsidianVaultReader:", "obsidianvault", "Obsidian\nVault"):
+        for line in ("文档中使用 ObsidianVault 作为示例类名", "class ObsidianVaultReader:", "obsidianvault", "Obsidian\nVault",
+                     # 第 8 轮：看得见的组合符号（圆圈、斜线）、新版本的组合符号不当空格，不把连着写的拆开
+                     "文档中使用 Obsidian\u20ddVault 作为示例类名", "Obsidian\u0338Vault", "Obsidian\U00011f42Vault"):
             with self.subTest(line=line):
                 self.assertEqual(B.leaks(FULL + "\n" + line), [])
 

@@ -52,33 +52,38 @@ def missing(text):
     return [f for f in FIELDS if f not in got]
 
 
-# 看不见、不占位的字符：格式字符（Cf）、组合符号（Mn、Me，含变体选择符、组合字素连接符），
-# 再加 Unicode 的 Default_Ignorable_Code_Point 里不归这三类的（#405 第 7 轮 P2-01：U+2065、U+FFF0–FFF8、U+E0000–E0FFF 等
-# 未分配码位归 Cn，原来漏掉；不删全部 Cn）。下表照 Unicode 15 的 DerivedCoreProperties.txt 抄全，归 Cf / Mn 的也列上，一眼对得上。
-# 另有几个显示成空白的填充字（韩文、高棉文、盲文空白），它们看着像空格，换成空格。换行、制表这些控制字符（Cc）不动，按行匹配要用。
-# 高棉文两个填充字本身归 Mn，所以必须先换空格、再删（#405 第 6 轮 P2-01：原来顺序反了，它们被直接删掉）。
+# 看不见、不占位的字符分两种处理：
+# 1. Unicode 的 Default_Ignorable_Code_Point（零宽、方向控制、变体选择符、标签字符和 U+2065、U+FFF0–FFF8、U+E0000 起的未分配码位等）：
+#    下表照 Unicode 15 的 DerivedCoreProperties.txt 抄全（#405 第 7 轮 P2-01）。删掉，或在「换成空格」那一份里换成空格。
+# 2. 其余的格式字符（Cf）、组合符号（Mn、Me）和运行时认不出的码位（Cn）：只删，不换空格。删 Cn 是为了不随 Python 版本变：
+#    Unicode 14、15 新加的组合符号（如 U+11F42），系统自带的 3.9（Unicode 13）还不认得、归 Cn，照样删掉（#405 第 8 轮 P2-01）；
+#    屏幕上看得见的组合符号（如 U+20DD 圆圈、U+0338 斜线）不当空格，免得把连着写的词拆开（第 8 轮 P3-02）。
+# 另有几个显示成空白的填充字（韩文、高棉文、盲文空白），看着像空格，换成空格。换行、制表这些控制字符（Cc）不动，按行匹配要用。
+# 填充字要最先换（高棉文两个本身归 Mn，第 6 轮 P2-01）。
 _FILLERS = {0x115F, 0x1160, 0x3164, 0xFFA0, 0x17B4, 0x17B5, 0x2800}
 _IGNORABLE = ((0x00AD, 0x00AD), (0x034F, 0x034F), (0x061C, 0x061C), (0x115F, 0x1160), (0x17B4, 0x17B5), (0x180B, 0x180F),
               (0x200B, 0x200F), (0x202A, 0x202E), (0x2060, 0x206F), (0x3164, 0x3164), (0xFE00, 0xFE0F), (0xFEFF, 0xFEFF),
               (0xFFA0, 0xFFA0), (0xFFF0, 0xFFF8), (0x1BCA0, 0x1BCA3), (0x1D173, 0x1D17A), (0xE0000, 0xE0FFF))
+_DROP = ("Cf", "Mn", "Me", "Cn")
 
 
-def _hidden(c):
+def _ignorable(c):
     o = ord(c)
-    return unicodedata.category(c) in ("Cf", "Mn", "Me") or any(a <= o <= b for a, b in _IGNORABLE)
+    return any(a <= o <= b for a, b in _IGNORABLE)
 
 
 def _plain(s, gap=""):
-    """比对前先归一：全角 / 兼容字符折成普通写法（NFKC），看不见的字符删掉（gap 给了就换成 gap）（#405 第 4～7 轮 P2-01）。"""
+    """比对前先归一：全角 / 兼容字符折成普通写法（NFKC），看不见的字符删掉；
+    给了 gap 时，默认不可见字符换成 gap，其余照样删（#405 第 4～8 轮 P2-01、P3-02）。"""
     s = unicodedata.normalize("NFKC", s or "")
     s = "".join(" " if ord(c) in _FILLERS else c for c in s)
-    return "".join(gap if _hidden(c) else c for c in s)
+    return "".join(gap if _ignorable(c) else "" if unicodedata.category(c) in _DROP else c for c in s)
 
 
 def leaks(text):
-    """夹带的受限内容，给出一句说明（不回显原文）。原文、删掉看不见字符的、把看不见字符换成空格的三种都查：
+    """夹带的受限内容，给出一句说明（不回显原文）。原文、删掉看不见字符的、把默认不可见字符换成空格的三种都查：
     「sensi<零宽>tivity」删掉才认得出，「Obsidian<零宽>Vault」换成空格才认得出；
-    本来就连着写的「ObsidianVault」（比如类名）不算 Vault 路径，不拦（#405 第 7 轮 P3-02）。"""
+    本来就连着写的「ObsidianVault」（比如类名）、中间夹看得见的组合符号的不算 Vault 路径，不拦（#405 第 7、8 轮 P3-02）。"""
     out, texts = [], (text or "", _plain(text), _plain(text, " "))
     if any(_SECRET.search(t) for t in texts):
         out.append("有疑似密钥或令牌")
