@@ -21,7 +21,7 @@ _HEADING = re.compile(rf"^\s*#{{1,6}}\s*({_NAMES})\s*$")
 _BARE = re.compile(rf"^\s*(?:[-*>]\s*)?\**\s*({_NAMES})\s*\**\s*[：:]?\s*$")   # 只写了名字的一行（「**交付物**」）
 _SECRET = re.compile(r"ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|gho_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9_-]{20,}"
                      r"|xox[abpr]-[A-Za-z0-9-]{10,}|-----BEGIN [A-Z ]*PRIVATE KEY-----")
-_RESTRICTED = re.compile(r"Obsidian\s*Vault|^\s*(?:[-*>]\s*)?\**\s*sensitivity\s*\**\s*[:：]", re.M | re.I)
+_RESTRICTED = re.compile(r"Obsidian[ \t]+Vault|^\s*(?:[-*>]\s*)?\**\s*sensitivity\s*\**\s*[:：]", re.M | re.I)
 _WORKERS = {"claude": "Claude", "codex": "Codex"}
 
 
@@ -52,22 +52,34 @@ def missing(text):
     return [f for f in FIELDS if f not in got]
 
 
-# 看不见、不占位的字符：除了格式字符（Cf）和组合符号（Mn、Me，含变体选择符、组合字素连接符），
-# 还有几个显示成空白的填充字（韩文、高棉文、盲文空白），它们看着像空格，换成空格。换行、制表这些控制字符（Cc）不动，按行匹配要用。
-# 高棉文两个填充字本身归 Mn，所以必须先换空格、再删 Mn（#405 第 6 轮 P2-01：原来顺序反了，它们被直接删掉）。
+# 看不见、不占位的字符：格式字符（Cf）、组合符号（Mn、Me，含变体选择符、组合字素连接符），
+# 再加 Unicode 的 Default_Ignorable_Code_Point 里不归这三类的（#405 第 7 轮 P2-01：U+2065、U+FFF0–FFF8、U+E0000–E0FFF 等
+# 未分配码位归 Cn，原来漏掉；不删全部 Cn）。下表照 Unicode 15 的 DerivedCoreProperties.txt 抄全，归 Cf / Mn 的也列上，一眼对得上。
+# 另有几个显示成空白的填充字（韩文、高棉文、盲文空白），它们看着像空格，换成空格。换行、制表这些控制字符（Cc）不动，按行匹配要用。
+# 高棉文两个填充字本身归 Mn，所以必须先换空格、再删（#405 第 6 轮 P2-01：原来顺序反了，它们被直接删掉）。
 _FILLERS = {0x115F, 0x1160, 0x3164, 0xFFA0, 0x17B4, 0x17B5, 0x2800}
+_IGNORABLE = ((0x00AD, 0x00AD), (0x034F, 0x034F), (0x061C, 0x061C), (0x115F, 0x1160), (0x17B4, 0x17B5), (0x180B, 0x180F),
+              (0x200B, 0x200F), (0x202A, 0x202E), (0x2060, 0x206F), (0x3164, 0x3164), (0xFE00, 0xFE0F), (0xFEFF, 0xFEFF),
+              (0xFFA0, 0xFFA0), (0xFFF0, 0xFFF8), (0x1BCA0, 0x1BCA3), (0x1D173, 0x1D17A), (0xE0000, 0xE0FFF))
 
 
-def _plain(s):
-    """比对前先归一：全角 / 兼容字符折成普通写法（NFKC），去掉看不见的字符（#405 第 4、5 轮 P2-01）。"""
+def _hidden(c):
+    o = ord(c)
+    return unicodedata.category(c) in ("Cf", "Mn", "Me") or any(a <= o <= b for a, b in _IGNORABLE)
+
+
+def _plain(s, gap=""):
+    """比对前先归一：全角 / 兼容字符折成普通写法（NFKC），看不见的字符删掉（gap 给了就换成 gap）（#405 第 4～7 轮 P2-01）。"""
     s = unicodedata.normalize("NFKC", s or "")
     s = "".join(" " if ord(c) in _FILLERS else c for c in s)
-    return "".join(c for c in s if unicodedata.category(c) not in ("Cf", "Mn", "Me"))
+    return "".join(gap if _hidden(c) else c for c in s)
 
 
 def leaks(text):
-    """夹带的受限内容，给出一句说明（不回显原文）。原文和归一后的都查，全角、夹零宽字符的写法也认得出。"""
-    out, texts = [], (text or "", _plain(text))
+    """夹带的受限内容，给出一句说明（不回显原文）。原文、删掉看不见字符的、把看不见字符换成空格的三种都查：
+    「sensi<零宽>tivity」删掉才认得出，「Obsidian<零宽>Vault」换成空格才认得出；
+    本来就连着写的「ObsidianVault」（比如类名）不算 Vault 路径，不拦（#405 第 7 轮 P3-02）。"""
+    out, texts = [], (text or "", _plain(text), _plain(text, " "))
     if any(_SECRET.search(t) for t in texts):
         out.append("有疑似密钥或令牌")
     if any(_RESTRICTED.search(t) for t in texts):

@@ -8,6 +8,7 @@ import _isolation  # noqa: F401  统一测试隔离（#212），必须是第一�
 import fcntl
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -46,20 +47,50 @@ class Base(unittest.TestCase):
         try:
             out, err = p.communicate(timeout=timeout)
         except BaseException:
-            self.reap(p)                             # 超时或被打断：不留没回收的子进程（#405 第 6 轮 P3-01）
+            self.reap(p, grace=0)                    # 超时或被打断：不留没回收的子进程（#405 第 6、7 轮 P3-01）
             raise
         lines = out.strip().splitlines()
         return p.returncode, (json.loads(lines[-1]) if lines else {"stderr": err[-500:]})
 
     def reap(self, p, grace=10):
-        """子进程还没回收就先等一会，等不到就强杀；管道读空，回收过的不再动（#405 第 6 轮 P3-01）。"""
+        """子进程还没回收就先等一会，等不到就连它的后代一起强杀；管道读空，回收过的不再动（#405 第 6 轮 P3-01）。
+        dispatch.py run 把车间放进自己的会话（start_new_session），只杀测试桩它会留下来接着跑，
+        所以先按父子关系找出全部后代，后代自己是进程组组长的整组杀（第 7 轮 P3-01）；不碰测试自己所在的进程组。"""
         if p.returncode is not None:
             return
         try:
             p.communicate(timeout=grace)
+            return
         except subprocess.TimeoutExpired:
-            p.kill()
-            p.communicate()
+            pass
+        own = os.getpgrp()
+        for pid in self.descendants(p.pid):          # 先找后代再杀父进程：父进程一死，后代就挂到 launchd 下找不到了
+            try:
+                if os.getpgid(pid) == pid != own:
+                    os.killpg(pid, signal.SIGKILL)
+                else:
+                    os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        p.kill()
+        p.communicate()
+
+    @staticmethod
+    def descendants(pid):
+        """pid 下面还活着的全部后代（按 ps 的父子关系一层层找）。"""
+        ps = subprocess.run(["ps", "-axo", "pid=,ppid="], capture_output=True, text=True, timeout=30).stdout
+        kids = {}
+        for line in ps.splitlines():
+            parts = line.split()
+            if len(parts) == 2:
+                kids.setdefault(int(parts[1]), []).append(int(parts[0]))
+        found, todo = [], [pid]
+        while todo:
+            for c in kids.get(todo.pop(), []):
+                if c not in found:
+                    found.append(c)
+                    todo.append(c)
+        return found
 
     def run_cmd(self, *args, **kw):
         return self.result(self.spawn(*args, **kw))
@@ -136,6 +167,34 @@ class IdentityTests(Base):
         self.assertNotEqual(w["pid"], o["dispatch_pid"])
         self.assertTrue(w["started"])
         self.assertEqual(Path(w["out"]), (self.ledger / a / "out").resolve())
+
+    def test_timed_out_run_reaps_worker_in_its_own_session(self):
+        """#405 第 7 轮 P3-01：run 等超时后，测试桩和它放进独立会话的车间都要停掉，不留车间接着写测试目录。"""
+        a = self.new()
+        p = self.spawn("run", a, H_WORK=120)
+        info = self.ledger / a / "out" / "worker.json"
+        try:
+            deadline = time.monotonic() + 30
+            while not info.exists():
+                self.assertLess(time.monotonic(), deadline, "车间一直没起来")
+                time.sleep(0.05)
+            time.sleep(0.2)                          # worker.json 写完
+            w = json.loads(info.read_text())
+            os.kill(w["pid"], 0)                     # 车间确实在跑
+            with self.assertRaises(subprocess.TimeoutExpired):
+                self.result(p, timeout=0.5)
+        finally:
+            self.reap(p, grace=0)
+        self.assertIsNotNone(p.returncode)
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            try:
+                os.kill(w["pid"], 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.05)
+        else:
+            self.fail(f"车间 {w['pid']} 还在跑")
 
     def test_write_identity_matches_ps(self):
         import importlib.util

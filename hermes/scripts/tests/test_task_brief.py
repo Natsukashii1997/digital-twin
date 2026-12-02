@@ -85,6 +85,23 @@ class Leaks(unittest.TestCase):
             with self.subTest(line):
                 self.assertEqual(len(B.leaks(FULL + "\n" + line)), 1)
 
+    def test_default_ignorable_code_points_cannot_hide_markers(self):
+        """#405 第 7 轮 P2-01：Default_Ignorable_Code_Point 里归 Cn 的未分配码位（U+2065、U+FFF0–FFF8、U+E0000 起）原来不删。"""
+        for cp in (0x2065, 0xFFF0, 0xFFF8, 0xE0000, 0xE0002, 0xE001F, 0xE0080, 0xE0FFF, 0x180F, 0x1BCA0, 0x1D173):
+            c = chr(cp)
+            for line in (f"sensi{c}tivity: restricted", f"见 Obsidian{c}Vault/a.md", f"见 Obsidian{c} Vault/a.md"):
+                with self.subTest(cp=hex(cp), line=line):
+                    self.assertEqual(len(B.leaks(FULL + "\n" + line)), 1)
+        for a, b in B._IGNORABLE:                    # 表里每一个都删得掉
+            for cp in range(a, b + 1):
+                self.assertEqual(B._plain(f"sensi{chr(cp)}tivity").replace(" ", ""), "sensitivity", hex(cp))
+
+    def test_joined_or_split_obsidian_vault_is_not_a_path(self):
+        """#405 第 7 轮 P3-02：本来就连着写的 ObsidianVault（类名、示例）、跨行的两个词不算 Vault 路径。"""
+        for line in ("文档中使用 ObsidianVault 作为示例类名", "class ObsidianVaultReader:", "obsidianvault", "Obsidian\nVault"):
+            with self.subTest(line=line):
+                self.assertEqual(B.leaks(FULL + "\n" + line), [])
+
     def test_executor_must_match_who(self):
         """#405 审查 P2-01：「交给谁」只点名一家时要和实际派的一致；两家都写或都没写不判。"""
         self.assertEqual(B.problems(FULL, executor="claude"), [])
@@ -119,7 +136,9 @@ class Leaks(unittest.TestCase):
                "Claude（Co\ufe0fdex）", "Claude（Co\u034fdex）", "Claude（C\u3164odex）", "Claude（Co**dex**）", "Claude（C\u043edex）",
                "Claude（PR 405 返修）", "Clau\u3164de",
                # 第 6 轮：高棉文填充字、盲文空白看着是空格，名字中间夹了就不是固定写法
-               "Clau\u17b4de", "Clau\u17b5de", "Clau\u2800de", "Claude（C\u2800odex）")
+               "Clau\u17b4de", "Clau\u17b5de", "Clau\u2800de", "Claude（C\u2800odex）",
+               # 第 7 轮：未分配的默认不可见码位删掉后括号里就是字母
+               "Claude（C\u2065odex）", "Claude（Co\U000e0001dex）")
         for who in bad:
             with self.subTest(who=who):
                 self.assertEqual(B.who_of(who), (False, None))
@@ -186,8 +205,10 @@ class DispatchNew(DispatchBase):
             release.touch()
             code, out = self.result(p)
         finally:
-            release.touch()                          # 哪一步失败都先放行，再回收子进程（#405 第 5、6 轮 P3-01）
-            self.reap(p)
+            try:
+                release.touch()                      # 哪一步失败都先放行，再回收子进程（#405 第 5、6 轮 P3-01）
+            finally:
+                self.reap(p)                         # 放行文件写不成也照样回收（第 7 轮 P3-01）
         self.assertEqual(code, 0, out)
         saved = self.ledger / out["order"]["no"] / "task.md"
         self.assertEqual(saved.read_text(encoding="utf-8"), FULL)
