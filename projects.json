@@ -375,6 +375,29 @@
       "notes": "常浩自己的项目：源自 KKKKhazix/agent-autoloop（MIT），2026-11-20 常浩改定不再跟上游，像驿窗一样自己深度开发、自己使用（取代 2026-11-15 digital-twin#190 的「零补丁、跟上游」，见 docs/DECIDED.md）。11-20 已去掉 upstream 远端、删掉上游镜像分支，dt 改名为 main（默认分支），main 开分支保护（必需检查 check (ubuntu-latest)）。本机中台从这里安装（~/.agent-autoloop/app，现装 v1.8.5 d3a44ca）。",
       "category": "活跃",
       "github": "Natsukashii1997/agent-autoloop"
+    },
+    {
+      "id": "personal-ai-os",
+      "name": "Personal AI OS 个人 AI 底座",
+      "type": "infrastructure",
+      "aliases": [
+        "personal-ai-os",
+        "Personal AI OS",
+        "个人 AI 底座",
+        "个人AI底座",
+        "ADE",
+        "Autoloop 夜班"
+      ],
+      "path": "~/Documents/ChatGPT/个人/work/personal-ai-os",
+      "main": "main",
+      "agents": "AGENTS.md",
+      "card": null,
+      "test": "node --test tests/*.test.mjs",
+      "default_worker": null,
+      "write_allowed": false,
+      "notes": "2026-12-02 起步：用 T3 Code 自带工作流做多 AI 分工（ADE），加夜班（Autoloop）、本地工作台和独立核对脚本。施工依据 docs/最终施工方案.md。仓库 12-02 建成私有，当天常浩回「都按推荐」转公开并开「检查通过后自动合并」。",
+      "category": "活跃",
+      "github": "Natsukashii1997/personal-ai-os"
     }
   ],
   "categories": {
@@ -704,7 +727,11 @@
       "executor_gate": {
         "note": "运行前身份闸的信任基准（#174）：夜跑计划里的 executor.github_login / docker / container 必须和这里一致；被检查的容器要带这里的 compose project / service 标签，且是该服务唯一的容器；冻结也按这里的 docker 前缀和容器名停；workspaces_root 是容器里 agent 的工作区根目录（要和容器的 MULTICA_WORKSPACES_ROOT 一致）；protection_baseline 是仓库里的路径，是 dt-sandbox 规则集和 main 分支保护的基线。multica_night.py 只读本仓库已合并的 origin/main 上的这一条和基线，不读工作区：改这里走 PR 由常浩合并，计划改不了。",
         "github_login": "shanhao1997",
-        "docker": ["/opt/homebrew/bin/docker", "--context", "colima-multica"],
+        "docker": [
+          "/opt/homebrew/bin/docker",
+          "--context",
+          "colima-multica"
+        ],
         "container": "multica-isolated-agent-1",
         "compose_project": "multica",
         "compose_service": "isolated-agent",
