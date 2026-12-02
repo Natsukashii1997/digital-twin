@@ -279,6 +279,14 @@ class ExtractTest(unittest.TestCase):
         self.assertFalse((dest / "other.md").exists())
         self.assertEqual(self.extract(H.repo_keep), dest)                                # 已有就不重取
 
+    def test_rule_fragments_are_kept_as_data_only(self):
+        """手写的中台规则片段（ops/autoloop_rules/*.json）要进副本，add-rules 从副本读；同目录别的文件、子目录不进。"""
+        keep = H.repo_keep
+        self.assertTrue(keep("ops/autoloop_rules/dt-sandbox-issue-watch.json"))
+        self.assertFalse(keep("ops/autoloop_rules/run.py"))
+        self.assertFalse(keep("ops/autoloop_rules/x/y.json"))
+        self.assertFalse(keep("ops/issue_watch.py"))
+
     def test_dirs_are_755_even_under_strict_umask(self):
         old = os.umask(0o077)
         try:
@@ -430,6 +438,77 @@ class ChecksTest(unittest.TestCase):
         self.assertEqual(seen, ["e", "o"])
         self.assertEqual(backups[0][0], "backup")                                 # 换之前先备份中台库（复核 P2-d）
         self.assertEqual(json.loads((root / "current.json").read_text())["engine"]["commit"], "o" * 40)
+
+    def test_update_syncs_gatekeeper_scripts(self):
+        """2026-11-30 真机：update 换了副本、门卫还是旧脚本，确认卡发不出。换成功后门卫目录跟着换、重启门卫。"""
+        gk = self.d / "gatekeeper"
+        gk.mkdir()
+        src = self.d / "copy/hermes/scripts"
+        src.mkdir(parents=True)
+        (src / "a.py").write_text("new a")
+        (src / "b.py").write_text("same b")
+        (gk / "a.py").write_text("old a")
+        (gk / "b.py").write_text("same b")
+        Path(os.environ["DT_GATE_DAEMONS"]).mkdir(parents=True, exist_ok=True)
+        (Path(os.environ["DT_GATE_DAEMONS"]) / f"{H.GATEKEEPER_LABEL}.plist").write_text("x")
+        copy = {"repo": {"dir": str(self.d / "copy")}}
+        with mock.patch.dict(os.environ, {"DT_GATE_GATEKEEPER": str(gk)}), mock.patch("sys.stdout", io.StringIO()):
+            self.assertTrue(H.sync_gatekeeper(self.host, copy))
+            self.assertEqual((gk / "a.py").read_text(), "new a")
+            self.assertIn(("launchctl", "kickstart", "-k", f"system/{H.GATEKEEPER_LABEL}"), self.host.calls)
+            kicks = lambda: [c for c in self.host.calls if c[:2] == ("launchctl", "kickstart")]
+            n = len(kicks())
+            self.assertFalse(H.sync_gatekeeper(self.host, copy))          # 已一致：不写、不重启
+            self.assertEqual(len(kicks()), n)
+            (gk / "c.py").write_text("only in gatekeeper")              # 新副本缺一个：一个都不换
+            (src / "a.py").write_text("newer a")
+            with self.assertRaisesRegex(H.Stop, "c.py"):
+                H.sync_gatekeeper(self.host, copy)
+            self.assertEqual((gk / "a.py").read_text(), "new a")
+        with mock.patch.dict(os.environ, {"DT_GATE_GATEKEEPER": str(self.d / "none")}), mock.patch("sys.stdout", io.StringIO()):
+            self.assertFalse(H.sync_gatekeeper(self.host, copy))          # 没装门卫：跳过
+
+    def test_update_adds_new_gatekeeper_deps(self):
+        """2026-11-30 真机：新版 autoloop_exits 在函数里导入 gate_github，门卫目录原来没有，只换已有文件就漏了。"""
+        gk = self.d / "gatekeeper"
+        gk.mkdir()
+        src = self.d / "copy/hermes/scripts"
+        src.mkdir(parents=True)
+        (src / "gatekeeper.py").write_text("import json, exits\nfrom feishu import Bot\n")
+        (src / "exits.py").write_text("def readback():\n    import gate_github\n")
+        (src / "feishu.py").write_text("x = 1\n")
+        (src / "gate_github.py").write_text("y = 2\n")
+        (src / "unrelated.py").write_text("z = 3\n")
+        for n in ("gatekeeper.py", "exits.py", "feishu.py"):
+            (gk / n).write_text((src / n).read_text())
+        copy = {"repo": {"dir": str(self.d / "copy")}}
+        self.assertEqual(H.gatekeeper_deps(src), {"gatekeeper.py", "exits.py", "feishu.py", "gate_github.py"})
+        with mock.patch.dict(os.environ, {"DT_GATE_GATEKEEPER": str(gk)}), mock.patch("sys.stdout", io.StringIO()):
+            self.assertTrue(H.sync_gatekeeper(self.host, copy))
+        self.assertEqual((gk / "gate_github.py").read_text(), "y = 2\n")
+        self.assertFalse((gk / "unrelated.py").exists())
+
+    def test_gatekeeper_deps_on_real_scripts(self):
+        """门卫目录要哪些文件只认 gatekeeper_deps（#405 收掉了另维护的清单）：#358 的 task_brief.py、
+        autoloop_publish 顶层导入的 gate_github.py 都要在里面，算出来的每个文件都在仓库里。"""
+        src = REPO / "hermes/scripts"
+        deps = H.gatekeeper_deps(src)
+        for n in ("gatekeeper.py", "task_brief.py", "gate_github.py", "autoloop_grants.py"):
+            self.assertIn(n, deps)
+        for n in deps:
+            self.assertTrue((src / n).is_file(), n)
+
+    def test_gatekeeper_deps_ignores_text_and_stops_on_bad_script(self):
+        src = self.d / "src"
+        src.mkdir()
+        (src / "gatekeeper.py").write_text('"""\nimport unrelated\nfrom other import x\n"""\n# import alsonot\nfrom . import rel\nimport a.b\n')
+        (src / "a.py").write_text("def f():\n    from c import y\n")
+        for n in ("unrelated", "other", "alsonot", "rel", "c"):
+            (src / f"{n}.py").write_text("z = 1\n")
+        self.assertEqual(H.gatekeeper_deps(src), {"gatekeeper.py", "a.py", "c.py"})   # 文档字符串、注释、相对导入不算
+        (src / "c.py").write_text("def broken(:\n")
+        with self.assertRaises(H.Stop):
+            H.gatekeeper_deps(src)
 
     def test_all_good(self):
         r = self.run_checks(self.snap())
@@ -1898,6 +1977,26 @@ class MigrateEndToEndTest(unittest.TestCase):
         self.assertIn("接单钥匙在 dt-gate 里换过", self.out.getvalue())
         self.assertIsNone(self.owner_hold())                                      # 回滚结束了主账号停写
         self.assertEqual(self.main("preflight"), 0, self.out.getvalue())   # 回滚后可以重新搬
+
+
+class StartupWaitAndWatch(unittest.TestCase):
+    """2026-11-30 真机：中台从拉起到能连要几十秒，update 只等 60 秒被判失败；退回的旧副本没有 watch，受信发布常驻一直报错。"""
+
+    def test_hub_start_wait_is_long_enough(self):
+        self.assertGreaterEqual(H.HUB_START_SECONDS, 180)
+        import inspect
+        self.assertEqual(inspect.signature(H.wait_health).parameters["seconds"].default, H.HUB_START_SECONDS)
+
+    def test_has_watch(self):
+        with tempfile.TemporaryDirectory() as d:
+            pub = Path(d) / "hermes/scripts/autoloop_publish.py"
+            pub.parent.mkdir(parents=True)
+            copy = {"repo": {"dir": d}}
+            self.assertFalse(H.has_watch(copy))
+            pub.write_text("def publish():\n    pass\n", encoding="utf-8")
+            self.assertFalse(H.has_watch(copy))
+            pub.write_text("def watch_once(now=None):\n    pass\n", encoding="utf-8")
+            self.assertTrue(H.has_watch(copy))
 
 
 if __name__ == "__main__":

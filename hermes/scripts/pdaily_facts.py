@@ -204,7 +204,7 @@ def from_ledger(day, w, dec, projects, notes):
                 return True
         return False
 
-    DECIDE_WHY = {"dispatch": "账本里等常浩拍板（新通道派单：冻结了恢复还是撤销、PR 合并了收不收掉、PR 关了续接还是停单）",
+    DECIDE_WHY = {"dispatch": "账本里等常浩拍板（新通道派单：冻结了恢复还是撤销、PR 合并了收不收掉、PR 关了续接还是停单、凭证过期没收尾的收掉还是重派）",
                   None: "账本里等常浩拍板（会话停在〔等你决定〕，或主线清单的 ❓）"}
 
     def title(r):   # 主线清单的项常常只有几个字（「常浩决定」），带上是哪条主线
@@ -238,7 +238,7 @@ def snippet(line, m, n=100):
 
 
 def cross_refs(w, recs, projects):
-    """合并 PR 的标题和正文、开着的 PR 的标题里，明文写了名册里别的仓库编号的（niuma-home#31、github-center #83、
+    """合并 PR 的标题和正文、开着的 PR 的标题里，明文写了名册里别的仓库编号的（niuma-home#31、github-tidings #83、
     owner/repo#31），各记一条，并查被引用的那张现在关没关（to_closed：True / False，取不到 None）。
     不推测依赖，不建图谱；「这边已合并、那边还开着」这类状态冲突影不影响另一条主线，由 Hermes 判断。"""
     names, repos = {}, {}
