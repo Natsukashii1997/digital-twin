@@ -19,7 +19,7 @@ week：一周基线（第 10 节）：你主动追问率，加上现在已经能
 「报过」= 问之前发出的午晚单列着它（runs.jsonl 记的 ids；旧记录没有 ids 的按卡片文字找），或问之前发出的日报
 拍板快照的出处写着它（「未闭环账本 <编号>」，PR 照日报去重的办法按项目和号找），或那天日报的账本风险拿它当了例子，
 或发出去的日报卡片上写着「项目名 #号」（PR 才认，如风险表里「PR 开着超过 2 天：数字分身 #210 #211」；先解析卡片取出看得到的
-文字再找，几个项目共用的叫法不算、项目名前面紧挨着别的字也不算）。
+文字再找，几个项目共用的叫法不算、项目名前面紧挨着别的字也不算、名册里没有的项目不按卡片认）。
 
 只读：账本、午晚单、日报、会话记录、合并账本都只读，写的只有 asks.jsonl 和 weekly/。不调 AI，不发飞书。未安装。
 """
@@ -215,8 +215,20 @@ def names_of(p):
     return {n for n in out if n}
 
 
+def roster_all(projects):
+    """认卡片用的项目全集：名册里所有项目（冻结的也算，recheck 会重判以前的事），读不了就用传进来的活跃项目。"""
+    try:
+        everyone = json.loads(ol.progress_data.ROSTER.read_text(encoding="utf-8"))["projects"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return projects
+    keys = {ol.key_of(p) for p in everyone if isinstance(p, dict) and (p.get("github") or p.get("id"))}
+    return [p for p in everyone if isinstance(p, dict) and (p.get("github") or p.get("id"))] + \
+        [p for p in projects if ol.key_of(p) not in keys]
+
+
 def card_names(projects):
-    """每个项目能拿来认卡片的叫法；几个项目共用的叫法谁都不算（认不出号是谁的，就不判报过）。"""
+    """每个项目能拿来认卡片的叫法；几个项目共用的叫法谁都不算（认不出号是谁的，就不判报过）。
+    projects 要给全集（roster_all），冻结项目的仓库名撞上活跃项目的别名也要算共用。"""
     owners = {}
     for p in projects:
         for n in names_of(p):
@@ -224,9 +236,14 @@ def card_names(projects):
     return {ol.key_of(p): {n for n in names_of(p) if len(owners[n]) == 1} for p in projects}
 
 
+SHOWN = {"plain_text", "markdown", "lark_md"}
+
+
 def card_text(raw):
-    """发出去的卡片 JSON → 卡片上看得到的文字：取出所有字符串字段，去掉 markdown 加粗、删除线、行内代码和 <font> 这类标签，
-    全角＃换成 #。读不成 JSON 返回空串（宁可漏认，不在原始 JSON 文本上硬找）。"""
+    """发出去的卡片 JSON → 卡片上看得到的文字。只取展示用的：文字元素（plain_text / markdown / lark_md）的 content、
+    表格的列标题和单元格；链接地址、按钮回调、样式这些字段不取。折叠面板里的照样取：日报把「每类涉及哪些项目」放在
+    默认收起的面板里（常浩定稿的乙版），点开就能看，算报过。markdown 链接只留文字、去掉地址，正文里的网址去掉；
+    只去 <font> 标签、加粗、删除线和行内代码，全角＃换成 #。读不成 JSON 返回空串。"""
     try:
         card = json.loads(raw)
     except ValueError:
@@ -234,18 +251,29 @@ def card_text(raw):
     parts = []
 
     def walk(x):
-        if isinstance(x, str):
-            parts.append(x)
-        elif isinstance(x, dict):
-            for v in x.values():
-                walk(v)
-        elif isinstance(x, list):
+        if isinstance(x, list):
             for v in x:
+                walk(v)
+        if not isinstance(x, dict):
+            return
+        if x.get("tag") in SHOWN and isinstance(x.get("content"), str):
+            parts.append(x["content"])
+        if x.get("tag") == "table":
+            cols = [c for c in x.get("columns") or [] if isinstance(c, dict)]
+            parts.extend(c["display_name"] for c in cols if isinstance(c.get("display_name"), str))
+            names = {c.get("name") for c in cols}
+            for row in x.get("rows") or []:
+                if isinstance(row, dict):
+                    parts.extend(v for k, v in row.items() if k in names and isinstance(v, str))
+        for k, v in x.items():
+            if isinstance(v, (dict, list)) and k != "rows":
                 walk(v)
     walk(card)
     text = "\n".join(parts).replace("＃", "#")
-    text = re.sub(r"<[^<>\n]+>", "", text)
-    return re.sub(r"\*\*|__|~~|`", "", text)
+    text = re.sub(r"\[([^\]\n]*)\]\([^)\s]*\)", r"\1", text)      # [文字](地址) → 文字
+    text = re.sub(r"https?://\S+", " ", text)
+    text = re.sub(r"</?font\b[^<>\n]*>", "", text)
+    return re.sub(r"\*\*|~~|`", "", text)
 
 
 def card_mentions(text, names, n):
@@ -260,7 +288,7 @@ def daily_before(r, at, projects):
     hits, folder = [], daily_dir()
     mine = ids_of(r)
     roster_id = {ol.key_of(p): p.get("id") for p in projects}
-    names = card_names(projects)
+    names = card_names(roster_all(projects))
     prs = {(roster_id.get(m.group(1)), m.group(2)) for i in mine for m in [re.match(r"pr:(.+)#(\d+)$", i)] if m}
     on_card = {(m.group(1), m.group(2)) for i in mine for m in [re.match(r"pr:(.+)#(\d+)$", i)] if m}
     sources = {f"未闭环账本 {i}" for i in mine}
@@ -285,7 +313,7 @@ def daily_before(r, at, projects):
                 card = card_text((folder / f"{day}.card.sent.json").read_text(encoding="utf-8"))
             except OSError:
                 card = ""
-            if any(card_mentions(card, names.get(repo, {repo}), n) for repo, n in on_card):
+            if any(card_mentions(card, names.get(repo, set()), n) for repo, n in on_card):   # 名册里没有的项目不按卡片认
                 how = "卡片提到"
         if how:
             hits.append({"where": f"日报 {day}（{how}）", "at": d.get("at")})

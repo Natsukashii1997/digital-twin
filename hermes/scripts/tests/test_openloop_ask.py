@@ -55,6 +55,10 @@ class Base(unittest.TestCase):
                                            "DT_MERGE_DIR": str(self.merge), "DT_NOW": "2026-11-22T12:00:00+08:00"})
         env.start()
         self.addCleanup(env.stop)
+        self.write(self.tmp / "projects.json", {"projects": PROJECTS})   # 名册全集也指到临时名册，不读真名册
+        roster = mock.patch.object(ol.progress_data, "ROSTER", self.tmp / "projects.json")
+        roster.start()
+        self.addCleanup(roster.stop)
         self.addCleanup(subprocess.run, ["rm", "-rf", str(self.tmp)], check=False)
         rows = [PR, SLIPPED, QUIET, DAILY, RISKY]
         self.snap("2026-11-20", ledger(rows, "2026-11-20T21:00:00+08:00", [PARKED]))
@@ -63,7 +67,8 @@ class Base(unittest.TestCase):
         # 11-20 晚间单列了 SLIPPED；11-21 午间单是旧记录（没有 ids），卡片上写着 PR 的「仓库#号」
         self.slip({"slot": "2026-11-20-晚", "at": "2026-11-20T21:00:05+08:00", "result": "sent", "ids": [SLIPPED["id"]], "ids_gone": []})
         self.slip({"slot": "2026-11-21-午", "at": "2026-11-21T12:30:05+08:00", "result": "sent"},
-                  card={"body": {"elements": [{"tag": "table", "rows": [{"what": "[digital-twin#211](https://x) 0D 恢复门"}]}]}})
+                  card={"body": {"elements": [{"tag": "table", "columns": [{"name": "what", "display_name": "哪件事"}],
+                                                "rows": [{"what": "[digital-twin#211](https://x) 0D 恢复门"}]}]}})
         self.slip({"slot": "2026-11-21-晚", "at": "2026-11-21T21:00:05+08:00", "result": "failed", "ids": [QUIET["id"]]})   # 没发出去的不算
         # 11-21 10:00 的日报：拍板 2 的出处是账本里的 DAILY；风险拿 RISKY 当了例子
         self.write(self.daily / "2026-11-20.delivery.json", {"sent": True, "at": "2026-11-21T10:03:29+08:00"})
@@ -156,6 +161,19 @@ class Judge(Base):
                                       "github": "o/digital-twin"}),
                          {"DigitalTwin 数字分身", "数字分身", "DigitalTwin", "digital-twin"})
 
+    def test_project_not_in_roster_is_not_matched_and_frozen_names_clash(self):
+        # 审查 DT309-P2-02 第 2 轮：冻结项目 legacy 的仓库名撞上活跃项目的别名，两边都不按卡片认；名册里没有的项目不退回仓库名
+        when = "2026-11-21T11:00:00+08:00"
+        active = PROJECTS + [{"id": "b", "name": "B 项目", "aliases": ["legacy"], "github": "o/b-proj", "category": "活跃"}]
+        self.write(self.tmp / "projects.json", {"projects": active + [{"id": "a", "name": "A 旧", "github": "o/legacy", "category": "冻结"}]})
+        self.write(self.daily / "2026-11-20.card.sent.json", {"body": {"elements": [{"tag": "markdown", "content": "legacy #211｜other #5"}]}})
+        self.snap("2026-11-20", ledger([PR, {**PR, "id": "pr:legacy#211"}, {**PR, "id": "pr:b-proj#211"}, {**PR, "id": "pr:other#5"}],
+                                       "2026-11-20T21:00:00+08:00"))
+        for target in ("pr:legacy#211", "pr:b-proj#211", "pr:other#5"):
+            got = oa.judge(target, at("2026-11-21T11:00:00+08:00"), active)
+            self.assertEqual(got["verdict"], "追问", target)
+        self.assertEqual(oa.card_names(oa.roster_all(active))["legacy"], {"A 旧"})   # 仓库名 legacy 和 B 的别名撞了，只剩全名
+
     def test_names_shared_by_two_projects_do_not_count(self):
         two = [{"id": "a", "name": "工作台（数码世界）", "github": "o/digiworld"},
                {"id": "b", "name": "数码世界（旧版）", "github": "o/digiworld-old"}]
@@ -173,7 +191,8 @@ class Judge(Base):
         # 审查 DT309-P2-01：换行在 JSON 里转义了、项目名加粗、全角＃、<font> 标签，都要认出来
         card = {"body": {"elements": [
             {"tag": "markdown", "content": "**数字分身**\n#173 #211"},
-            {"tag": "table", "rows": [{"what": "<font color='red'>驿窗</font> ＃442"}]},
+            {"tag": "table", "columns": [{"name": "what", "display_name": "哪件事"}],
+             "rows": [{"what": "<font color='red'>驿窗</font> ＃442"}]},
             {"tag": "markdown", "content": "~~自建技能库~~ `#81`"}]}}
         text = oa.card_text(json.dumps(card, ensure_ascii=False))
         self.assertTrue(oa.card_mentions(text, {"数字分身"}, "211"))
@@ -181,6 +200,27 @@ class Judge(Base):
         self.assertTrue(oa.card_mentions(text, {"自建技能库"}, "81"))
         self.assertFalse(oa.card_mentions(json.dumps(card, ensure_ascii=False), {"数字分身"}, "211"))   # 原始 JSON 文本上认不出
         self.assertEqual(oa.card_text("{坏的"), "")
+
+    def test_card_text_takes_only_what_is_shown(self):
+        # 审查 DT309-P2-03：链接地址、按钮回调不算卡片上看得到的字；任意尖括号不删、双下划线不删
+        card = {"body": {"elements": [
+            {"tag": "button", "text": {"tag": "plain_text", "content": "查看完整报告"},
+             "behaviors": [{"type": "open_url", "default_url": "https://x.test/?q=DigitalTwin#211", "pc_url": "https://x.test/?q=DigitalTwin#211"}],
+             "value": {"pdaily": "DigitalTwin #211"}},
+            {"tag": "markdown", "content": "[完整报告](https://x.test/?q=DigitalTwin#211) 见 https://x.test/DigitalTwin#211"},
+            {"tag": "markdown", "content": "数字分身<备注> #211"},
+            {"tag": "markdown", "content": "foo__bar #7"},
+            {"tag": "table", "columns": [{"name": "k", "display_name": "指标"}],
+             "rows": [{"k": "合并 PR", "link": "DigitalTwin #211"}]},
+            {"tag": "collapsible_panel", "expanded": False, "header": {"title": {"tag": "plain_text", "content": "每类涉及哪些项目 · 展开"}},
+             "elements": [{"tag": "markdown", "content": "**PR 开着超过 2 天**：驿窗 #442"}]}]}}
+        text = oa.card_text(json.dumps(card, ensure_ascii=False))
+        self.assertFalse(oa.card_mentions(text, {"DigitalTwin"}, "211"))          # 地址、回调、不是列的单元格都不取
+        self.assertFalse(oa.card_mentions(text, {"数字分身"}, "211"))             # <备注> 不删，名字和号之间隔着它
+        self.assertTrue(oa.card_mentions(text, {"foo__bar"}, "7"))
+        self.assertTrue(oa.card_mentions(text, {"驿窗"}, "442"))                  # 默认收起的面板里也算：点开就看得到
+        self.assertIn("查看完整报告", text)
+        self.assertIn("指标", text)
 
     def test_bold_project_name_on_the_sent_card_counts(self):
         when = "2026-11-21T11:00:00+08:00"
