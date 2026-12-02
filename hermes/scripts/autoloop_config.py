@@ -30,6 +30,16 @@
                                           正好是预期的（feishu 只有常浩的 open_id，secretary 只有「秘书」）才签，写到 600 文件
   （--target 必须写明，且和实际要改的中台目录一致，免得继承来的环境变量把操作落到别的中台上）
   autoloop_config.py status               只读：来源、通道、派单规则是否暂停、钥匙有没有（只列名字）
+  autoloop_config.py add-rules <片段名> --confirm --target ~/.agent-autoloop
+  autoloop_config.py remove-rules <片段名> --confirm --target ~/.agent-autoloop
+                                          把手写的规则片段（本仓库 ops/autoloop_rules/<片段名>.json，2026-11-27 第一条自动规则起）
+                                          并进 / 拿出中台规则：只认副本里这个目录下按名字找到的文件；片段只能有 sources / agents / rules，
+                                          不许碰数字分身这一块（dispatch-* 规则、hermes 来源、dt-claude / dt-codex、feishu / secretary
+                                          通道的定义、defaultChannels），不许接 hermes 来源、不许点名秘书通道；同名的规则、Agent、来源
+                                          整条换成片段里的（可重复跑）。和 install 不同，**不暂停、不恢复任何规则**（派单规则的暂停状态原样
+                                          保留）；同样在配置锁里：check 校验 → 备份 → 原子替换 → 等中台载入（片段里的每条规则、每个 Agent
+                                          逐字段在中台在用的配置里），没载入就把原文件换回去。remove-rules 只拿掉片段里的规则，以及
+                                          剩下的规则不再用到的片段 Agent、来源。
 环境变量：AGENT_AUTOLOOP_HOME（中台目录，默认 ~/.agent-autoloop）、DT_AUTOLOOP_CLI（中台命令行）、DT_ROSTER、
 DT_OWNER_OPEN_ID（同 twin_state）、DT_HERMES_SOURCE_KEY_FILE（同 autoloop_grants）、DT_AUTOLOOP_EVIDENCE（备份目录）、
 DT_AUTOLOOP_CHANNEL_KEY_DIR（通道钥匙文件所在目录，默认 DigitalTwin/autoloop/，文件名 <通道>-channel.key）。
@@ -55,6 +65,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import autoloop_grants as G  # noqa: E402
+import hub_listener  # noqa: E402
 
 SOURCE = "hermes"
 WORKER = "dt-worker"
@@ -63,8 +74,8 @@ PROGRAM_DIR = "/Users/Shared/dt-autoloop/bin"     # 工人侧启动脚本（ops/
 NEW_CHANNELS = ("feishu", "secretary")
 SECRETARY = "秘书"
 PAUSE_REASON = "0C 启动脚本就绪前暂停（#195 0B-2），由常浩决定恢复"
-PROMPT = ("这一轮的事件对象是任务单号。任务的五要素在 /Users/Shared/dt-autoloop/tasks/<任务单号>.md；"
-          "开工前核对 /Users/Shared/dt-autoloop/grants/status.json 里这张单有效、动作在列。"
+PROMPT = ("这一轮的事件对象是任务单号。任务的五要素在 /Users/Shared/dt-gate/tasks/<任务单号>.md；"
+          "开工前核对 /Users/Shared/dt-gate/grants/status.json 里这张单有效、动作在列。"
           "只做任务单写明的范围，只改文件、推非 main 分支、开 PR，不合并。")
 KEY_RE = re.compile(r"^[A-Za-z0-9_-]{32,128}$")
 LOCK_WAIT = 10.0                          # 等另一个配置操作结束的最长秒数
@@ -72,6 +83,10 @@ LOCK_WAIT = 10.0                          # 等另一个配置操作结束的最
 
 class Rejected(Exception):
     """拒绝：说人话的原因，不带钥匙。"""
+
+
+class Busy(Rejected):
+    """配置锁在别人手里，等不到：不是拒绝这件事本身，过一会儿再来。"""
 
 
 # ---------- 路径 ----------
@@ -106,7 +121,9 @@ def lock_file():
 
 @contextlib.contextmanager
 def config_lock():
-    """install 和 issue-source-key 共用的跨进程排他锁（flock）：检查到签发之间不会插进另一个配置操作。"""
+    """install、issue-source-key 共用的跨进程排他锁（flock）：检查到签发之间不会插进另一个配置操作。派单网关点卡批准
+    （核规则 → 签凭证 → 发事件）和 send_pending 发每个派单事件也拿它（#369 第 4 轮 P1-01）：核过的规则在事件送到中台之前
+    不会被 install 换掉。不可重入（重入由 autoloop_grants.route_lock 自己管）。"""
     f = lock_file()
     f.parent.mkdir(parents=True, exist_ok=True)
     os.chmod(f.parent, 0o700)
@@ -119,7 +136,7 @@ def config_lock():
                 break
             except BlockingIOError:
                 if time.monotonic() >= end:
-                    raise Rejected("另一个中台配置操作还在进行，稍后再试")
+                    raise Busy("另一个中台配置操作还在进行，稍后再试")
                 time.sleep(0.1)
         yield
     finally:
@@ -129,7 +146,10 @@ def config_lock():
 # ---------- 生成 ----------
 def sandbox_repos():
     """名册里的沙盒仓库：短名 → owner/repo（和 autoloop_grants 的写法一致）。"""
-    r = json.loads(G.ROSTER.read_text(encoding="utf-8"))
+    try:
+        r = G.read_roster()
+    except G.Rejected as e:
+        raise Rejected(str(e)) from None
     out = {}
     for p in r.get("inventory", []):
         if p.get("sandbox") and str(p.get("path", "")).startswith("github:"):
@@ -145,6 +165,61 @@ def dispatch_rule(repo, executor):
             "parallel": 2, "resume": True, "channels": list(NEW_CHANNELS)}
 
 
+def agent_spec(executor):
+    """派单规则交给的 Agent（dt-claude / dt-codex）应有的定义：跑在 dt-worker、program 挂工人侧启动脚本。"""
+    return {"name": AGENTS[executor][1], "worker": WORKER, "use": executor, "access": "edit",
+            "program": f"{PROGRAM_DIR}/dt-worktree-{executor}"}
+
+
+def type_hits(pattern, etype):
+    """中台 when.types 里的一项会不会接到 etype：原样相等、「*」、「x.*」前缀；别的带 * 的写法认不准，一律当接得到。"""
+    if not isinstance(pattern, str):
+        return True
+    if pattern == etype or pattern == "*":
+        return True
+    if pattern.endswith(".*") and "*" not in pattern[:-2]:
+        return etype.startswith(pattern[:-1])
+    return "*" in pattern
+
+
+def dispatch_route_problem(live, repo, executor):
+    """中台正在用的配置 live 里，repo / executor 这一类派单事件实际交给谁（PR #369 L3 第 3 轮 P1-01）。
+    要正好一条同名规则、整条（交给哪个 Agent、工作目录、标题、提示词、并发、续接、通道）和 dispatch_rule 生成的一样
+    （中台载入时补的 group = 规则名、tell = needed 两个默认值照补；暂停状态不算规则内容，不拦），它交给的 Agent 定义也和
+    agent_spec 一样，并且没有别的规则也接 hermes 来源的这类事件。都对返回 None，否则返回一句原因。"""
+    name, etype = G.rule_name(repo, executor), G.event_type(repo, executor)
+    rules = live.get("rules") if isinstance(live, dict) else None
+    if not isinstance(rules, list) or not all(isinstance(r, dict) for r in rules):
+        return "中台配置里的规则不是列表，核不了"
+    same = [r for r in rules if r.get("name") == name]
+    if not same:
+        return f"中台没有接 {executor} 派单的规则 {name}"
+    if len(same) > 1:
+        return f"中台有 {len(same)} 条同名的派单规则 {name}"
+    have = {k: v for k, v in same[0].items() if k != "paused"}
+    have.setdefault("group", name)
+    have.setdefault("tell", "needed")
+    want = {"group": name, "tell": "needed", **dispatch_rule(repo, executor)}
+    if have != want:
+        diff = sorted(k for k in set(have) | set(want) if have.get(k) != want.get(k))
+        return f"中台的派单规则 {name} 和应有的不一样（{'、'.join(diff)}），实际交给谁、在哪做对不上卡片"
+    aid = AGENTS[executor][0]
+    agents = live.get("agents")
+    if not isinstance(agents, dict) or agents.get(aid) != agent_spec(executor):
+        return f"中台里 Agent {aid} 的定义和应有的不一样（或没有），派单规则交给的不是受控的工人"
+    others = []
+    for r in rules:
+        when = r.get("when")
+        if r is same[0] or not isinstance(when, dict) or when.get("source") != SOURCE:
+            continue
+        types = when.get("types")
+        if not isinstance(types, list) or any(type_hits(t, etype) for t in types):
+            others.append(str(r.get("name")))
+    if others:
+        return f"中台还有别的规则也接 {etype}：{'、'.join(others[:3])}，批准后不只交给 {aid}"
+    return None
+
+
 def render(current, owner_open_id, repos):
     """在现有配置上生成数字分身这一块；同样的输入总得到同样的输出（可重复跑）。"""
     if not re.match(r"^ou_[\w-]+$", owner_open_id or ""):
@@ -152,12 +227,14 @@ def render(current, owner_open_id, repos):
     others = secretary_routes(current)
     if others:      # 秘书通道只收派单规则的卡片（规格 §6）；别的规则点名它，秘书就能领到、答到不该它答的卡片
         raise Rejected(f"这些规则把卡片发给秘书通道，不装：{'、'.join(others)}")
+    listeners = hermes_listeners(current)
+    if listeners:   # hermes 来源只给派单规则用（#369 第 4 轮 P1-01）：别的规则接 hermes 事件，批准过的派单会被它一起接走
+        raise Rejected(f"这些不是派单规则却接 hermes 来源的事件，不装：{'、'.join(listeners)}")
     new = copy.deepcopy(current)
     new.setdefault("sources", {})[SOURCE] = {"name": "猛鬼兽派单网关"}
     agents = new.setdefault("agents", {})
-    for executor, (aid, name) in AGENTS.items():
-        agents[aid] = {"name": name, "worker": WORKER, "use": executor, "access": "edit",
-                       "program": f"{PROGRAM_DIR}/dt-worktree-{executor}"}
+    for executor, (aid, _) in AGENTS.items():
+        agents[aid] = agent_spec(executor)
     channels = new.setdefault("channels", {})
     if "defaultChannels" in new:
         new["defaultChannels"] = [c for c in new["defaultChannels"] if c != "secretary"]
@@ -169,6 +246,13 @@ def render(current, owner_open_id, repos):
     rules += [dispatch_rule(repo, ex) for repo in sorted(repos) for ex in sorted(AGENTS)]
     new["rules"] = rules
     return new
+
+
+def hermes_listeners(rules):
+    """不是派单规则（名字不以 dispatch- 开头）、却接 hermes 来源事件的规则名。"""
+    return [str(r.get("name")) for r in rules.get("rules", []) if isinstance(r, dict)
+            and not str(r.get("name", "")).startswith("dispatch-")
+            and isinstance(r.get("when"), dict) and r["when"].get("source") == SOURCE]
 
 
 def secretary_routes(rules):
@@ -215,11 +299,15 @@ def hub_config():
 
 
 def hub(method, path, body=None):
-    url, owner = hub_config()
+    try:
+        url, owner = hub_config()
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:   # 没装、读不了、缺字段：一律说人话，不抛原始异常
+        raise Rejected(f"中台配置读不了（{type(e).__name__}，{home() / 'config.json'}）")
     req = urllib.request.Request(url + path, method=method, data=None if body is None else json.dumps(body).encode(),
                                  headers={"Authorization": f"Bearer {owner}", "Content-Type": "application/json"})
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
+        hub_listener.check(url)                  # dt-gate 里：端口上不是 dt-gate 在听就不带本人密钥去（0E-2）
         with opener.open(req, timeout=15) as r:
             return json.loads(r.read().decode())
     except urllib.error.HTTPError as e:
@@ -287,6 +375,7 @@ def mismatches(rules):
         a = rules.get("agents", {}).get(aid)
         pairs.append((f"agents.{aid}", a and {"access": "edit", **a}, live.get("agents", {}).get(aid)))
     bad += [name for name, a, b in pairs if a != b]
+    bad += [f"{name}←hermes" for name in hermes_listeners(live)]     # 别的规则接 hermes 事件（#369 第 4 轮 P1-01）
     return bad + [f"{name}→secretary" for name in secretary_routes(live)]
 
 
@@ -439,6 +528,133 @@ def _issue_channel_key(channel):
     return {"ok": True, "channel": channel, "file": str(f), "mode": "600"}
 
 
+# ---------- 手写的规则片段（add-rules / remove-rules） ----------
+RULES_DIR = HERE.parents[1] / "ops/autoloop_rules"
+FRAGMENT_NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
+FRAGMENT_KEYS = {"sources", "agents", "rules"}
+
+
+def fragment(name):
+    """按名字读片段：只认 RULES_DIR 下的 <名字>.json（dt-gate 里是 root 所有的副本），不收任意路径。"""
+    if not FRAGMENT_NAME.match(name or ""):
+        raise Rejected(f"片段名只能是小写字母、数字和连字符，不认 {name!r}")
+    path = RULES_DIR / f"{name}.json"
+    try:
+        frag = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        raise Rejected(f"没有这个规则片段：{path}")
+    except (OSError, ValueError) as e:
+        raise Rejected(f"规则片段读不了（{type(e).__name__}）：{path}")
+    if not isinstance(frag, dict) or not set(frag) <= FRAGMENT_KEYS or not isinstance(frag.get("rules"), list):
+        raise Rejected("规则片段只能有 sources、agents、rules 三项，rules 要是列表")
+    for k in ("sources", "agents"):
+        if not isinstance(frag.get(k, {}), dict):
+            raise Rejected(f"规则片段的 {k} 要是对象")
+    names = [r.get("name") if isinstance(r, dict) else None for r in frag["rules"]]
+    if not frag["rules"] or not all(isinstance(n, str) and n for n in names) or len(set(names)) != len(names):
+        raise Rejected("规则片段里每条规则都要有名字，而且不重名")
+    bad = [n for n in names if n.startswith("dispatch-")]
+    bad += [f"{r['name']}←hermes" for r in frag["rules"] if (r.get("when") or {}).get("source") == SOURCE]
+    bad += [f"{r['name']}→secretary" for r in frag["rules"] if "secretary" in (r.get("channels") or [])]
+    bad += [f"sources.{SOURCE}"] * (SOURCE in frag.get("sources", {}))
+    bad += [f"agents.{a}" for a in frag.get("agents", {}) if a in {aid for aid, _ in AGENTS.values()}]
+    if bad:
+        raise Rejected(f"规则片段碰了数字分身这一块，不装：{'、'.join(bad)}")
+    return frag
+
+
+def with_fragment(current, frag):
+    new = copy.deepcopy(current)
+    for k in ("sources", "agents"):
+        new.setdefault(k, {}).update(copy.deepcopy(frag.get(k, {})))
+    names = {r["name"] for r in frag["rules"]}
+    new["rules"] = [r for r in new.get("rules", []) if r.get("name") not in names] + copy.deepcopy(frag["rules"])
+    return new
+
+
+def without_fragment(current, frag):
+    new = copy.deepcopy(current)
+    names = {r["name"] for r in frag["rules"]}
+    new["rules"] = [r for r in new.get("rules", []) if r.get("name") not in names]
+    used_agents = {r.get("to") for r in new["rules"]}
+    used_sources = {(r.get(k) or {}).get("source") for r in new["rules"] for k in ("when", "emits")}
+    for aid in frag.get("agents", {}):
+        if aid not in used_agents:
+            new.get("agents", {}).pop(aid, None)
+    for sid in frag.get("sources", {}):
+        if sid not in used_sources:
+            new.get("sources", {}).pop(sid, None)
+    return new
+
+
+def dt_block(rules):
+    """数字分身这一块：add-rules / remove-rules 前后必须一字不差。"""
+    return {"dispatch": dispatch_rules_of(rules), "source": rules.get("sources", {}).get(SOURCE),
+            "agents": {aid: rules.get("agents", {}).get(aid) for aid, _ in AGENTS.values()},
+            "channels": {c: rules.get("channels", {}).get(c) for c in NEW_CHANNELS},
+            "defaultChannels": rules.get("defaultChannels")}
+
+
+def fragment_loaded(new, frag, removing):
+    """中台在用的配置里，片段的规则和 Agent 是不是已经是 new 里的样子（中台载入时补的默认字段不算差别）。"""
+    live = loaded_rules()
+    live_rules = {r.get("name"): r for r in live.get("rules", []) if isinstance(r, dict)}
+    want_rules = {r["name"]: r for r in new.get("rules", [])}
+    for r in frag["rules"]:
+        have, want = live_rules.get(r["name"]), want_rules.get(r["name"])
+        if removing:
+            if have is not None:
+                return False
+        elif have is None or any(have.get(k) != v for k, v in want.items()):
+            return False
+    for aid in frag.get("agents", {}):
+        have, want = live.get("agents", {}).get(aid), new.get("agents", {}).get(aid)
+        if want is None:
+            if have is not None:
+                return False
+        elif not isinstance(have, dict) or any(have.get(k) != v for k, v in want.items()):
+            return False
+    return True
+
+
+def change_fragment(name, removing, confirm=False, target=None, now=None, timeout=30.0):
+    if not confirm:
+        raise Rejected("改中台规则要常浩确认：加 --confirm")
+    check_target(target)
+    frag = fragment(name)
+    with config_lock():
+        current = load_current()
+        new = (without_fragment if removing else with_fragment)(current, frag)
+        if dt_block(new) != dt_block(current):
+            raise Rejected("这次改动会改到数字分身这一块（派单规则、hermes 来源、dt-* Agent、飞书 / 秘书通道），不装")
+        listeners, routes = hermes_listeners(new), secretary_routes(new)
+        if listeners or routes:
+            raise Rejected(f"改完会有规则接 hermes 来源或点名秘书通道，不装：{'、'.join(listeners + routes)}")
+        if new == current:
+            return {"ok": True, "changed": False, "fragment": name}
+        stamp = (now or dt.datetime.now(G.TZ)).strftime("%Y%m%d-%H%M%S")
+        ev = evidence_dir()
+        ev.mkdir(parents=True, exist_ok=True)
+        os.chmod(ev, 0o700)
+        draft = ev / f"rules-{name}-{stamp}.json"
+        _atomic_write(draft, dumps(new), 0o600)
+        code, out, err = run_cli("check", str(draft))
+        if code:
+            raise Rejected(f"改完的规则没通过 agent-autoloop check：{(err or out).strip()[:300]}")
+        backup = ev / f"rules-before-{name}-{stamp}.json"
+        _atomic_write(backup, rules_file().read_text(encoding="utf-8"), 0o600)
+        mode = rules_file().stat().st_mode & 0o777
+        _atomic_write(rules_file(), dumps(new), mode)
+        end = time.monotonic() + timeout
+        while not fragment_loaded(new, frag, removing):
+            if time.monotonic() >= end:
+                _atomic_write(rules_file(), backup.read_text(encoding="utf-8"), mode)
+                raise Rejected("中台没有载入改过的规则，已把规则文件换回原样")
+            time.sleep(0.5)
+        return {"ok": True, "changed": True, "fragment": name, "removed" if removing else "added":
+                [r["name"] for r in frag["rules"]], "backup": str(backup), "draft": str(draft)}
+
+
 def status():
     rules = load_current()
     s = state()
@@ -463,6 +679,11 @@ def main(argv=None):
         sp = sub.add_parser(name)
         sp.add_argument("--confirm", action="store_true")
         sp.add_argument("--target", help="要改的中台目录，必须和实际的一致，如 ~/.agent-autoloop")
+    for name in ("add-rules", "remove-rules"):
+        sp = sub.add_parser(name)
+        sp.add_argument("fragment", help="ops/autoloop_rules/ 下的片段名（不带 .json）")
+        sp.add_argument("--confirm", action="store_true")
+        sp.add_argument("--target", help="要改的中台目录，必须和实际的一致，如 ~/.agent-autoloop")
     sp = sub.add_parser("issue-channel-key")
     sp.add_argument("channel", choices=NEW_CHANNELS)
     sp.add_argument("--confirm", action="store_true")
@@ -477,6 +698,8 @@ def main(argv=None):
         out = {"install": lambda: install(a.confirm, a.target),
                "issue-source-key": lambda: issue_source_key(a.confirm, a.target),
                "issue-channel-key": lambda: issue_channel_key(a.channel, a.confirm, a.target),
+               "add-rules": lambda: change_fragment(a.fragment, False, a.confirm, a.target),
+               "remove-rules": lambda: change_fragment(a.fragment, True, a.confirm, a.target),
                "status": status}[a.cmd]()
     except Rejected as e:
         print(json.dumps({"ok": False, "why": str(e)}, ensure_ascii=False))

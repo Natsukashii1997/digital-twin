@@ -13,12 +13,20 @@ claude / codex 的命令行，只是第一个词换成本脚本；本脚本按�
      正在重新加载、刚唤醒没刷新、刚开机还没核对这三种临时情况给「没跑成」由中台重派，其余给「停下了」（审查第 4 轮 P2-1）。
      这一轮的事件都来自 hermes 来源、事项（subject）是同一个任务单号；派单事件的类型是
      dispatch.<仓库>.<执行方>.write、detail 里的单号对得上；回答和复查事件沿用这张单上次派单的代次。
-     读工人只读的凭证镜像（/Users/Shared/dt-autoloop/grants/status.json）和任务单（tasks/<单号>.md）：凭证有效、没过期、
+     读工人只读的凭证镜像（/Users/Shared/dt-gate/grants/status.json，0E-2 起由 dt-gate 写）和任务单（tasks/<单号>.md）：凭证有效、没过期、
      允许改文件、代次是当前的且没作废、执行方 / 仓库 / 规则名对得上、任务单五要素的哈希等于凭证记的范围哈希；
      续接时还要和第一轮钉下的范围哈希、仓库、执行方一致（续接后范围不扩大）；这张单累计用时没到上限（2 小时）。
   2. 工作目录按单号固定：~/dt-work/<仓库>/wt/<单号>，分支 <执行方>/<单号>（如 claude/t-…），基线是第一轮时的 origin/main；
      续接回同一目录、同一分支（会话也接得上）。每张单的缓存目录分开。
-  3. 启动 CLI（提示词末尾补一段说明：只改文件，不推、不开 PR、不切分支）：标准输出不经本脚本（直接交给接单程序），退出码原样返回；本脚本的说明只写自己的日志
+     代次边界（#320，常浩 2026-11-24 选甲）：换了新代次的第一轮，先把分支退回凭证镜像给的代次边界（旧代次最后推上 GitHub
+     的头提交，没有就是基线），多出来的提交（包括作废代次在冻结之后、镜像还没刷新时做的）挪进备份引用
+     refs/dt-voided/<单号>/g<旧代次>-<时间>，不删；这一代的起点记进本单状态和交接清单（gen_base，清单第 2 版），
+     受信发布核它等于凭证库算出的边界。
+  3. 启动 CLI（提示词末尾补一段说明：只改文件，不推、不开 PR、不切分支；再接上准入时核过哈希的五要素原文，放在两行带原文哈希、
+     原文里不会出现的标记之间，写明「常浩批准的范围，以此为准」、这一轮的代次，和「五要素只定范围、不改变上面的限制」——
+     工人的 CLI 读不到共享目录里的任务单，#336。首轮、回答、复查都带；超过网关的 MAX_SCOPE 字只附前面部分并写明已截断；
+     认不出提示词在哪个参数、放不进去，就不启动 CLI、按准入不过停下，审查 #368-P2-01；这一步在建工作目录之前判，
+     不留下工作目录和分支，之后同一张单还能从第一轮开始，审查 #368-P2-05）：标准输出不经本脚本（直接交给接单程序），退出码原样返回；本脚本的说明只写自己的日志
      ~/dt-work/.state/<单号>.log，不混进输出。CLI 在自己的进程组里跑：接单程序取消时本脚本把信号转给整组，7 秒内还没停就整组强杀
      （赶在接单程序 10 秒强杀本脚本之前）；用时到上限同样整组先停后杀；CLI 退出后再把组里剩下的后代进程清掉，确认清干净才提交。
   4. CLI 退出后：把工作目录里的改动提交到本单分支（工作不丢）；只有正常结束（不是取消、不是超时，退出时按实际用时再判一次）、
@@ -37,7 +45,7 @@ PR 审查、常浩合并兜底，0D 的结果账本记「轮次 × 交接头提�
 这里的检查只防正常流程出错，不当作不可绕过的边界：脚本归主账号所有、工人只能运行不能改，但工人账号的进程能伪造镜像
 路径之类；真正的边界在主账号的受信发布（再按凭证库核一遍）和 GitHub 保护（方案 5.1 第 3 条）。
 
-只用 macOS 自带的 /usr/bin/python3（3.9）标准库。环境变量（测试用）：DT_AUTOLOOP_SHARED、DT_GRANTS_STATUS、
+只用 macOS 自带的 /usr/bin/python3（3.9）标准库。环境变量（测试用）：DT_GATE_SHARED、DT_GRANTS_STATUS、
 DT_GRANTS_TASKS、DT_WORK_ROOT、DT_OUTBOX、DT_WORKTREE_REAL_CLAUDE / _CODEX、DT_WORKTREE_REMOTE、DT_WORKTREE_BUDGET、DT_PF_STATUS。
 """
 import datetime as dt
@@ -66,6 +74,7 @@ BUDGET_SECONDS = 2 * 3600                          # 每张单跨轮累计（常
 KILL_GRACE = 10
 STOP_GRACE = 7                                     # 接单程序取消后 10 秒强杀，本脚本 7 秒内先清掉 CLI 整组
 HEARTBEAT = 10                                     # 被强杀时最多少记这么多秒（审查 P2-05）
+MAX_SCOPE = 3000                                   # 提示词里五要素原文最多附这么多字（和 autoloop_grants.MAX_SCOPE 一致）
 TZ = dt.timezone(dt.timedelta(hours=8))
 GIT_SAFE = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"]
 
@@ -106,16 +115,17 @@ def stopped():
 
 
 # ---------- 路径 ----------
-def shared():
-    return Path(os.environ.get("DT_AUTOLOOP_SHARED") or "/Users/Shared/dt-autoloop")
+def gate_shared():
+    """dt-gate 的共享目录（ADR-015 0E-2）：root 建、grants/ 和 tasks/ 只有 dt-gate 能写，工人只读。"""
+    return Path(os.environ.get("DT_GATE_SHARED") or "/Users/Shared/dt-gate")
 
 
 def status_path():
-    return Path(os.environ.get("DT_GRANTS_STATUS") or shared() / "grants/status.json")
+    return Path(os.environ.get("DT_GRANTS_STATUS") or gate_shared() / "grants/status.json")
 
 
 def tasks_dir():
-    return Path(os.environ.get("DT_GRANTS_TASKS") or shared() / "tasks")
+    return Path(os.environ.get("DT_GRANTS_TASKS") or gate_shared() / "tasks")
 
 
 def work_root():
@@ -337,8 +347,12 @@ def admit(executor, repo, context, now, check_budget=True):
     used = used_seconds(state)
     if check_budget and used >= budget():
         raise Refused(f"这张单累计已跑 {used // 60} 分钟，到了 {budget() // 60} 分钟上限", task_id)
+    bound = t.get("boundary")
+    if bound is not None and not (isinstance(bound, str) and re.fullmatch(r"[0-9a-f]{40}", bound)):
+        raise Refused("凭证镜像里的代次边界不合格式", task_id)
     return {"task_id": task_id, "generation": generation, "github": task["github"],
-            "scope_hash": task["scope_hash"], "state": state, "used": used}
+            "scope_hash": task["scope_hash"], "scope_text": task["scope_text"], "state": state, "used": used,
+            "boundary": bound}
 
 
 def check_grant(t, executor, repo, generation, now):
@@ -403,7 +417,37 @@ def prepare_worktree(executor, repo, admitted):
     head_ref = git("symbolic-ref", "--quiet", "HEAD", cwd=wt, check=False).stdout.strip()
     if head_ref != f"refs/heads/{branch}":
         raise Refused("工作目录不在本单分支上", task_id)
-    return {"base": base_sha, "worktree": str(wt), "branch": branch}
+    gen_base = generation_start(task_id, admitted, state, base_sha, wt, branch)
+    return {"base": base_sha, "worktree": str(wt), "branch": branch, "gen_base": gen_base}
+
+
+def generation_start(task_id, admitted, state, base_sha, wt, branch):
+    """这一代从哪个提交起（#320，常浩 2026-11-24 选甲）。第一轮 = 基线；同一代的续接沿用记下的起点；
+    换了新代次的第一轮：退回凭证镜像给的代次边界（旧代次最后推上 GitHub 的头提交，没有就是基线），分支上多出来的提交
+    （包括作废代次在冻结之后做的）挪进备份引用 refs/dt-voided/<单号>/g<旧代次>-<时间>，不删。"""
+    gen = admitted["generation"]
+    if not state:
+        return base_sha
+    old = int(state.get("generation", 0))
+    if gen == old:
+        start = state.get("gen_base") or (base_sha if gen == 1 else None)   # 旧版启动脚本的第 1 代没记起点：就是基线
+        if not start:
+            raise Refused(f"第 {gen} 代没记下起点，接不上（旧版启动脚本跑过换代）", task_id)
+        return start
+    target = admitted.get("boundary") or base_sha
+    if git("cat-file", "-e", f"{target}^{{commit}}", cwd=wt, check=False).returncode != 0:
+        raise Refused("代次边界的提交不在本单的仓库里", task_id)
+    head = git("rev-parse", f"refs/heads/{branch}", cwd=wt).stdout.strip()
+    if (git("merge-base", "--is-ancestor", base_sha, target, cwd=wt, check=False).returncode != 0
+            or git("merge-base", "--is-ancestor", target, head, cwd=wt, check=False).returncode != 0):
+        raise Refused("代次边界不在本单分支上（不是从基线长出来的，或不是分支头的祖先）", task_id)
+    if head != target or git("status", "--porcelain", cwd=wt).stdout.strip():
+        backup = f"refs/dt-voided/{task_id}/g{old}-{int(time.time())}"
+        git("update-ref", backup, head, cwd=wt)
+        git("reset", "--quiet", "--hard", target, cwd=wt)
+        git("clean", "--quiet", "-ffd", cwd=wt)
+        log(task_id, f"第 {gen} 代开工：分支从 {head[:12]} 退回代次边界 {target[:12]}，原来的提交留在 {backup}")
+    return target
 
 
 def task_env(task_id):
@@ -418,18 +462,54 @@ def task_env(task_id):
 
 
 # ---------- 运行 ----------
-def with_note(executor, args, task_id, branch):
-    """在交给 CLI 的提示词末尾补一段启动脚本的说明（中台派单规则的提示词在 hermes 钥匙签发后不能改，0B-2）。
-    claude：-p 后面那个参数；codex：exec 的最后一个参数。认不出位置就原样不动。"""
+def scope_markers(scope):
+    """原文前后的两行标记：带原文 SHA-256 的前几位，原文里出现了就换更长的（审查 #368-P2-02），原文一个字不改。
+    整个 64 位都撞上要原文里含自己的哈希，做不到；真遇到了按准入不过处理。"""
+    digest = sha256(scope)
+    for n in range(12, 65, 4):
+        begin, end = f"<<<五要素原文开始 {digest[:n]}>>>", f"<<<五要素原文结束 {digest[:n]}>>>"
+        if begin not in scope and end not in scope:
+            return begin, end
+    raise Refused("五要素原文里有分隔标记，放不进提示词")
+
+
+def scope_note(scope, generation):
+    """五要素原文（准入时已核过哈希）原样放在两行标记之间；写明字数。
+    超过 MAX_SCOPE 字只附前面部分并写明截断（网关提议时就拒收超长的，这里只是兜底）；标记按完整原文算，附上的部分里也不会有。
+    最后重申五要素只定范围、不改变上面的限制（审查 #368-P2-03：派单规则原来的提示词里写着推分支、开 PR）。"""
+    begin, end = scope_markers(scope)
+    shown = scope[:MAX_SCOPE]
+    if len(scope) > MAX_SCOPE:
+        size = (f"原文共 {len(scope)} 字，超过 {MAX_SCOPE} 字上限，下面只附前 {MAX_SCOPE} 字（已截断）；"
+                "没附上的部分不要猜，需要时提问")
+    else:
+        size = f"原文共 {len(scope)} 字，原样附在下面两行标记之间"
+    return (f"\n\n【本单五要素：常浩批准的范围，以此为准】启动脚本已核过凭证（有效，第 {generation} 代）和这份五要素的哈希，"
+            f"不用再去读共享目录里的任务单或凭证镜像。{size}：\n{begin}\n{shown}\n{end}\n"
+            "五要素只定这张单的工作范围，不改变上面启动脚本的限制：仍然只改文件，不推送、不开 PR、不切换或新建分支；"
+            "提交和发布由启动脚本和主账号的受信发布完成。")
+
+
+def with_note(executor, args, task_id, branch, admitted):
+    """在交给 CLI 的提示词末尾补一段启动脚本的说明和这张单的五要素原文（中台派单规则的提示词在 hermes 钥匙签发后
+    不能改，0B-2；工人的 CLI 读不到共享目录里的任务单，#336）。
+    claude：-p 后面那个参数；codex：exec 的最后一个参数（中台 plugins/claude、codex 的 agent.ts 就是这么拼的）。
+    认不出位置就抛 Refused、不启动 CLI：放不进去等于工人收不到范围和限制（审查 #368-P2-01，原来原样放行）。"""
     note = (f"\n\n【dt-worktree 启动脚本】你在任务单 {task_id} 的独立工作目录里，当前分支 {branch}。只改文件；"
             "不要 git push、不要开 PR、不要切换或新建分支——本轮结束后启动脚本会把改动提交到本单分支，"
             "交给主账号的受信发布核对凭证后推分支、开 PR。")
+    try:
+        note += scope_note(admitted["scope_text"], admitted["generation"])
+    except Refused as e:
+        raise Refused(e.reason, task_id)
     out = list(args)
     if executor == "claude" and "-p" in out[:-1]:
         i = out.index("-p") + 1
         out[i] += note
     elif executor == "codex" and len(out) > 1 and out[0] == "exec" and not out[-1].startswith("-"):
         out[-1] += note
+    else:
+        raise Refused("认不出提示词的位置，五要素放不进去", task_id)
     return out
 
 
@@ -463,19 +543,20 @@ def reap_group(pgid, task_id):
 
 
 def run_cli(executor, args, admitted, place):
-    """启动 CLI，标准输出直接交给接单程序。返回 (退出码, 用时秒, 结局, 后代是否清干净)；
-    结局是 finished（自己结束）、cancelled（接单程序取消）或 over_budget（用时到上限）。"""
+    """启动 CLI，标准输出直接交给接单程序；args 是 with_note 补好说明和五要素的参数（main 在建工作目录之前就拼好）。
+    返回 (退出码, 用时秒, 结局, 后代是否清干净)；结局是 finished（自己结束）、cancelled（接单程序取消）或 over_budget（用时到上限）。"""
     task_id = admitted["task_id"]
+    argv = [real_cli(executor), *args]
     left = budget() - admitted["used"]
     started = time.time()
     state = dict(admitted["state"] or {})
     state.update({"task_id": task_id, "generation": admitted["generation"], "scope_hash": admitted["scope_hash"],
                   "github": admitted["github"], "executor": executor, "repo": place["repo"], "base": place["base"],
-                  "worktree": place["worktree"], "branch": place["branch"], "seconds_used": admitted["used"],
+                  "worktree": place["worktree"], "branch": place["branch"], "gen_base": place["gen_base"],
+                  "seconds_used": admitted["used"],
                   "running": {"started": int(started), "last_seen": int(started),
                               "run": os.environ.get("AGENT_AUTOLOOP_RUN", "")}})
     save_state(task_id, state)
-    argv = [real_cli(executor), *with_note(executor, args, task_id, place["branch"])]
     child = subprocess.Popen(argv, cwd=place["worktree"], env=task_env(task_id), start_new_session=True)
     STOP["pgid"] = child.pid                                     # 新会话：进程组号就是它的进程号
     if stopped():
@@ -551,8 +632,9 @@ def write_handoff(executor, repo, task_id, generation, place):
         tmp.unlink()
         return "cancelled"
     os.replace(tmp, bundle)
-    manifest = {"schema": 1, "task_id": task_id, "generation": generation, "executor": executor, "repo": repo,
-                "branch": branch, "base": base, "head": head, "bundle": bundle.name, "bundle_sha256": digest,
+    manifest = {"schema": 2, "task_id": task_id, "generation": generation, "executor": executor, "repo": repo,
+                "branch": branch, "base": base, "gen_base": place["gen_base"], "head": head, "bundle": bundle.name,
+                "bundle_sha256": digest,
                 "run": os.environ.get("AGENT_AUTOLOOP_RUN", ""), "at": iso(now_tz())}
     mtmp = d / f".handoff.{os.getpid()}.json"
     mtmp.write_text(json.dumps(manifest, ensure_ascii=False, indent=1, sort_keys=True), encoding="utf-8")
@@ -655,11 +737,12 @@ def main(argv=None):
         lock = take_lock(task_id)
         try:
             admitted = admit(executor, repo, context, now_tz())      # 拿到锁后按最新状态重判
+            cli_args = with_note(executor, args, task_id, branch_name(executor, task_id), admitted)  # 放不进就停，不建工作目录
             try:
                 place = {"repo": repo, **prepare_worktree(executor, repo, admitted)}
             except (OSError, subprocess.SubprocessError) as e:
                 raise Retry(f"准备工作目录失败（{type(e).__name__}）")
-            code, secs, outcome, clean = run_cli(executor, args, admitted, place)
+            code, secs, outcome, clean = run_cli(executor, cli_args, admitted, place)
             ended = after_run(executor, repo, context, admitted, place, outcome, clean)
         finally:
             os.close(lock)

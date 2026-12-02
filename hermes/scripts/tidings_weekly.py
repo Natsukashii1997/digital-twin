@@ -1,25 +1,25 @@
-"""Tidings 周报推送（#55）：到点把 github-center 写好的周报卡片，用猛鬼兽身份发到常浩私聊。纯脚本、不调用模型。
+"""Tidings 周报推送（#55）：到点把 github-tidings 写好的周报卡片，用猛鬼兽身份发到常浩私聊。纯脚本、不调用模型。
 
 用法：python3 tidings_weekly.py [--dry-run] [--force]
 由 Hermes 无模型定时任务每 15 分钟调用一次：没到点、成功都什么都不打印（不多发消息），出错打印原因并以退出码 1 结束（定时任务会提醒）。
 --dry-run 只打印这次会怎么做（要发的消息，或为什么不发），不上传、不发送、不记状态；
 --force 不看设置和时间、本期已发过也再发一次（手动补发用）。
 
-什么时候发（#58，github-center #61）：读 github-center 设置页存的 data/settings.json 里的 weekly（开关、星期、时间）。
-- 没存过、读不出来或某项不合规，按默认值：开、周一、19:30（同 github-center src/settings/index.js 的 DEFAULTS.weekly）。
-- 周报时间不能早于每日更新时间（github-center #83：统计日改按美国太平洋时间，出榜推后 8 小时）。设置文件是原样从服务器拉回来的，
-  旧设置可能还是 11:30：和 github-center 的 readSettings 一样，每日更新早于 17:00 的按 18:00，周报早于每日更新的按每日更新后 1.5 小时（最晚 23:45）。
+什么时候发（#58，github-tidings #61）：读 github-tidings 设置页存的 data/settings.json 里的 weekly（开关、星期、时间）。
+- 没存过、读不出来或某项不合规，按默认值：开、周一、19:30（同 github-tidings src/settings/index.js 的 DEFAULTS.weekly）。
+- 周报时间不能早于每日更新时间（github-tidings #83：统计日改按美国太平洋时间，出榜推后 8 小时）。设置文件是原样从服务器拉回来的，
+  旧设置可能还是 11:30：和 github-tidings 的 readSettings 一样，每日更新早于 17:00 的按 18:00，周报早于每日更新的按每日更新后 1.5 小时（最晚 23:45）。
 - 关着不发；过了最近一次设定时刻，这一期还没发过才发。能发到设定那天结束（数据要等时可延到设定时刻后 3 小时 15 分），
   过了就不补（整天错过不隔天补发）。
 
-先检查再发（github-center docs/handoff/weekly-hermes.md）：
+先检查再发（github-tidings docs/handoff/weekly-hermes.md）：
 - 最新一份周报的统计日应是设定那天的前一天（北京时间）。还没有就先等，到设定时刻后 3 小时仍然没有、
   统计日更早、卡片文件为空或读不出来：只发一句说明，不发旧榜单。
 - 卡片原样发出，只在最前面插一张固定横幅（同目录 assets/tidings-banner.png，横幅本身就是标题，按原比例完整显示）。横幅按内容哈希缓存 image_key，换图才重传；
   上传失败照发不带图，并打印一句提醒。
 - 同一统计日只发一次：本机状态文件记已发的统计日，发送时还带飞书幂等键。
 
-环境变量：TIDINGS_REPO github-center 目录；FEISHU_HOME_CHANNEL 私聊 chat_id（无模型定时任务的环境里没有，这时从 ~/.hermes/.env 读，#165，见 feishu_home.py）；
+环境变量：TIDINGS_REPO github-tidings 目录；FEISHU_HOME_CHANNEL 私聊 chat_id（无模型定时任务的环境里没有，这时从 ~/.hermes/.env 读，#165，见 feishu_home.py）；
 DT_TIDINGS_STATE 状态文件；DT_TIDINGS_BANNER 横幅；DT_LARK_CLI 换 lark-cli（自测用）；DT_NOW（ISO 时间）指定现在，自测用。
 """
 import argparse
@@ -39,14 +39,14 @@ import netwait  # noqa: E402  唤醒后先等网络（P9）
 LARK = os.environ.get("DT_LARK_CLI", "lark-cli")
 PROFILE = "cli_a96f5f9ac63adcd4"               # 猛鬼兽应用（PRD D12：飞书只保留这一个机器人）
 AGENT_ENV = ("HERMES", "OPENCLAW", "LARK_CHANNEL")   # lark-cli 看到这些变量会改读另一套配置，调用前去掉（同 twin_identity.py）
-REPO = Path(os.environ.get("TIDINGS_REPO", "~/Documents/ChatGPT/个人/work/github-center")).expanduser()
+REPO = Path(os.environ.get("TIDINGS_REPO", "~/Documents/ChatGPT/个人/work/github-tidings")).expanduser()
 STATE = Path(os.environ.get("DT_TIDINGS_STATE", "~/Library/Application Support/DigitalTwin/tidings_weekly.json")).expanduser()
 BANNER = Path(os.environ.get("DT_TIDINGS_BANNER") or Path(__file__).with_name("assets") / "tidings-banner.png")
 BJ = dt.timezone(dt.timedelta(hours=8))
 TIMEOUT = 60
-DEFAULT_WEEKLY = {"on": True, "day": 1, "at": "19:30"}   # 同 github-center DEFAULTS.weekly；day 0 = 周日（#83 前 11:30）
-DEFAULT_DAILY_AT = "18:00"                                # 同 github-center DEFAULTS.daily.at
-EARLIEST_DAILY = "17:00"                                  # 同 github-center EARLIEST
+DEFAULT_WEEKLY = {"on": True, "day": 1, "at": "19:30"}   # 同 github-tidings DEFAULTS.weekly；day 0 = 周日（#83 前 11:30）
+DEFAULT_DAILY_AT = "18:00"                                # 同 github-tidings DEFAULTS.daily.at
+EARLIEST_DAILY = "17:00"                                  # 同 github-tidings EARLIEST
 WEEKLY_AFTER = 90                                         # 周报早于每日更新时，迁到每日更新后这么多分钟
 DAYS = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"]
 WAIT = dt.timedelta(hours=3)                              # 到点后数据还没生成，最多等这么久再发说明
@@ -67,9 +67,14 @@ def strip_env():
 
 def lark(args, what, cwd=None):
     """跑一条 bot 身份的 lark-cli 命令，返回 data；出错抛 SendError（原因里不含凭据）。"""
-    cmd = [LARK, "--profile", PROFILE, *args, "--as", "bot", "--format", "json"]
+    return run_lark([LARK, "--profile", PROFILE, *args, "--as", "bot", "--format", "json"], what, strip_env(), cwd)
+
+
+def run_lark(cmd, what, env, cwd=None):
+    """跑一条 lark-cli 命令（cmd 已带身份和 --format json），按 lark-cli 的输出约定取 data。门卫（gatekeeper.py）
+    用自己的应用凭据和环境也走这里，输出解析只有这一份。"""
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=TIMEOUT, env=strip_env(), cwd=cwd)
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=TIMEOUT, env=env, cwd=cwd)
     except (OSError, subprocess.SubprocessError) as e:
         raise SendError(f"{what}：lark-cli 跑不起来（{type(e).__name__}）")
     d = None
@@ -122,7 +127,7 @@ def is_time(t):
 
 
 def read_weekly():
-    """设置页的周报推送设置；文件没有、读不出来或某项不合规，那一项用默认值；周报早于每日更新时按迁移规则（同 github-center 的 readSettings）。"""
+    """设置页的周报推送设置；文件没有、读不出来或某项不合规，那一项用默认值；周报早于每日更新时按迁移规则（同 github-tidings 的 readSettings）。"""
     try:
         s = json.loads((REPO / "data/settings.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):

@@ -305,6 +305,19 @@ class Reconcile(Base):
         self.assertEqual(E.settle("merge:o/r:1:h", "failed", "GitHub 上看过没合并", confirm=True)["state"], "failed")
         self.assertEqual(E.show()["frozen"], [])
 
+    def test_too_many_rounds_can_be_settled(self):
+        """#338 乙：真走一遍对账 → 核不清 → 常浩 settle 结算；范围在结算前冻结。"""
+        key = "send_feishu:card-9"
+        t = {"chat": "oc_x", "marker": "abcdef0123456789", "msg_type": "interactive"}
+        self.unknown(key, kind="send_feishu", scope="card:9", target=t)
+        n = iter(range(10 ** 6))
+        with mock.patch.object(E, "lark_read", side_effect=lambda a, w: {"messages": [], "has_more": True, "page_token": f"t{next(n)}"}):
+            notes = E.reconcile(now=E.now_tz() + dt.timedelta(minutes=10))
+        self.assertEqual([x["state"] for x in notes if x["key"] == key], ["unreconciled"])
+        with self.assertRaisesRegex(E.Refused, "核不清"):
+            E.guard("send_feishu", "send_feishu:card-9b", "card:9", {}, self.act())
+        self.assertEqual(E.settle(key, "failed", "私聊里核过没发出", confirm=True)["state"], "failed")
+
     def test_settle_done_writes_the_ref_and_feishu_needs_one(self):
         """第 2 轮预审 P2-B2：发飞书核不清、常浩结算成做成了，必须写核到的消息号，同一动作之后直接回它（桥接要拿它报送达）。"""
         key = "send_feishu:card-7"
@@ -365,7 +378,7 @@ class Readers(Base):
         f = self.root / "gh"
         f.write_text(f"#!/bin/sh\necho '{json.dumps(payload)}'\nexit {code}\n")
         f.chmod(0o755)
-        return mock.patch.dict(os.environ, {"DT_GH": str(f)})
+        return mock.patch.object(E, "TEST_GH", str(f))
 
     def test_read_pr(self):
         t = {"github": "o/r", "branch": "claude/x", "head": "h"}
@@ -383,6 +396,51 @@ class Readers(Base):
             self.assertIsNone(E.read_pr(t, {}, None)[0])
         with self.fake_gh([], code=1), self.assertRaises(E.Unreachable):
             E.read_pr(t, {}, None)
+
+    def test_github_readback_uses_gate_credentials(self):
+        """读真 GitHub（0E-4）：环境变量 DT_GH 不算数；gh 要令牌，没放 → 连不上（保持结果不明，不误判，也不拿主账号的 gh 去读）；
+        查远端分支用不带令牌的最小环境；配好了 gh 用 root 装的副本和带令牌的最小环境（没有代理）。"""
+        import gate_github as GG
+        root = Path(tempfile.mkdtemp(prefix="dt-exits-gate-")).resolve()
+        self.addCleanup(subprocess.run, ["rm", "-rf", str(root)])
+        home, gh = root / "home", root / "gate/bin/gh"
+        home.mkdir()
+        gh.parent.mkdir(parents=True)
+        for d in (gh.parent, gh.parent.parent, root):
+            os.chmod(d, 0o755)
+        t = {"remote": "https://github.com/o/r.git", "github": "o/r", "branch": "claude/t-20261118-abcdef",
+             "head": "h", "number": 3}
+        with mock.patch.dict(os.environ, {"DT_GH": str(root / "nope")}), mock.patch.object(GG, "home", return_value=home), \
+                mock.patch.object(GG, "GH", str(gh)), mock.patch.object(GG, "TRUSTED_UIDS", (0, os.geteuid())), \
+                mock.patch.object(GG, "SWITCH", str(root / "no-switch.json")):   # 不读真机开关（11-30 上线后真机有了）
+            for reader in (E.read_pr, E.read_merge):
+                with self.subTest(reader=reader.__name__), self.assertRaises(E.Unreachable) as c:
+                    reader(t, {}, None)
+                self.assertIn("发布凭据没就绪", str(c.exception))
+            seen, real_run = [], subprocess.run
+
+            def spy(cmd, *a, **kw):
+                seen.append(kw.get("env"))
+                return real_run(cmd, *a, **kw)
+            with mock.patch.object(E.subprocess, "run", side_effect=spy), self.assertRaises(E.Unreachable):
+                E.read_push(t, {}, None)                     # 查远端分支不要令牌：照样去读（测试里不联网，读不到）
+            self.assertEqual(seen[-1]["PATH"], GG.SAFE_PATH)
+            self.assertNotIn("GH_TOKEN", seen[-1])
+            token = "ghp_" + "Q1w2E3r4T5" * 3 + "y6U7i8"
+            (home / ".dt").mkdir(mode=0o700)
+            (home / ".dt/github-publish.token").write_text(token)
+            os.chmod(home / ".dt/github-publish.token", 0o600)
+            ours = {"number": 3, "url": "u", "state": "OPEN", "baseRefName": "main", "headRefName": t["branch"],
+                    "headRefOid": "h", "isCrossRepository": False, "headRepository": {"name": "r"},
+                    "headRepositoryOwner": {"login": "o"}}
+            gh.write_text(f"#!/bin/sh\nenv | cut -d= -f1 | sort > '{root}/envnames'\n"
+                          f"printf '%s' \"$*\" > '{root}/args'\necho '{json.dumps([ours])}'\n")
+            gh.chmod(0o755)
+            self.assertEqual(E.read_pr(t, {}, None), ("done", {"pr": "u", "number": 3}))
+        names = (root / "envnames").read_text().split()
+        self.assertIn("GH_TOKEN", names)
+        self.assertFalse([n for n in names if "proxy" in n.lower()])
+        self.assertNotIn(token, (root / "args").read_text())
 
     def test_read_merge(self):
         t = {"github": "o/r", "number": 3, "head": "h"}
@@ -439,6 +497,22 @@ class Readers(Base):
             with self.subTest(partial=partial), mock.patch.object(E, "lark_read", return_value=partial):
                 with self.assertRaisesRegex(E.Unreachable, "对账：.*没法确认读没读全"):
                     E.read_send(t, row, now)
+
+    def test_read_send_too_many_rounds_goes_to_owner(self):
+        """#338 乙：翻到轮数上限 = 连得上、确定读不全。记核不清交常浩结算，不再永远停在结果不明；其他读不全照旧保持不明。"""
+        now = E.now_tz()
+        row = {"started_at": E.iso(now - dt.timedelta(minutes=10))}
+        t = {"chat": "oc_x", "marker": "abcdef0123456789", "msg_type": "interactive"}
+        n = iter(range(10 ** 6))
+        endless = lambda args, what: {"messages": [], "has_more": True, "page_token": f"t{next(n)}"}
+        with mock.patch.object(E, "lark_read", side_effect=endless) as m:
+            verdict, evidence = E.read_send(t, row, now)
+        self.assertIsNone(verdict)
+        self.assertRegex(evidence["note"], "翻了 100 轮还没到底.*交常浩核实")
+        self.assertEqual(m.call_count, 100)
+        with mock.patch.object(E, "lark_read", return_value={"messages": [], "has_more": True}), \
+                self.assertRaises(E.Unreachable):                                  # 没给翻页标记：仍按连不上
+            E.read_send(t, row, now)
 
     def test_only_the_real_message_counts(self):
         """审查 P1-05：机器人发的、类型对、有消息号、令牌在按钮回调值里，才算这条；只在文字里搜到令牌不算。"""
