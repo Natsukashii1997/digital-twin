@@ -6,6 +6,19 @@
 
 ---
 
+## 2026-12-02 · 项目名册精简：18 个减到 10 个（#475）
+
+- **在哪定的**：Claude 会话「项目名册｜精简清理」（local_d56795f2…，由全局规则深度优化的协调会话分出）；AI 逐个盘点后出清单并发改动确认，常浩 2026-12-02 回「都按推荐」。
+- **定了什么**：
+  1. `projects.json` 的 `projects` 只留 10 个：牛马之家、数码世界、管培生工作台、Agent Kit、My Skills、数字分身、CarvoMOTO、驿窗、执行中台、Personal AI OS。
+  2. 7 个冻结项目（GitHub Tidings、ChatGPT Clipper、DiskSlim、GET Index、Little Steps、Obsidian KB、UI System）和 Hermes 本体补丁（hermes-agent）移到 `inventory`，category 记「冻结」，条目保留 id、名字、别名、路径、GitHub，照样查得到。
+  3. 仓库和已装的服务原样保留、照常运行：不删仓库、不停服务、GitHub 不归档。
+  4. 移出的项目不派单，不进日报、进度查询、会话移文件夹提示；agent-kit doctor 照旧按冻结处理（projects、inventory 两处都认）。
+- **取代**：2026-11-27 冻结项目「留在 projects 里可查」（agent-kit 深度梳理批阅单第 8 项）里「留在 projects」这半句；冻结项目其余做法不变。2026-11-19 hermes-agent 登记进名册（B2 按推荐）同时取消，以后要往 Hermes 本体派单，先把条目挪回 `projects`。
+- **撤回办法**：把条目从 `inventory` 挪回 `projects`，恢复原来的 category，一个提交。
+
+---
+
 ## 2026-12-02 · 放开合并和装机的例外，只留按动作的硬清单（ADR-016 修订 3）
 
 - **在哪定的**：Personal AI OS《最终施工方案》第 4 节「改动确认：放开合并和装机的例外」（`personal-ai-os/docs/最终施工方案.md`）；常浩 2026-12-02 回「开工并放开例外」，选项「放开（推荐）」。

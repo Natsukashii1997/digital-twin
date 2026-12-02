@@ -6,6 +6,12 @@
 
 证据目录：`~/Library/Application Support/DigitalTwin/evidence/<批次目录>/`（备份含密钥，权限 700/600，不进仓库）。
 
+## 2026-12-02：项目名册精简，18 个减到 10 个（#475）
+
+- 常浩回「都按推荐」（登记见 DECIDED 12-02）：7 个冻结项目和 Hermes 本体补丁从 `projects` 移到 `inventory`（category 冻结），仓库和服务都不动。名册版本 v1.8。
+- 跟着改的读者：`hermes/prompts/project_vocab.md` 个人项目表换成现在的 10 个；agent-kit `tools/doctor.mjs` 冻结名单连 `inventory` 一起认（agent-kit#208）。其余读者（日报、进度、未闭环账本、合并官、check_repos、会话整理钩子、数码世界、Personal AI OS 工作台）都按条目通用读，不用改代码。
+- 没改的：`merge_rules.json` 的 `act.repos` 里 github-tidings 那一行留着（改了要常浩重签合并策略；合并官本来只巡视活跃项目）。
+
 ## 2026-12-02：5b-6 失败诊断合并、脚本已装（#463）
 
 - #463 审查链 6 轮后通过（第 6 轮只复核合并账本字段格式、名册同名仓库两条，都关了），按策略合并为 `1292b2e`。
