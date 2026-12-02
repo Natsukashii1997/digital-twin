@@ -395,7 +395,7 @@
       "test": "node --test tests/*.test.mjs",
       "default_worker": null,
       "write_allowed": false,
-      "notes": "2026-12-02 起步：用 T3 Code 自带工作流做多 AI 分工（ADE），加夜班（Autoloop）、本地工作台和独立核对脚本。施工依据 docs/最终施工方案.md。仓库先建私有，转公开等常浩定。",
+      "notes": "2026-12-02 起步：用 T3 Code 自带工作流做多 AI 分工（ADE），加夜班（Autoloop）、本地工作台和独立核对脚本。施工依据 docs/最终施工方案.md。仓库 12-02 建成私有，当天常浩回「都按推荐」转公开并开「检查通过后自动合并」。",
       "category": "活跃",
       "github": "Natsukashii1997/personal-ai-os"
     }
