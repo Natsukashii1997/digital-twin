@@ -1,4 +1,4 @@
-"""测试用假车间（真实子进程）：像 run_worker 一样先写 out/worker.json（先删上一轮的；写不成或读回来不是自己就退出 3；H_IDENTITY_DELAY 先睡几秒再写；另记 dispatch_pid），
+"""测试用假车间（真实子进程）：像 run_worker 一样先写 out/worker.json（先删上一轮的；写不成或读回来不是自己就退出 3；H_IDENTITY_DELAY 先睡几秒再写；另记 dispatch_pid 和这一轮的 run_token，整份一次写完），
 按 H_WORK 睡几秒，写回执后退出。
 每跑一次往 H_ROOT/worker-runs.log 追加一行，测试据此数车间被拉起几次。不调用模型、Git 或外部服务。"""
 import argparse
@@ -6,6 +6,8 @@ import datetime as dt
 import importlib.util
 import json
 import os
+import shutil
+import tempfile
 import time
 from pathlib import Path
 
@@ -27,21 +29,28 @@ try:
 except FileNotFoundError:
     pass
 time.sleep(float(os.environ.get("H_IDENTITY_DELAY") or 0))   # 模拟写身份之前卡住（测试收尾在身份出现前的窗口，#405 第 11 轮）
-ident = rw.write_identity(out) if hasattr(rw, "write_identity") else {"pid": os.getpid()}   # 基线（改前）没有这个函数
 if hasattr(rw, "write_identity"):
-    # 测试专用：记下是哪个 dispatch 进程起的这一轮（= order.json 的 dispatch_pid），测试收尾据此认「这一轮的身份」
-    ident["dispatch_pid"] = parent
+    # 身份记录一次写完（#405 第 13 轮 P3-01）：rw.write_identity 先写进私有的临时目录取到各项，
+    # 补上测试专用的 dispatch_pid、run_token（这一轮的令牌）、out，再原子换成 out/worker.json；中间不出现缺标识的版本
+    scratch = Path(tempfile.mkdtemp(prefix=".ident-", dir=out))
+    try:
+        ident = rw.write_identity(scratch)
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+    ident.update(dispatch_pid=parent, run_token=os.environ.get("H_RUN_TOKEN"), out=str(out.resolve()))
     tmp = out / ".worker.json.tmp"
     tmp.write_text(json.dumps(ident, ensure_ascii=False))
     os.replace(tmp, out / "worker.json")
-    # 身份写不成、或读回来不是自己，就不干活：测试收尾只认这份记录（#405 第 11、12 轮 P3-01）
+    # 身份写不成、或读回来不是自己（这一轮），就不干活：测试收尾只认这份记录（#405 第 11～13 轮 P3-01）
     try:
         back = json.loads((out / "worker.json").read_text())
     except (OSError, ValueError):
         raise SystemExit(3)
-    if (back.get("pid"), back.get("pgid"), back.get("sid"), back.get("dispatch_pid")) != \
-            (os.getpid(), os.getpgid(0), os.getsid(0), parent):
+    if (back.get("pid"), back.get("pgid"), back.get("sid"), back.get("dispatch_pid"), back.get("run_token")) != \
+            (os.getpid(), os.getpgid(0), os.getsid(0), parent, os.environ.get("H_RUN_TOKEN")):
         raise SystemExit(3)
+else:
+    ident = {"pid": os.getpid()}                 # 基线（改前）没有 write_identity
 with open(Path(os.environ["H_ROOT"]) / "worker-runs.log", "a") as f:
     f.write(f"{out.parent.name} {ident['pid']}\n")
 if os.environ.get("H_IGNORE_TERM"):   # 模拟不理 SIGTERM 的车间：取消只能报告“停不下来”

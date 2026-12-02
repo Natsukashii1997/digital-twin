@@ -141,8 +141,9 @@ class Base(unittest.TestCase):
         return found, problems
 
     def runs_without_identity(self):
-        """派单记录写成「在跑」（dispatch 在启动车间之前、锁里写的，同时记下 dispatch_pid），却没有这一轮车间身份的单号。
-        「这一轮的」= worker.json 里假车间记的 dispatch_pid 等于 order.json 的 dispatch_pid；上一轮留下的、读不懂的都不算。"""
+        """派单记录写成「在跑」（dispatch 在启动车间之前、锁里写的），却没有这一轮车间身份的单号。
+        「这一轮的」= worker.json 的 run_token 等于测试桩为这一轮写的令牌（H_ROOT/run-tokens/<单号>），
+        dispatch_pid 也等于 order.json 的；上一轮留下的（进程号碰巧一样也不行）、读不懂的都不算（第 12、13 轮 P3-01）。"""
         out = []
         for f in (self.root / "dispatch").glob("*/order.json"):
             try:
@@ -154,10 +155,14 @@ class Base(unittest.TestCase):
             if o.get("status") != "running":
                 continue
             try:
+                token = (self.root / "run-tokens" / f.parent.name).read_text()
+            except OSError as e:
+                raise RuntimeError(f"派单 {f.parent.name} 在跑，却读不到这一轮的令牌：{e}") from e
+            try:
                 w = json.loads((f.parent / "out" / "worker.json").read_text())
             except (OSError, ValueError):
                 w = None
-            if not (isinstance(w, dict) and w.get("dispatch_pid") == o.get("dispatch_pid") is not None):
+            if not (isinstance(w, dict) and w.get("run_token") == token and w.get("dispatch_pid") == o.get("dispatch_pid") is not None):
                 out.append(f.parent.name)
         return out
 
@@ -527,6 +532,26 @@ class IdentityTests(Base):
                     self.assertNotEqual(w["pid"], first["pid"])
                     with self.assertRaises(ProcessLookupError):
                         os.kill(w["pid"], 0)
+
+    def test_same_dispatch_pid_other_run_is_not_this_run(self):
+        """#405 第 13 轮 P3-01：两轮的 dispatch 进程号碰巧一样（进程号被重用），上一轮的身份记录也不能冒充这一轮：认令牌。"""
+        no = "D-pid-reuse"
+        run_dir = self.ledger / no
+        (run_dir / "out").mkdir(parents=True)
+        (run_dir / "order.json").write_text(json.dumps({"no": no, "status": "running", "dispatch_pid": 4242}))
+        tokens = self.root / "run-tokens"
+        tokens.mkdir(exist_ok=True)
+        (tokens / no).write_text("这一轮")
+        (run_dir / "out" / "worker.json").write_text(json.dumps({"pid": 999999, "pgid": 999999, "sid": 999999,
+                                                                 "dispatch_pid": 4242, "run_token": "上一轮"}))
+        self.assertEqual(self.runs_without_identity(), [no])
+        (run_dir / "out" / "worker.json").write_text(json.dumps({"pid": 999999, "pgid": 999999, "sid": 999999,
+                                                                 "dispatch_pid": 4242, "run_token": "这一轮"}))
+        self.assertEqual(self.runs_without_identity(), [])
+        (tokens / no).unlink()                            # 令牌读不到：确认不了，不当成已登记
+        with self.assertRaises(RuntimeError):
+            self.runs_without_identity()
+        (run_dir / "order.json").write_text(json.dumps({"no": no, "status": "failed"}))
 
     def test_one_bad_record_does_not_stop_killing_the_others(self):
         """#405 第 12 轮 P3-01：一份身份记录坏了，其余核实过的车间照样先杀掉，最后再报失败。"""
