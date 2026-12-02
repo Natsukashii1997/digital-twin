@@ -174,6 +174,19 @@ class Judge(Base):
             self.assertEqual(got["verdict"], "追问", target)
         self.assertEqual(oa.card_names(oa.roster_all(active))["legacy"], {"A 旧"})   # 仓库名 legacy 和 B 的别名撞了，只剩全名
 
+    def test_frozen_projects_in_inventory_clash_too(self):
+        # #475 起冻结项目在名册 inventory 里：仓库名撞上活跃项目的别名，照样两边都不按卡片认
+        active = PROJECTS + [{"id": "b", "name": "B 项目", "aliases": ["legacy"], "github": "o/b-proj", "category": "活跃"}]
+        self.write(self.tmp / "projects.json", {"projects": active,
+                                                "inventory": [{"id": "a", "name": "A 旧", "github": "o/legacy", "category": "冻结"},
+                                                              {"path": "~/x", "category": "待删"}]})
+        self.assertEqual(oa.card_names(oa.roster_all(active))["b-proj"], {"B 项目", "b-proj"})   # 别名 legacy 撞了冻结项目的仓库名
+        self.write(self.daily / "2026-11-20.card.sent.json", {"body": {"elements": [{"tag": "markdown", "content": "legacy #211"}]}})
+        self.snap("2026-11-20", ledger([PR, {**PR, "id": "pr:b-proj#211"}], "2026-11-20T21:00:00+08:00"))
+        self.assertEqual(oa.judge("pr:b-proj#211", at("2026-11-21T11:00:00+08:00"), active)["verdict"], "追问")
+        self.write(self.tmp / "projects.json", {"projects": active, "inventory": "不是列表"})
+        self.assertEqual(oa.roster_all(active), [])
+
     def test_unreadable_roster_turns_card_names_off(self):
         # 审查 DT309-P2-02 第 3 轮：名册读不了时只剩活跃项目，查不出和冻结项目撞名，干脆不按卡片认
         active = PROJECTS + [{"id": "b", "name": "B 项目", "aliases": ["legacy"], "github": "o/b-proj", "category": "活跃"}]

@@ -216,13 +216,16 @@ def names_of(p):
 
 
 def roster_all(projects):
-    """认卡片用的项目全集：名册里所有项目（冻结的也算，recheck 会重判以前的事）。读不了名册返回空：只凭活跃项目
-    查不出和冻结项目撞名，宁可这次不按卡片认（拍板出处、风险例子照常判）。"""
+    """认卡片用的项目全集：名册 projects 加 inventory 里的全部条目（冻结项目 #475 起挪到了 inventory，recheck 会重判
+    以前的事，撞名要连它们一起查）。读不了名册、projects 或 inventory 不是列表都返回空：只凭活跃项目查不出和冻结
+    项目撞名，宁可这次不按卡片认（拍板出处、风险例子照常判）。"""
     try:
-        everyone = json.loads(ol.progress_data.ROSTER.read_text(encoding="utf-8"))["projects"]
-        if not isinstance(everyone, list):
+        roster = json.loads(ol.progress_data.ROSTER.read_text(encoding="utf-8"))
+        active, inventory = roster["projects"], roster.get("inventory", [])
+        if not isinstance(active, list) or not isinstance(inventory, list):
             return []
-    except (OSError, ValueError, KeyError, TypeError):
+        everyone = active + inventory
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return []
     keys = {ol.key_of(p) for p in everyone if isinstance(p, dict) and (p.get("github") or p.get("id"))}
     return [p for p in everyone if isinstance(p, dict) and (p.get("github") or p.get("id"))] + \
