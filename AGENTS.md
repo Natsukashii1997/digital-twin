@@ -124,6 +124,7 @@ docs/代批清单-模板.md          秘书代批清单模板（#195 0B-4b，仓
 docs/托管模式-设计.md          托管模式（PRD D24，ADR-014 及修订 1）：常浩不在场时猛鬼兽以常浩身份回答已批准夜跑里 blocked 子单、托管合并，三道闸、记账、事后汇报可推翻；策略模板 docs/托管策略-模板.md（仓库里的永不生效）
 scripts/
   test_all.py          全量测试并行跑（见下面「规则」）
+  install_smoke.py    在隔离安装目录检查脚本和 UTC 统计日逻辑
 orca/
   chatgpt_relay.py     在 ORCA 内嵌浏览器的 ChatGPT 聊天里送审、收回执、REWORK 时交回 ORCA 终端里的 Claude（#35）；测试 `python3 -B -m unittest discover -s orca/tests`
 ops/

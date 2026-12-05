@@ -27,3 +27,10 @@ jobs:
       - run: command -v lsof || (sudo apt-get update -q && sudo apt-get install -y -q lsof)
       # 两套全量按测试类分片并行跑、汇总成一个结果（常浩 2026-11-20 定提速 B）；任何一片失败或条数对不上整体失败
       - run: python -B scripts/test_all.py
+      - name: 安装布局冒烟
+        env:
+          TZ: UTC
+        run: |
+          unset HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY
+          unset http_proxy https_proxy all_proxy no_proxy
+          python -B scripts/install_smoke.py
