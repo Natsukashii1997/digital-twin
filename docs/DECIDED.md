@@ -6,6 +6,12 @@
 
 ---
 
+## 2026-12-05 · 名册放开 Personal AI OS 的写入
+
+- **在哪定的**：Claude 会话「Personal AI OS｜三天上线施工」续做。工作台按名册 `write_allowed` 拦派单，personal-ai-os 自 12-02 登记起是 false，常浩在工作台上没法给本项目派单；AI 推荐放开并写明代价（Hermes 派单、代批清单也能选它），常浩 2026-12-05 回「放开写入」。
+- **定了什么**：`projects.json` 里 personal-ai-os 的 `write_allowed` 改为 true，名册升 v1.9。
+- **取代**：2026-12-02 登记名册（#466）时 personal-ai-os 的 `write_allowed: false`。
+
 ## 2026-12-02 · 项目名册精简：18 个减到 10 个（#475）
 
 - **在哪定的**：Claude 会话「项目名册｜精简清理」（local_d56795f2…，由全局规则深度优化的协调会话分出）；AI 逐个盘点后出清单并发改动确认，常浩 2026-12-02 回「都按推荐」。
