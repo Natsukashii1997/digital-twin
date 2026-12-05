@@ -348,6 +348,21 @@ class Auto(Fixture, unittest.TestCase):
         self.assertEqual(self.book()[0]["ready"]["by"], "会话")
         self.assertEqual(self.calls("lark.jsonl"), [])              # 不是例外：策略生效后不发卡片
 
+    def test_change_list_not_ok_waits_then_patrol_merges_once_fixed(self):
+        """改动清单核对不放行（agent-kit#210）：交出登记，不合；补好后合并官巡视再合，巡视补合同样过核对。"""
+        self.sign()
+        self.guard(1, "PR 正文没有脚本生成的改动清单。\n")
+        r = self.auto()
+        self.assertEqual(r.returncode, 2, r.stdout)
+        self.assertIn("在『核对改动清单』这一步PR 的改动清单不满足合并条件：PR 正文没有脚本生成的改动清单", r.stdout)
+        self.assertEqual((self.state(), self.book()), ("OPEN", []))
+        self.assertEqual(self.scan().stdout, "")
+        self.assertEqual((self.state(), self.book(), len(self.guarded())), ("OPEN", [], 2))
+        self.guard()
+        self.scan()
+        self.assertEqual((self.state(), self.events()), ("MERGED", ["intent", "merged"]))
+        self.assertEqual(len(self.guarded()), 1)
+
     def test_scan_without_handoff_does_not_merge(self):
         self.sign()
         self.scan()
@@ -1058,6 +1073,16 @@ class Auto(Fixture, unittest.TestCase):
         self.assertIn("已经开过撤回 PR", again.stdout)
         self.assertIn("撤回 PR 已经合并", again.stdout)
         self.assertEqual(len([c for c in self.calls() if c[:2] == ["pr", "revert"]]), 1)
+
+    def test_verified_revert_pr_needs_no_change_list(self):
+        """内容核对过、正好倒回一次按策略合并的撤回 PR 不要求改动清单（agent-kit#210）：核对就算不放行也照样合。"""
+        self.sign()
+        self.auto()
+        self.assertEqual(len(self.guarded()), 1)
+        self.guard(1, "PR 正文没有脚本生成的改动清单。\n")
+        r = self.cli(ACT, "revert", "app#5", "合错了")
+        self.assertIn("已按策略合并 app#105", r.stdout)
+        self.assertEqual(self.guarded(), [])
 
     def test_revert_pr_waits_for_owner_when_auto_off(self):
         self.set_auto(revert_auto_merge=False)

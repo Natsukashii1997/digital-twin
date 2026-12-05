@@ -1048,7 +1048,8 @@ class MergeRevertAsOwnerTests(unittest.TestCase):
         rules = {**MA.mo.load_rules(), "revert_required_checks": {REPO: list(required)} if required else {}}
         with mock.patch.object(MA, "gh_read", side_effect=lambda args, what: next(reads)), \
                 mock.patch.object(MA.mo, "load_rules", return_value=rules), \
-                mock.patch.object(MA, "run_owner_merge", side_effect=lambda card: merged.append(card) or {"returncode": merge_code, "why": "w"}):
+                mock.patch.object(MA, "run_owner_merge", side_effect=lambda card: merged.append(card) or {"returncode": merge_code, "why": "w"}), \
+                mock.patch.object(MA, "require_change_list", side_effect=AssertionError("撤销 PR 不核对改动清单（agent-kit#210）")):
             try:
                 return MA.merge_revert_as_owner(REPO, 70, self.HEAD), merged
             except MA.Stop as e:
