@@ -1390,6 +1390,19 @@ class Dispatch(Base):
         self.assertTrue(any("中台库不在" in g for g in gaps), gaps)
         self.assertTrue(any(g.startswith("新通道派单·dt-sandbox：PR 没查到") for g in gaps), gaps)
 
+    def test_empty_round_does_not_claim_the_hub_was_read(self):
+        """凭证库是空的那一轮没去读中台，不能记成「读到了」；下一轮来了单、中台库还没装，照「还没装」说，
+        不说「不在了（上一份账本里还读得到）」（Codex 审查 #485 第 1 条）。"""
+        self.grants.parent.mkdir(parents=True, exist_ok=True)
+        con = sqlite3.connect(self.grants)
+        con.executescript(grants_schema())
+        con.close()
+        first = self.scan()
+        self.assertIsNone(first["coverage"]["dispatch"]["hub"])
+        self.grant()
+        gaps = ol.gaps(self.scan(prev=first))
+        self.assertFalse(any("不在了" in g for g in gaps), gaps)
+
     def test_broken_grants_db_carries_last_ledger(self):
         self.grant()
         self.runs({"id": 7, "state": "claimed"})
