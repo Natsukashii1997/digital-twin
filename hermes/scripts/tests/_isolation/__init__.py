@@ -71,6 +71,9 @@ ROOT = Path(tempfile.mkdtemp(prefix="dt-test-iso-")).resolve()
 HOME = ROOT / "home"
 BIN = ROOT / "bin"
 BLOCKED_LOG = ROOT / "blocked.log"
+# 改动清单核对的替身（merge_act.require_change_list 调「node change-guard.mjs merge-check」，agent-kit#210）：一律放行。
+# 测合并的用例自己用 DT_NODE 换成会拦的替身（test_merge_act.Fixture.guard）
+CHANGE_GUARD_STUB = ROOT / "change-guard-node"
 _blocked = []
 
 
@@ -96,6 +99,7 @@ def isolated_env():
         "all_proxy": DEAD, "NO_PROXY": "127.0.0.1,localhost,::1", "no_proxy": "127.0.0.1,localhost,::1",
         "DT_TEST_ISOLATION": str(ROOT),
         "DT_NET_WAIT_SECONDS": "0",   # 定时任务入口的网络闸门（netwait，P9）默认不等不探；测等待的用例自己打开
+        "DT_NODE": str(CHANGE_GUARD_STUB),   # 合并执行器的改动清单核对（agent-kit#210）不跑本机真实的 agent-kit
     }
 
 
@@ -108,6 +112,11 @@ def _write_stubs():
                      f'echo "[测试隔离] 测试里不许调本机真实的 {name}（hermes/scripts/tests/_isolation）" >&2\n'
                      "exit 97\n", encoding="utf-8")
         p.chmod(0o755)
+
+
+def _write_change_guard_stub():
+    CHANGE_GUARD_STUB.write_text("#!/bin/sh\ncat > /dev/null\nexit 0\n", encoding="utf-8")
+    CHANGE_GUARD_STUB.chmod(0o755)
 
 
 def _write_gitconfig():
@@ -227,6 +236,7 @@ def _report_and_cleanup():
 
 _write_gitconfig()
 _write_stubs()
+_write_change_guard_stub()
 _apply()
 _install_network_guard()
 atexit.register(_report_and_cleanup)
