@@ -440,6 +440,6 @@ GitHub 分支保护是最后一道闸。
 | 引擎当前状态 / 已定 / 踩过的坑 | 引擎 `CURRENT.md`、`docs/DECIDED.md`、`docs/LESSONS.md` |
 | 为什么选它、七层分工、三份契约 | 数字分身 `docs/agent-autoloop-底座-方案.md` |
 | 账号隔离、门卫、信任域 | 数字分身 `docs/DT-ORC/adr/ADR-015-执行底座改用agent-autoloop.md` |
-| 每个 autoloop_* 脚本做什么 | 数字分身 `AGENTS.md`「结构」一节 |
+| 每个 autoloop_* 脚本做什么 | 数字分身 `docs/归档/执行底座-2026-12-06.md`（2026-12-06 从 AGENTS.md「结构」一节搬去，执行底座已冻结） |
 | 上线还差哪几步 | 数字分身 `CURRENT.md`、`docs/DT-ORC/migration/2026-11-27-上线照抄单.md` |
 | 引擎自有后能改掉的限制 | 数字分身 `docs/引擎自有后可解开的限制.md` |
