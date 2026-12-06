@@ -1488,6 +1488,15 @@ class Dispatch(Base):
         self.assertIn("中台库这次没读到", r["evidence"])
         self.assertTrue(any("中台只读窗口读不了" in g for g in ol.gaps(led)), ol.gaps(led))
 
+    def test_no_task_left_to_check_does_not_touch_the_window(self):
+        """镜像里只剩收掉一周以上的单：不去连中台只读窗口，也不报「读不了」（12-07 中台停用后的常态）。"""
+        self.mirror(status="done")                                               # 窗口令牌都没有：一连就报读不了
+        later = NOW + dt.timedelta(days=10)
+        first = self.scan(now=later)
+        led = self.scan(prev=first, now=later)
+        self.assertEqual(led["coverage"]["dispatch"]["old"], 1)
+        self.assertFalse(any("中台只读窗口" in g for g in ol.gaps(led)), ol.gaps(led))
+
     def test_broken_mirror_is_a_gap_not_silence(self):
         f = Path(os.environ["DT_GRANTS_STATUS"])
         f.parent.mkdir(parents=True, exist_ok=True)

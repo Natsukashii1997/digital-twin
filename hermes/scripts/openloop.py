@@ -773,8 +773,8 @@ def dispatch_source(projects, hub, rules, reviews=None, known=True, now=None, pr
              and (parse_ts(g["updated_at"]) or now) <= now - DISPATCH_OLD]   # 完了一周、上一份也没有的：不再查
     cover["old"] = len(stale)
     mine = [g for g in mine if g not in stale]
-    try:
-        runs = (window_runs if via == "mirror" else read_runs)([g["task_id"] for g in mine])
+    try:   # 没有要查的单就不连中台（12-07 中台停用后，镜像里只剩收掉一周以上的单）
+        runs = (window_runs if via == "mirror" else read_runs)([g["task_id"] for g in mine]) if mine else {}
     except Fail as e:
         runs, cover["hub"] = None, str(e)
     if runs is None and cover["hub"] == "ok":   # 装过又不在了按读坏了办，同凭证库
