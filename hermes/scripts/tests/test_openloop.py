@@ -1390,6 +1390,19 @@ class Dispatch(Base):
         self.assertTrue(any("中台库不在" in g for g in gaps), gaps)
         self.assertTrue(any(g.startswith("新通道派单·dt-sandbox：PR 没查到") for g in gaps), gaps)
 
+    def test_empty_round_does_not_claim_the_hub_was_read(self):
+        """凭证库是空的那一轮没去读中台，不能记成「读到了」；下一轮来了单、中台库还没装，照「还没装」说，
+        不说「不在了（上一份账本里还读得到）」（Codex 审查 #485 第 1 条）。"""
+        self.grants.parent.mkdir(parents=True, exist_ok=True)
+        con = sqlite3.connect(self.grants)
+        con.executescript(grants_schema())
+        con.close()
+        first = self.scan()
+        self.assertIsNone(first["coverage"]["dispatch"]["hub"])
+        self.grant()
+        gaps = ol.gaps(self.scan(prev=first))
+        self.assertFalse(any("不在了" in g for g in gaps), gaps)
+
     def test_broken_grants_db_carries_last_ledger(self):
         self.grant()
         self.runs({"id": 7, "state": "claimed"})
@@ -1487,6 +1500,15 @@ class Dispatch(Base):
         r = self.row(led)
         self.assertIn("中台库这次没读到", r["evidence"])
         self.assertTrue(any("中台只读窗口读不了" in g for g in ol.gaps(led)), ol.gaps(led))
+
+    def test_no_task_left_to_check_does_not_touch_the_window(self):
+        """镜像里只剩收掉一周以上的单：不去连中台只读窗口，也不报「读不了」（12-07 中台停用后的常态）。"""
+        self.mirror(status="done")                                               # 窗口令牌都没有：一连就报读不了
+        later = NOW + dt.timedelta(days=10)
+        first = self.scan(now=later)
+        led = self.scan(prev=first, now=later)
+        self.assertEqual(led["coverage"]["dispatch"]["old"], 1)
+        self.assertFalse(any("中台只读窗口" in g for g in ol.gaps(led)), ol.gaps(led))
 
     def test_broken_mirror_is_a_gap_not_silence(self):
         f = Path(os.environ["DT_GRANTS_STATUS"])
