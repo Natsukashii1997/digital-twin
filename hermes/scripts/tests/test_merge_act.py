@@ -58,6 +58,17 @@ def undo(merged, n):                                  # 真的撤回提交：以
         git("update-ref", "refs/pull/%s/head" % n, sha)
     return sha or "e" * 40
 args = sys.argv[1:]
+if args[:1] == ["api"] and any("/contents/" in a for a in args):   # GitHub 文件内容接口：从「GitHub」这个裸仓库读（#490 第 3 轮）；
+    # 读名册不是 PR 操作，不记进 calls.jsonl
+    if (root / "contents_fail").exists():
+        sys.stderr.write('Get "https://api.github.com/repos/x/contents": EOF\n'); sys.exit(1)
+    spec = next(a for a in args if "/contents/" in a)
+    path, _, ref = spec.split("/contents/", 1)[1].partition("?ref=")
+    r = subprocess.run(["git", "--git-dir", (root / "repo_git").read_text().strip(), "show", ref + ":" + path], capture_output=True)
+    if r.returncode:
+        sys.stderr.write("gh: Not Found (HTTP 404)\n"); sys.exit(1)
+    import base64
+    print(json.dumps({"encoding": "base64", "content": base64.b64encode(r.stdout).decode()})); sys.exit(0)
 with open(root / "calls.jsonl", "a", encoding="utf-8") as f:
     f.write(json.dumps(args, ensure_ascii=False) + "\n")
 def hang(name):
@@ -212,6 +223,7 @@ class Fixture:
         # origin 写成 GitHub 地址、实际指向裸仓库：执行器按名册目录的 git 远端认名册仓库（#490 第 2 轮审查）
         sh(self.main, "remote", "set-url", "origin", "https://github.com/o/app.git")
         sh(self.main, "config", f"url.{self.remote}.insteadOf", "https://github.com/o/app.git")
+        (self.fake / "repo_git").write_text(str(self.remote))                # 假 gh 的文件内容接口从这个裸仓库读：它就是「GitHub」
         sh(self.main, "config", "user.email", "t@t")
         sh(self.main, "config", "user.name", "t")
         (self.main / "check.py").write_text("import pathlib, sys\nsys.exit(1 if pathlib.Path('fail').exists() else 0)\n")

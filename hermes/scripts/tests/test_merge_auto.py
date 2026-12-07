@@ -358,39 +358,44 @@ class Auto(Fixture, unittest.TestCase):
         self.assertEqual(self.merges_called(), [])
 
     def test_roster_pr_that_widens_coverage_needs_owner(self):
-        """#489 审查 P1-01：名册是覆盖范围的来源。让覆盖变大的名册 PR（新增活跃项目、冻结转活跃）不按策略合并，交常浩回「合并」；
-        不影响覆盖或缩小覆盖的名册 PR 照常按策略合并。"""
+        """#489 审查 P1-01，#490 第 3 轮：名册是覆盖范围和执行配置的来源。让覆盖变大（新增活跃项目、冻结转活跃）、改覆盖中项目的
+        path 或 main 的名册 PR 不按策略合并，交常浩回「合并」；只改说明、缩小覆盖的照常按策略合并。都从 auto 入口走。"""
         self.sign()
-        base = json.loads(self.roster.read_text())
-        grow = {"projects": base["projects"] + [
-            {"id": "fresh", "path": str(self.main), "main": "main", "category": "活跃", "github": "o/fresh"}]}
-        thaw = {"projects": base["projects"] + [
-            {"id": "old", "path": str(self.main), "main": "main", "category": "冻结", "github": "o/old"}]}
+        thaw = json.loads(self.roster.read_text())
+        thaw["projects"].append({"id": "old", "path": str(self.main), "main": "main", "category": "冻结", "github": "o/old"})
         self.set_roster(thaw)
-        self.base = sh(self.main, "rev-parse", "HEAD")
-        woken = json.loads(json.dumps(thaw))
-        woken["projects"][-1]["category"] = "活跃"
-        same = json.loads(json.dumps(thaw))
-        same["projects"][0]["notes"] = "只改说明"
-        shrink = {"projects": [p for p in thaw["projects"] if p["id"] != "other"]}
-        for number, data, grown in ((7, grow, "o/fresh"), (8, woken, "o/old"), (9, same, ""), (10, shrink, "")):
+
+        def change(fn):
+            data = json.loads(self.roster.read_text())
+            fn(data["projects"])
+            return data
+        cases = [(7, lambda ps: ps.append({"id": "fresh", "path": str(self.main), "main": "main", "category": "活跃", "github": "o/fresh"}),
+                  "合并执行器会多覆盖 o/fresh：新项目准入要常浩确认"),
+                 (8, lambda ps: ps[-1].update(category="活跃"), "合并执行器会多覆盖 o/old"),
+                 (9, lambda ps: ps[0].update(main="dev"), "改了覆盖中项目 app 的执行配置"),
+                 (10, lambda ps: ps[0].update(path=str(self.tmp / "elsewhere")), "改了覆盖中项目 app 的执行配置"),
+                 (11, lambda ps: ps[0].update(notes="只改说明"), ""),
+                 (12, lambda ps: ps.remove(next(p for p in ps if p["id"] == "other")), "")]
+        for number, fn, why in cases:
             with self.subTest(pr=number):
-                head = self.pr_commit(number, {"projects.json": json.dumps(data)})
+                base = sh(self.main, "rev-parse", "HEAD")
+                head = self.pr_commit(number, {"projects.json": json.dumps(change(fn))})
                 prs = json.loads((self.fake / "prs.json").read_text())
-                prs["o/app"][str(number)] = self.pr(number, head, ["projects.json"], baseRefOid=self.base)
+                prs["o/app"][str(number)] = self.pr(number, head, ["projects.json"], baseRefOid=base)
                 self.set_prs(prs)
                 r = self.auto(f"app#{number}")
-                if grown:
+                if why:
                     self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
-                    self.assertIn(f"合并执行器会多覆盖 {grown}：新项目准入要常浩确认", r.stdout)
+                    self.assertIn(why, r.stdout)
                     self.assertIn("由开 PR 的会话请常浩回「合并」", r.stdout)
                 else:
                     self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
                     sh(self.main, "pull", "-q", "--ff-only")                    # 合进去的名册改动拉回本机，名册才又可信
-        self.assertEqual(len(self.merges_called()), 2)                          # 只合了 9、10
+        self.assertEqual(len(self.merges_called()), 2)                          # 只合了 11、12
 
     def test_roster_changed_on_github_is_fetched_first(self):
-        """#490 第 2 轮审查 P1-01：GitHub 上已经把项目冻结了、本机还是旧名册时，不能按旧名册继续合；取不到 GitHub 就停。"""
+        """#490 第 2、3 轮审查 P1-01：GitHub 上已经把项目冻结了、本机还是旧名册时，不能按旧名册继续合；本机 git 的取远端配置
+        （remote.origin.fetch 空着、只取别的分支）、地址改写到别的镜像都改变不了比对的对象；GitHub 读不到就停。"""
         self.sign()
         peer = self.tmp / "peer"
         subprocess.run(["git", "clone", "-q", str(self.remote), str(peer)], check=True, capture_output=True)
@@ -401,17 +406,56 @@ class Auto(Fixture, unittest.TestCase):
         (peer / "projects.json").write_text(json.dumps(roster))
         sh(peer, "commit", "-qam", "冻结 app")
         sh(peer, "push", "-q", "origin", "main")
-        r = self.auto()
-        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
-        self.assertIn("本机项目名册和 GitHub 上最新的不一致", r.stdout)
+        for fetch in (None, "", "+refs/heads/other:refs/remotes/origin/other"):
+            with self.subTest(fetch=fetch):
+                subprocess.run(["git", "-C", str(self.main), "config", "--unset-all", "remote.origin.fetch"], capture_output=True)
+                if fetch is not None:
+                    sh(self.main, "config", "remote.origin.fetch", fetch)
+                r = self.auto()
+                self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+                self.assertIn("本机项目名册和 GitHub 上最新的不一致", r.stdout)
+        sh(self.main, "config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*")
         sh(self.main, "pull", "-q", "--ff-only")                                # 拉齐以后按新名册：app 已冻结，不覆盖
         self.assertIn("名册（projects.json）里没有这个活跃项目", self.auto().stdout)
-        sh(self.main, "config", "--unset", f"url.{self.remote}.insteadOf")      # GitHub 连不上：换成一个不存在的地址
-        sh(self.main, "config", f"url.{self.tmp / 'gone.git'}.insteadOf", "https://github.com/o/app.git")
+        (self.fake / "contents_fail").write_text("")
         r = self.auto()
         self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
         self.assertIn("取不到 GitHub 上最新的项目名册", r.stdout)
         self.assertEqual(self.merges_called(), [])
+
+    def test_rewritten_remote_cannot_vouch_for_roster(self):
+        """#490 第 3 轮审查：本机把 GitHub 地址改写到别的镜像、从镜像拉来一份放宽的名册，也不算可信：比对的是 GitHub 接口上的。"""
+        self.sign()
+        mirror = self.tmp / "mirror.git"
+        subprocess.run(["git", "clone", "-q", "--bare", str(self.remote), str(mirror)], check=True, capture_output=True)
+        sh(self.main, "config", "--unset", f"url.{self.remote}.insteadOf")
+        sh(self.main, "config", f"url.{mirror}.insteadOf", "https://github.com/o/app.git")
+        roster = json.loads(self.roster.read_text())
+        roster["projects"].append({"id": "fresh", "path": str(self.main), "main": "main", "category": "活跃", "github": "o/fresh"})
+        self.set_roster(roster)                                                 # 提交并推到镜像，本机和镜像一致
+        prs = json.loads((self.fake / "prs.json").read_text())
+        prs["o/fresh"] = {"7": self.pr(7, self.head, ["docs/a.md"])}
+        self.set_prs(prs)
+        r = self.auto("fresh#7")
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertIn("本机项目名册和 GitHub 上最新的不一致", r.stdout)
+        self.assertEqual(self.merges_called(), [])
+
+    def test_github_remote_parsed_strictly(self):
+        """#490 第 3 轮审查：名册仓库地址只认主机名正好是 github.com 的三种写法。"""
+        import merge_officer as mo
+        for url in ("https://github.com/o/app.git", "https://github.com/o/app", "git@github.com:o/app.git", "ssh://git@github.com/o/app.git",
+                    "https://user@github.com/o/app.git", "https://user:token@github.com/o/app.git"):
+            with self.subTest(url=url):
+                self.assertEqual(mo.github_repo(url), "o/app")
+        for url in ("https://notgithub.com/o/app.git", "https://evilgithub.com/o/app.git", "https://github.com.evil.test/o/app.git",
+                    "http://github.com/o/app.git", "https://github.com:8443/o/app.git", "https://github.com/o/app/extra.git",
+                    "git@evilgithub.com:o/app.git", "file:///github.com/o/app.git", "/tmp/github.com/o/app.git", "https://github.com/o/app.git?x=1", ""):
+            with self.subTest(url=url):
+                self.assertEqual(mo.github_repo(url), "")
+        sh(self.main, "config", "--add", "remote.origin.url", "https://github.com/o/other.git")   # origin 有两个地址：认不出
+        with unittest.mock.patch.object(mo, "ROSTER", self.roster):
+            self.assertIn("认不出项目名册所在的 GitHub 仓库", mo.roster_source()[2])
 
     def test_roster_repo_known_from_git_remote_only(self):
         """#490 第 2 轮审查 P1-01：名册所在仓库按名册目录的 git 远端认，名册内容（如 path 字段）改成什么都不影响；认不出就不合。"""

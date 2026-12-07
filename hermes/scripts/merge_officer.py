@@ -33,6 +33,7 @@ DT_MERGE_DIR 策略记录和合并账本目录（merge_policy.py）；DT_GH 换 
 DT_NO_CARDS 只判定和记录，不发卡片、不按策略合并（自测用）。
 """
 import argparse
+import base64
 import csv
 import datetime as dt
 import json
@@ -41,6 +42,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import urllib.parse
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
@@ -328,44 +330,99 @@ def _git_out(d, *args, timeout=30):
     return r.stdout if r.returncode == 0 else None
 
 
+def github_repo(url):
+    """严格解析 GitHub 仓库地址，返回 owner/repo，认不出返回空串（#490 第 3 轮审查）：主机名必须正好是 github.com；
+    只认 https://[用户[:令牌]@]github.com/o/r[.git]、ssh://git@github.com/o/r[.git]、git@github.com:o/r[.git] 三种，带端口、
+    多一层路径、notgithub.com 这类都不认。"""
+    url, name = (url or "").strip(), r"[\w.-]+"
+    m = re.fullmatch(rf"git@github\.com:({name})/({name})", url)
+    if m:
+        owner, repo = m[1], m[2]
+    else:
+        try:
+            u = urllib.parse.urlsplit(url)
+            port = u.port
+        except ValueError:
+            return ""
+        parts = u.path.strip("/").split("/")
+        if u.scheme not in ("https", "ssh") or u.hostname != "github.com" or port is not None or u.query or u.fragment \
+                or len(parts) != 2 or not all(re.fullmatch(name, x) for x in parts):
+            return ""
+        owner, repo = parts
+    repo = repo[:-4] if repo.endswith(".git") else repo
+    return f"{owner}/{repo}" if owner and repo and repo not in (".", "..") else ""
+
+
 def roster_source():
-    """（名册所在仓库的完整名, 名册在仓库里的相对路径, 认不出的原因）。按名册目录的 git 远端认（#490 第 2 轮审查 P1-01），
-    不读名册里能被 PR 改掉的字段；认不出就是认不出，调用方一律按不可信办。"""
+    """（名册所在仓库的完整名, 名册在仓库里的相对路径, 认不出的原因）。按名册目录的 git 远端认（#490 第 2、3 轮审查 P1-01），
+    不读名册里能被 PR 改掉的字段；origin 有几个地址、不是 github.com 上的仓库都按认不出办，调用方一律按不可信停。"""
     d = str(ROSTER.parent)
     try:
-        url, prefix = _git_out(d, "config", "--get", "remote.origin.url"), _git_out(d, "rev-parse", "--show-prefix")
+        urls, prefix = _git_out(d, "config", "--get-all", "remote.origin.url"), _git_out(d, "rev-parse", "--show-prefix")
     except (OSError, subprocess.SubprocessError) as e:
         return "", "", f"读不了项目名册所在的仓库（{type(e).__name__}）"
-    m = re.search(r"github\.com[:/]([\w.-]+)/([\w.-]+?)(?:\.git)?/?$", (url or "").strip())
-    if not m or prefix is None:
-        return "", "", "认不出项目名册所在的 GitHub 仓库（名册目录的 origin 不是 GitHub 仓库）"
-    return f"{m[1]}/{m[2]}", prefix.strip() + ROSTER.name, ""
+    urls = (urls or "").split()
+    repo = github_repo(urls[0]) if len(urls) == 1 else ""
+    if not repo or prefix is None:
+        return "", "", "认不出项目名册所在的 GitHub 仓库（名册目录的 origin 不是唯一一个 github.com 上的仓库地址）"
+    return repo, prefix.strip() + ROSTER.name, ""
+
+
+def roster_on_github(repo, rel, ref):
+    """从 GitHub 接口读名册在 ref（分支名或提交号）上的原文（#490 第 3 轮审查 P1-01）。走 gh api，不经本机 git 的 fetch 配置、
+    地址改写和远端跟踪分支，读到的就是 GitHub 上那个仓库那一版的内容。读不到抛 GhError。"""
+    got = gh_json(["api", "--hostname", "github.com", f"repos/{repo}/contents/{rel}?ref={ref}"], f"读 GitHub 上的项目名册（{ref}）")
+    if not isinstance(got, dict) or got.get("encoding") != "base64" or not isinstance(got.get("content"), str):
+        raise GhError("读 GitHub 上的项目名册：返回的不是文件内容")
+    try:
+        return base64.b64decode(got["content"]).decode("utf-8")
+    except (ValueError, UnicodeDecodeError):
+        raise GhError("读 GitHub 上的项目名册：内容解不开")
 
 
 def trusted_roster():
-    """（项目列表, 不可信的原因）。覆盖范围只认 GitHub 上最新的已提交名册（#489 审查 P1-01，第 2 轮）：每次先 fetch 名册仓库的
-    main，取不到就不可信；本机名册和刚取到的 origin/main 逐字节一致才用。本机没提交、没推送、没拉齐，或远端已经冻结、
-    删掉某个项目而本机还是旧的，都不按它覆盖。"""
+    """（项目列表, 不可信的原因）。覆盖范围只认 GitHub 上 main 最新的名册（#489 审查 P1-01，第 2、3 轮）：每次从 GitHub 接口读，
+    读不到就不可信；本机名册和读到的逐字节一致才用。本机没提交、没推送、没拉齐，或 GitHub 上已经冻结、删掉某个项目而
+    本机还是旧的，都不按它覆盖。"""
     repo, rel, why = roster_source()
     if why:
         return [], why
-    d = str(ROSTER.parent)
     try:
         local = ROSTER.read_text(encoding="utf-8")
-        fetched = _git_out(d, "fetch", "-q", "origin", "main", timeout=120)
-        got = fetched is not None and _git_out(d, "show", f"origin/main:{rel}")
-    except (OSError, subprocess.SubprocessError) as e:
-        return [], f"读不了项目名册（{type(e).__name__}）"
-    if fetched is None:
-        return [], f"取不到 GitHub 上最新的项目名册（{repo} fetch 失败），先不按名册合并"
-    if got is None or got is False:
-        return [], "项目名册读不到 origin/main 上的已提交版本"
-    if got != local:
+        latest = roster_on_github(repo, rel, "main")
+    except OSError as e:
+        return [], f"读不了本机的项目名册（{type(e).__name__}）"
+    except GhError as e:
+        return [], f"取不到 GitHub 上最新的项目名册（{str(e).split('：', 1)[-1]}），先不按名册合并"
+    if latest != local:
         return [], "本机项目名册和 GitHub 上最新的不一致（有没提交、没推送或没拉齐的改动），先拉齐名册"
     try:
         return json.loads(local)["projects"], ""
     except (ValueError, KeyError, TypeError):
         return [], "项目名册不是合法的 JSON"
+
+
+EXEC_FIELDS = ("github", "category", "path", "main")   # 合并执行器从名册读的字段（覆盖判断、本机目录、目标分支）；执行器新读一个字段要加进来
+
+
+def roster_changes(rules, before, after):
+    """名册改动里要常浩确认的（#489 审查 P1-01，#490 第 3 轮）：让覆盖变大（新增活跃项目、冻结转活跃、改仓库），或改了
+    覆盖中项目的执行配置（EXEC_FIELDS 里的 path、main 等）。缩小覆盖、只改说明的不算。返回理由列表。"""
+    out = []
+    grown = sorted(set(covered_in(rules, after)) - set(covered_in(rules, before)))
+    if grown:
+        out.append(f"合并执行器会多覆盖 {'、'.join(grown)}：新项目准入要常浩确认")
+    cov = {r.lower() for r in covered_in(rules, before) + covered_in(rules, after)}
+    old = {p.get("id") or p.get("github"): p for p in before}
+    moved = []
+    for p in after:
+        q = old.get(p.get("id") or p.get("github"))
+        in_cov = q is not None and ((q.get("github") or "").lower() in cov or (p.get("github") or "").lower() in cov)
+        if in_cov and any(p.get(k) != q.get(k) for k in EXEC_FIELDS):
+            moved.append(str(p.get("id") or p.get("github")))
+    if moved:
+        out.append(f"改了覆盖中项目 {'、'.join(moved)} 的执行配置（{'、'.join(EXEC_FIELDS)}）：要常浩确认")
+    return out
 
 
 def resolve_repo(projects, ref):
