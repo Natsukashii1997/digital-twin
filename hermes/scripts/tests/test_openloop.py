@@ -1390,6 +1390,19 @@ class Dispatch(Base):
         self.assertTrue(any("中台库不在" in g for g in gaps), gaps)
         self.assertTrue(any(g.startswith("新通道派单·dt-sandbox：PR 没查到") for g in gaps), gaps)
 
+    def test_empty_round_does_not_claim_the_hub_was_read(self):
+        """凭证库是空的那一轮没去读中台，不能记成「读到了」；下一轮来了单、中台库还没装，照「还没装」说，
+        不说「不在了（上一份账本里还读得到）」（Codex 审查 #485 第 1 条）。"""
+        self.grants.parent.mkdir(parents=True, exist_ok=True)
+        con = sqlite3.connect(self.grants)
+        con.executescript(grants_schema())
+        con.close()
+        first = self.scan()
+        self.assertIsNone(first["coverage"]["dispatch"]["hub"])
+        self.grant()
+        gaps = ol.gaps(self.scan(prev=first))
+        self.assertFalse(any("不在了" in g for g in gaps), gaps)
+
     def test_broken_grants_db_carries_last_ledger(self):
         self.grant()
         self.runs({"id": 7, "state": "claimed"})
@@ -1487,6 +1500,15 @@ class Dispatch(Base):
         r = self.row(led)
         self.assertIn("中台库这次没读到", r["evidence"])
         self.assertTrue(any("中台只读窗口读不了" in g for g in ol.gaps(led)), ol.gaps(led))
+
+    def test_no_task_left_to_check_does_not_touch_the_window(self):
+        """镜像里只剩收掉一周以上的单：不去连中台只读窗口，也不报「读不了」（12-07 中台停用后的常态）。"""
+        self.mirror(status="done")                                               # 窗口令牌都没有：一连就报读不了
+        later = NOW + dt.timedelta(days=10)
+        first = self.scan(now=later)
+        led = self.scan(prev=first, now=later)
+        self.assertEqual(led["coverage"]["dispatch"]["old"], 1)
+        self.assertFalse(any("中台只读窗口" in g for g in ol.gaps(led)), ol.gaps(led))
 
     def test_broken_mirror_is_a_gap_not_silence(self):
         f = Path(os.environ["DT_GRANTS_STATUS"])
@@ -1705,6 +1727,264 @@ class Dispatch(Base):
         led = self.scan(prev=prev)
         self.assertTrue(self.row(led)["carried"])
         self.assertTrue(any("中台库不在了" in g for g in ol.gaps(led)), ol.gaps(led))
+
+
+class Disposition(Base):
+    """处置记录入口（#361 前置，台账 D-13）：dispose 只追加 dispositions.jsonl，下次扫描每行多一个 disposition，来源算的字段不动。"""
+
+    LATER = NOW + dt.timedelta(minutes=5)
+    FIELDS = {"fact": "PR 等送审，还没人看", "owner": "猛鬼兽", "next": "猛鬼兽 18:00 再查一次有没有人接",
+              "check_at": "2026-11-20T18:00", "done_when": "PR 合并或关掉", "by": "猛鬼兽"}
+
+    def setUp(self):
+        super().setUp()
+        self.roster(self.project("dt", CURRENT))
+        self.prs = [pr(1, "没人审的", checks=[run("test")]), pr(2, "红的", checks=[run("test", "FAILURE")]),
+                    pr(218, "授权门", checks=[run("test")])]
+        self.numbers = {"o/dt": {253: {"__typename": "PullRequest", "state": "MERGED", "mergedAt": "2026-11-20T03:00:00Z"}}}
+
+    def scan(self, prs=None, now=NOW, down=()):
+        hub = Hub(prs={"o/dt": self.prs if prs is None else prs}, numbers=self.numbers, down=down)
+        with mock.patch.object(ol.merge_officer, "load_rules", return_value=RULES):
+            return ol.scan(now=now, fetch=False, hub=hub, folder=self.out)
+
+    def dispose(self, id_, now=None, **kw):
+        return ol.dispose(id_, {**self.FIELDS, **kw}, now=now or self.LATER, folder=self.out)
+
+    def lines(self):
+        return [json.loads(l) for l in (self.out / "dispositions.jsonl").read_text(encoding="utf-8").splitlines()]
+
+    @staticmethod
+    def rows(led):
+        return {r["id"]: r for r in led["rows"]}
+
+    def test_record_then_next_scan_attaches_without_touching_source_fields(self):
+        before = self.scan()
+        ledger_bytes = (self.out / "ledger.json").read_bytes()
+        rec = self.dispose("pr:dt#1", blocked="没人送审", ref="om_fixture_0001", note="常浩说「先等等」")
+        self.assertEqual((self.out / "ledger.json").read_bytes(), ledger_bytes)          # dispose 不碰账本本身
+        self.assertEqual(self.lines(), [rec])
+        self.assertEqual((rec["id"], rec["kind"], rec["check_at"], rec["at"], rec["ledger_at"]),
+                         ("pr:dt#1", "row", "2026-11-20T18:00:00+08:00", "2026-11-20T16:05:00+08:00", "2026-11-20T16:00:00+08:00"))
+        after = self.scan(now=NOW)                    # 同一时刻再扫：只多了 disposition
+        for i, r in self.rows(after).items():
+            old = {k: v for k, v in self.rows(before)[i].items() if k not in ("disposition", "disposition_due")}
+            self.assertEqual({k: v for k, v in r.items() if k not in ("disposition", "disposition_due")}, old, i)
+            self.assertFalse(r["disposition_due"], i)                                   # 复查时间没到
+        row = self.rows(after)["pr:dt#1"]
+        self.assertEqual(row["disposition"], rec)
+        self.assertNotEqual(row["next"], rec["next"])                                   # 来源的下一步照旧
+        self.assertIsNone(self.rows(after)["pr:dt#2"]["disposition"])
+        self.assertEqual(after["coverage"]["dispositions"], {"rows": 1, "orphan": 0, "bad": 0})
+        text = ol.render(after, now=NOW)
+        self.assertIn("处置：11-20 16:05 猛鬼兽 记｜事实：PR 等送审，还没人看｜卡在：没人送审｜谁：猛鬼兽｜"
+                      "下一步：猛鬼兽 18:00 再查一次有没有人接｜下次看：11-20 18:00｜怎样算完：PR 合并或关掉｜出处：om_fixture_0001｜备注：常浩说「先等等」", text)
+        self.assertEqual(text.count("处置："), 1)
+
+    def test_disposition_due_counts_as_stalled(self):
+        """常浩 12-01 定（规格第 6 节）：处置写的复查时间到了、记完以后没有新证据，也算「停了」；没到的、证据变了的不算。"""
+        self.scan()
+        rec = self.dispose("pr:dt#1", check_at="2026-11-20T18:00")
+        src = {i: r["stalled"] for i, r in self.rows(self.scan(now=NOW)).items()}
+        self.assertFalse(src["pr:dt#1"])                                               # 来源自己这时还没到点
+        early = self.rows(self.scan(now=dt.datetime(2026, 11, 20, 17, 59, tzinfo=ol.TZ)))["pr:dt#1"]
+        self.assertEqual((early["disposition_due"], early["stalled"]), (False, False))    # 处置的时间没到：不算
+        late_now = dt.datetime(2026, 11, 20, 18, 0, tzinfo=ol.TZ)
+        led = self.scan(now=late_now)
+        row = self.rows(led)["pr:dt#1"]
+        self.assertTrue(row["disposition_due"])
+        self.assertTrue(row["stalled"])
+        self.assertEqual(row["disposition"], rec)
+        self.assertEqual(led["counts"]["停了"], sum(1 for r in led["rows"] if r["stalled"]))
+        self.assertIn("⚠ 停了｜pr:dt#1", ol.render(led, now=late_now))
+        self.assertIn("处置写的复查时间到了，记完以后没有新动静", ol.render(led, now=late_now))
+        # 记完以后 PR 又推了新提交（证据变了）：处置这条不算停了
+        moved = [pr(1, "没人审的", checks=[run("test")], pushed="2026-11-20T09:30:00Z")] + self.prs[1:]   # 北京时间 17:30
+        row = self.rows(self.scan(prs=moved, now=late_now))["pr:dt#1"]
+        self.assertFalse(row["disposition_due"])
+        self.assertTrue(ol.disposition_due({"evidence_at": None}, rec, late_now))       # 证据时间取不到：按没变算，宁可多报
+
+    def test_latest_wins_and_merged_part_ids_count(self):
+        self.scan()
+        row = self.rows(self.scan())["pr:dt#218"]
+        part = next(x["id"] for x in row["parts"] if x["id"] != row["id"])             # 并进来的主线项
+        self.assertTrue(part.startswith("mainline:"), part)
+        self.dispose("pr:dt#218", fact="第一条")
+        self.dispose(part, now=self.LATER + dt.timedelta(minutes=1), fact="第二条（记在主线项上）")
+        led = self.scan(now=NOW)
+        self.assertEqual(self.rows(led)["pr:dt#218"]["disposition"]["fact"], "第二条（记在主线项上）")
+
+    def test_refusals_write_nothing(self):
+        with self.assertRaisesRegex(ol.Fail, "还没有账本"):
+            self.dispose("pr:dt#1")
+        self.scan()
+        cases = (({"id_": "pr:dt#999"}, "账本里没有 pr:dt#999"), ({"fact": "  "}, "处置缺当前事实"), ({"owner": ""}, "处置缺负责人"),
+                 ({"next": ""}, "处置缺下一步"), ({"done_when": ""}, "处置缺怎样算完"), ({"by": ""}, "处置缺谁记的"),
+                 ({"check_at": "明天上午"}, "读不懂"), ({"check_at": "2026-11-20T16:05"}, "不晚于现在"),
+                 ({"check_at": "2026-11-20T09:00"}, "不晚于现在"), ({"fact": "长" * 201}, "当前事实超过 200 字"),
+                 ({"note": "长" * 201}, "备注超过 200 字"))
+        for kw, why in cases:
+            with self.subTest(why=why), self.assertRaisesRegex(ol.Fail, why):
+                kw = dict(kw)
+                self.dispose(kw.pop("id_", "pr:dt#1"), **kw)
+        self.assertFalse((self.out / "dispositions.jsonl").exists())
+        with self.assertRaisesRegex(ol.Fail, "账本里没有"):
+            self.dispose("pr:dt#1".replace("1", "3"))
+
+    def test_mismatch_can_be_disposed_but_never_as_done(self):
+        led = self.scan()
+        (m,) = led["mismatches"]
+        rec = self.dispose(m["id"], fact="PR #253 已合并，CURRENT 那节标题还写着待合并", next="交给事实核对：改 CURRENT 那节标题",
+                           done_when="CURRENT 不再写待合并")
+        self.assertEqual(rec["kind"], "mismatch")
+        fc = "交给事实核对：改 CURRENT 那节标题"
+        for key in ("fact", "next", "done_when", "blocked"):
+            for word in ("已完成", "办完了", "已解决", "已经办结"):
+                with self.subTest(key=key, word=word), self.assertRaisesRegex(ol.Fail, "不能写成已完成"):
+                    kw = {"next": fc, key: (fc + "，这件事" if key == "next" else "这件事") + word}
+                    self.dispose(m["id"], **kw)
+        # 第 2 轮 P2-03：下一步必须写明交给事实核对，不只靠关键词（「直接删掉那条」不含完成字样也拦）
+        for nxt in ("直接删除 CURRENT 里的这条记录", "直接关闭这件事", "猛鬼兽明天再看",
+                    # 第 2 轮：只「含」事实核对几个字的也不算（否定、先做别的再通知、空着冒号）
+                    "不要交给事实核对，直接删除 CURRENT 里的这条记录", "事实核对不需要做，直接关闭", "先删除记录，再通知事实核对",
+                    "交给事实核对：", "交给事实核对"):
+            with self.subTest(next=nxt), self.assertRaisesRegex(ol.Fail, "下一步要写明「交给事实核对"):
+                self.dispose(m["id"], next=nxt)
+        self.assertEqual(len(self.lines()), 1)
+        # 备注、出处不查：引常浩的原话「别写成已完成」不算宣称办完了
+        quoted = self.dispose(m["id"], fact=rec["fact"], done_when=rec["done_when"], next=fc, note="常浩说「不要把这件事写成已完成，先交给事实核对」", ref="om_已完成_1",
+                              now=self.LATER + dt.timedelta(seconds=1))
+        self.assertEqual(len(self.lines()), 2)
+        rec = quoted
+        self.dispose("pr:dt#1", next="已完成也不拦：只有对不上的那一类不许")                 # 普通行不查这条
+        after = self.scan(now=NOW)
+        self.assertEqual(after["mismatches"][0]["disposition"], rec)
+        self.assertIn("处置：11-20 16:05 猛鬼兽 记｜事实：PR #253 已合并", ol.render(after, now=NOW))
+
+    def test_row_gone_keeps_file_and_carried_row_keeps_disposition(self):
+        self.scan()
+        self.dispose("pr:dt#2")
+        one = self.dispose("pr:dt#1")
+        led = self.scan(prs=[self.prs[0], self.prs[2]], now=NOW + dt.timedelta(hours=1))    # #2 关了
+        self.assertNotIn("pr:dt#2", self.rows(led))
+        self.assertEqual(led["coverage"]["dispositions"], {"rows": 1, "orphan": 1, "bad": 0})
+        self.assertEqual(len(self.lines()), 2)                                          # 文件里照样留着
+        down = self.scan(prs=[], down={"o/dt"}, now=NOW + dt.timedelta(hours=2))         # GitHub 取不到：沿用上一份
+        row = self.rows(down)["pr:dt#1"]
+        self.assertTrue(row["carried"])
+        self.assertEqual(row["disposition"], one)
+
+    def test_new_evidence_on_a_merged_part_is_not_stalled(self):
+        """#409 第 2 轮 P1-01：一行由几个来源并成（PR 主导），记完处置以后只有并进来的会话 / 主线项有了新动静，
+        到复查时间也不算停了——比的是这一行所有来源里最新的证据，不只是主导来源的。"""
+        rec = {"at": "2026-11-20T16:05:00+08:00", "check_at": "2026-11-20T18:00:00+08:00"}
+        late = dt.datetime(2026, 11, 20, 18, 0, tzinfo=ol.TZ)
+        old, new = "2026-11-20T15:00:00+08:00", "2026-11-20T17:00:00+08:00"
+        row = {"evidence_at": old, "parts": [{"id": "pr:dt#218", "evidence_at": old}, {"id": "mainline:dt:x", "evidence_at": new}]}
+        self.assertFalse(ol.disposition_due(row, rec, late))
+        row["parts"][1]["evidence_at"] = old                                           # 都没动：算停了
+        self.assertTrue(ol.disposition_due(row, rec, late))
+        row["parts"][1]["evidence_at"] = None                                          # 有一个取不到：按别的里最新的算
+        self.assertTrue(ol.disposition_due(row, rec, late))
+        # 走一遍 attach：PR 主导、主线项在记完以后才有新证据
+        led = {"rows": [{"id": "pr:dt#218", "state": "等你", "stalled": False, "check_at": None, "evidence_at": old,
+                         "parts": [{"id": "pr:dt#218", "evidence_at": old}, {"id": "mainline:dt:x", "evidence_at": new}]}],
+               "mismatches": [], "counts": {"停了": 0}}
+        self.out.mkdir(parents=True, exist_ok=True)
+        full = {**{k: "x" for k, _ in ol.DISPOSE_NEED}, **{k: "" for k, _ in ol.DISPOSE_MORE}, "id": "pr:dt#218", "kind": "row", **rec}
+        (self.out / "dispositions.jsonl").write_text(json.dumps(full, ensure_ascii=False) + "\n", encoding="utf-8")
+        ol.attach(led, self.out, late)
+        self.assertEqual((led["rows"][0]["disposition_due"], led["rows"][0]["stalled"], led["counts"]["停了"]), (False, False, 0))
+
+    def test_half_written_tail_does_not_swallow_the_next_record(self):
+        """#409 第 2 轮 P2-01：上一次写到一半断了（末尾没有换行），下一条 dispose 先补换行，自己完整落成一行。"""
+        self.scan()
+        first = self.dispose("pr:dt#1", fact="第一条")
+        with open(self.out / "dispositions.jsonl", "a", encoding="utf-8") as f:
+            f.write('{"at": "2026-11-20T16:06:00+08:00", "id": "pr:dt#1", "fa')           # 断在半行、没有换行
+        second = self.dispose("pr:dt#1", fact="第二条", now=self.LATER + dt.timedelta(minutes=2))
+        led = self.scan(now=NOW)
+        self.assertEqual(self.rows(led)["pr:dt#1"]["disposition"], second)
+        self.assertEqual(led["coverage"]["dispositions"]["bad"], 1)
+        self.assertNotEqual(first, second)
+        self.assertTrue((self.out / "dispositions.jsonl").read_bytes().endswith(b"\n"))
+
+    def test_incomplete_record_is_bad_and_does_not_override(self):
+        """#409 第 2 轮 P2-02：JSON 读得懂但缺项、类型不对、超长的，算坏行，不能盖掉之前那条完整的。"""
+        self.scan()
+        good = self.dispose("pr:dt#1")
+        later = "2026-11-20T17:00:00+08:00"
+        bad = [{"id": "pr:dt#1", "at": later},
+               {**good, "at": later, "kind": "别的"},
+               {**good, "at": later, "check_at": "明天"},
+               {**good, "at": later, "owner": ""},
+               {**good, "at": later, "fact": 3},
+               {**good, "at": later, "note": "长" * 201},
+               {k: v for k, v in {**good, "at": later}.items() if k != "blocked"},
+               {**good, "at": later, "check_at": "2026-11-20T15:00:00+08:00"},              # 第 2 轮 P2-05：复查时间早于记录时间
+               {**good, "at": later, "check_at": later},                                    # 等于也不行
+               {**good, "at": later, "owner": "   "}]                                      # 必填只有空格
+        with open(self.out / "dispositions.jsonl", "a", encoding="utf-8") as f:
+            for b in bad:
+                f.write(json.dumps(b, ensure_ascii=False) + "\n")
+        led = self.scan(now=NOW)
+        self.assertEqual(self.rows(led)["pr:dt#1"]["disposition"], good)
+        self.assertEqual(led["coverage"]["dispositions"]["bad"], len(bad))
+
+    def test_bad_lines_are_skipped_and_reported(self):
+        self.scan()
+        good = self.dispose("pr:dt#1")
+        with open(self.out / "dispositions.jsonl", "a", encoding="utf-8") as f:
+            f.write('{"id": "pr:dt#1", "at": "不是时间"}\n[1, 2]\n{"写到一半\n')
+        led = self.scan(now=NOW)
+        self.assertEqual(self.rows(led)["pr:dt#1"]["disposition"], good)
+        self.assertEqual(led["coverage"]["dispositions"]["bad"], 3)
+        self.assertIn("处置记录：dispositions.jsonl 有 3 行读不懂，跳过了", ol.gaps(led))
+
+    def test_parallel_records_all_land_whole(self):
+        import threading
+        self.scan()
+        errs = []
+
+        def one(i):
+            try:
+                self.dispose("pr:dt#1", fact=f"第 {i} 条" + "字" * 150)
+            except Exception as e:   # noqa: BLE001
+                errs.append(e)
+        threads = [threading.Thread(target=one, args=(i,)) for i in range(16)]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join()
+        self.assertEqual(errs, [])
+        self.assertEqual(sorted(int(re.match(r"第 (\d+) 条", x["fact"]).group(1)) for x in self.lines()), list(range(16)))
+
+    def test_cli(self):
+        self.scan()
+        env = {"DT_OPENLOOP_DIR": str(self.out), "DT_NOW": "2026-11-20T16:05:00+08:00"}
+        args = ["dispose", "--id", "pr:dt#1", "--fact", "事实", "--owner", "猛鬼兽", "--next", "再看", "--check-at", "2026-11-21T10:00",
+                "--done-when", "合并", "--by", "猛鬼兽"]
+        for argv, code, want in ((args, 0, {"ok": True}), (args[:3] + ["--id", "nope"] + args[3:], 1, {"ok": False})):
+            buf = io.StringIO()
+            with mock.patch.dict(os.environ, env), contextlib.redirect_stdout(buf):
+                self.assertEqual(ol.main(argv), code)
+            out = json.loads(buf.getvalue())
+            self.assertEqual(out["ok"], want["ok"], out)
+        self.assertEqual(out["why"].split("（")[0], "账本里没有 nope")
+        self.assertEqual([x["blocked"] for x in self.lines()], [""])
+        # 第 2 轮 P2-04：参数本身写错（缺必填、多了不认识的）也只回一行 JSON、退出码 1，不出用法说明
+        no_owner = [x for i, x in enumerate(args) if i not in (args.index("--owner"), args.index("--owner") + 1)]
+        for argv in (no_owner, args + ["--bogus", "1"], ["dispose"]):
+            out, err = io.StringIO(), io.StringIO()
+            with self.subTest(argv=argv), mock.patch.dict(os.environ, env), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                self.assertEqual(ol.main(argv), 1)
+            lines = out.getvalue().splitlines()
+            self.assertEqual(len(lines), 1, out.getvalue())
+            got = json.loads(lines[0])
+            self.assertEqual(got["ok"], False)
+            self.assertIn("参数不对", got["why"])
+            self.assertEqual(err.getvalue(), "")
+        self.assertEqual(len(self.lines()), 1)                                          # 都没记上
 
 
 if __name__ == "__main__":

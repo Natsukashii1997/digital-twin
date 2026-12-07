@@ -13,8 +13,8 @@ SOURCE = REPO / "hermes" / "scripts"
 SOURCE_PATHS = {"check_repos.py": REPO / "ops" / "check_repos.py",
                 "self_check.py": REPO / "ops" / "self_check.py"}
 
-# 主账号 ~/.hermes/scripts/ 的安装清单。来源不存在或 install_hold.txt 排除的文件不复制。
-INSTALLED = """actions.py ai_access.py aihot_hot.py autoloop_config.py autoloop_exits.py autoloop_grants.py autoloop_readonly.py autoloop_recovery.py away_sheet.py brief_data.py check_repos.py dispatch.py feishu_home.py gate_intake.py groupdigest.py groupdigest_build_job.py groupdigest_send_job.py hub_listener.py lark_pages.py merge_act.py merge_officer.py merge_policy.py merge_rules.json multica_night.py multica_night_tick.py netwait.py openloop.py openloop_ask.py openloop_ask_job.py openloop_job.py openloop_slip.py pdaily_act.py pdaily_build_job.py pdaily_data.py pdaily_facts.py pdaily_publish.py pdaily_send_job.py progress_data.py proposal_digest.py proposal_digest_draft.py report_daily.py report_data.py report_publish.py report_weekly.py run_worker.py self_check.py skill_health.py tidings_weekly.py twin_events.py twin_identity.py twin_scheduler.py twin_state.py""".split()
+# 主账号 ~/.hermes/scripts/ 的安装清单（2026-12-07 按实际安装目录核对）。新装一个脚本要同步加进来，不然导入它的脚本在冒烟里会报找不到模块。来源不存在或 install_hold.txt 排除的文件不复制。
+INSTALLED = """actions.py ai_access.py aihot_hot.py autoloop_config.py autoloop_exits.py autoloop_grants.py autoloop_readonly.py autoloop_recovery.py away_sheet.py brief_data.py check_repos.py dispatch.py failure_triage.py feishu_home.py gate_intake.py groupdigest.py groupdigest_build_job.py groupdigest_send_job.py hub_listener.py lark_pages.py merge_act.py merge_officer.py merge_policy.py merge_rules.json multica_night.py multica_night_tick.py netwait.py openloop.py openloop_ask.py openloop_ask_job.py openloop_job.py openloop_slip.py pdaily_act.py pdaily_build_job.py pdaily_data.py pdaily_facts.py pdaily_publish.py pdaily_send_job.py progress_data.py proposal_digest.py proposal_digest_draft.py report_daily.py report_data.py report_publish.py report_weekly.py run_worker.py self_check.py skill_health.py task_brief.py tidings_weekly.py twin_events.py twin_identity.py twin_scheduler.py twin_state.py""".split()
 
 # 每项只跑不会改外部状态的入口。检查要求同时核对退出码和有意义的输出。
 SMOKE_CHECKS = [
@@ -28,6 +28,7 @@ SMOKE_CHECKS = [
     ("autoloop_recovery.py", ["--help"], "status"),
     ("away_sheet.py", ["--help"], "show"),
     ("dispatch.py", ["--help"], "usage:"),
+    ("failure_triage.py", ["--help"], "diagnose"),
     ("gate_intake.py", ["--help"], "usage:"),
     ("groupdigest.py", ["--help"], "统计日"),
     ("merge_act.py", ["--help"], "usage:"),

@@ -227,7 +227,7 @@ class DailySendTest(unittest.TestCase):
         self.patch(hc, "LOG_DIR", self.logs)
         self.gateway = self.patch(hc, "check_gateway", return_value=[])
         for name in ("check_fallback", "check_aux_errors", "check_cron", "check_unclean_exits", "check_skill_sync",
-                     "check_egress", "check_pf", "check_worker_up", "check_gateway_proxy", "check_job_timing"):
+                     "check_gateway_proxy", "check_job_timing"):
             self.patch(hc, name, return_value=[])
         self.sent = []
         # 保留真实 run()/send()，在最底层拦住所有子进程；意外命令立即让测试失败。
@@ -400,7 +400,7 @@ class WakeChecksTest(unittest.TestCase):
         self.plist(hc.PROXY_KEYS)
         stubs = {n: patch.object(hc, n, return_value=[]) for n in (
             "check_gateway", "check_unclean_exits", "check_fallback", "check_aux_errors", "check_skill_sync",
-            "check_cron", "check_egress", "check_pf", "check_worker_up", "check_job_timing")}
+            "check_cron", "check_job_timing")}
         for p in stubs.values():
             p.start()
             self.addCleanup(p.stop)
@@ -417,116 +417,6 @@ class WakeChecksTest(unittest.TestCase):
         self.assertNotIn("猛鬼兽：网关 plist", text)
         self.assertNotIn(TOKEN, text)
         self.assertNotIn(TOKEN, "".join(p.read_text() for p in (self.root / "health").iterdir()))   # 巡检日志里也没有
-
-
-class WorkerIsolation(unittest.TestCase):
-    """工人账号的过滤代理和门卫规则（#190）：在临时端口起假代理、在临时目录写假状态文件。"""
-
-    def serve_once(self, reply):
-        import socket
-        import threading
-        srv = socket.socket()
-        srv.bind(("127.0.0.1", 0))
-        srv.listen(1)
-        self.addCleanup(srv.close)
-
-        def answer():
-            conn, _ = srv.accept()
-            with conn:
-                conn.recv(200)
-                conn.sendall(reply)
-        threading.Thread(target=answer, daemon=True).start()
-        return srv.getsockname()[1]
-
-    def test_egress_refusing_loopback_is_ok(self):
-        self.assertEqual(hc.check_egress(self.serve_once(b"HTTP/1.1 403 Forbidden\r\n\r\n")), [])
-
-    def test_egress_letting_loopback_through_is_reported(self):
-        out = hc.check_egress(self.serve_once(b"HTTP/1.1 200 Connection established\r\n\r\n"))
-        self.assertIn("没拦住", out[0])
-
-    def test_egress_not_running_is_reported(self):
-        import socket
-        s = socket.socket()
-        s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]
-        s.close()
-        self.assertIn("没在运行", hc.check_egress(port)[0])
-
-    def status(self, text, age_min=1, accounts=("dt-worker",)):
-        d = tempfile.TemporaryDirectory()
-        self.addCleanup(d.cleanup)
-        p = Path(d.name) / "pf.status"
-        p.write_text(text)
-        return hc.check_pf(p, now=p.stat().st_mtime + age_min * 60, accounts=list(accounts))
-
-    def test_pf_ok(self):
-        self.assertEqual(self.status("at=x enabled=yes rules=6\n"), [])
-        both = ("dt-worker", "dt-secretary")
-        self.assertEqual(self.status("at=x enabled=yes rules=15 users=dt-worker,dt-secretary\n", accounts=both), [])
-        # 监听者规则开着时状态多一个 guard=yes（0E-1 监听者规则）：巡检照常判、不报异常
-        self.assertEqual(self.status("at=x boot=1 state=ok enabled=yes rules=15 users=dt-worker,dt-secretary guard=yes "
-                                     "reloaded=no reenabled=no\n", accounts=both), [])
-
-    def test_pf_secretary_not_managed(self):
-        """秘书账号建了，门卫规则还是 0A 旧版（没有 users）或没管上秘书：要报。"""
-        both = ("dt-worker", "dt-secretary")
-        for text in ("at=x enabled=yes rules=6\n", "at=x enabled=yes rules=6 users=dt-worker\n"):
-            issues = self.status(text, accounts=both)
-            self.assertEqual(len(issues), 1)
-            self.assertIn("没管上 dt-secretary", issues[0])
-
-    def test_pf_missing_disabled_or_stale(self):
-        self.assertIn("没装", hc.check_pf(Path("/nonexistent/pf.status"))[0])
-        self.assertIn("没在生效", self.status("at=x enabled=no rules=6\n")[0])
-        self.assertIn("没在生效", self.status("没有 dt-worker 这个账号\n")[0])
-        self.assertIn("没刷新", self.status("at=x enabled=yes rules=6\n", age_min=60)[0])
-        self.assertIn("没刷新", self.status("at=x enabled=yes rules=6\n", age_min=11)[0])
-
-    def test_pf_state_not_ok(self):
-        """0E-1 起加载前先写 applying、出错写 failed：都要报，原因带出来（L3 P1-03）。"""
-        both = ("dt-worker", "dt-secretary")
-        self.assertEqual(self.status("at=x state=ok enabled=yes rules=9 users=dt-worker,dt-secretary\n", accounts=both), [])
-        issues = self.status("at=x state=failed enabled=yes reason=加载上的规则和应有的不一致\n", accounts=both)
-        self.assertIn("failed：加载上的规则和应有的不一致", issues[0])
-        self.assertIn("applying", self.status("at=x state=applying\n")[0])
-
-
-class WorkerUpTest(unittest.TestCase):
-    """工人接单程序在不在跑（11-24：门卫重载清掉它后 18 小时没人发现）。"""
-
-    def check(self, ps):
-        acct = type("P", (), {"pw_uid": 502})()
-        with patch.object(hc.pwd, "getpwnam", return_value=acct):
-            return hc.check_worker_up(ps=ps)
-
-    NODE = "502 /Users/dt-worker/.nvm/versions/node/v24/bin/node --disable-warning=ExperimentalWarning " \
-           "/Users/dt-worker/.agent-autoloop/app/bin/agent-autoloop.ts up"
-
-    def test_running(self):
-        self.assertEqual(self.check("  1 /sbin/launchd\n" + self.NODE + "\n"), [])
-
-    def test_missing(self):
-        issues = self.check("  1 /sbin/launchd\n502 /System/Library/CoreServices/loginwindow.app/Contents/MacOS/loginwindow\n")
-        self.assertEqual(len(issues), 1)
-        self.assertIn("工人接单程序没在跑", issues[0])
-
-    def test_wrapper_sh_or_other_account_does_not_count(self):
-        """系统服务外面那层 sh 在等门卫规则时，命令行里也有 agent-autoloop.ts up，不算在跑；别的账号的也不算。"""
-        wrapper = "502 /bin/sh -c s=x dt-worker-up /n/node --disable-warning=ExperimentalWarning " \
-                  "/Users/dt-worker/.agent-autoloop/app/bin/agent-autoloop.ts up"
-        other = self.NODE.replace("502 ", "501 ", 1)
-        self.assertEqual(len(self.check(wrapper + "\n" + other + "\n")), 1)
-
-    def test_no_account(self):
-        with patch.object(hc.pwd, "getpwnam", side_effect=KeyError("dt-worker")):
-            self.assertEqual(hc.check_worker_up(ps=""), [])
-
-    def test_ps_fails(self):
-        acct = type("P", (), {"pw_uid": 502})()
-        failed = subprocess.CompletedProcess([], 1, "", "boom")
-        with patch.object(hc.pwd, "getpwnam", return_value=acct), patch.object(hc.subprocess, "run", return_value=failed):
-            self.assertIn("查不了", hc.check_worker_up()[0])
 
 
 if __name__ == "__main__":

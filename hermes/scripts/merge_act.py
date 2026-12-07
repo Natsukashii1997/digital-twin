@@ -6,8 +6,8 @@
    只认发过的卡片，不认别的 PR 或版本。
 2. 按策略合并（#257，ADR-016，owner_approved_policy）：常浩 2026-11-20 定，L0–L2 的 PR 不再逐张等他点。策略记录有效
    （merge_policy.active）时，开 PR 的会话调 auto 交出一个版本，机械检查全过就合；当时还不能合的（CI 在跑等）由合并官
-   每轮巡视再试（auto_scan）。例外不合，仍发卡片问常浩：L3、改定方向文档、删改已定内容登记表原有的行、ask_labels、改动文件没看全、
-   来自 fork 的 PR（merge_officer.exception_reasons；v3 按全局规则「先问清单」缩小，ADR-016 修订 2）。
+   每轮巡视再试（auto_scan）。例外不合，仍发卡片问常浩：L3（v4 起只剩凭据、密钥相关路径）、删改已定内容登记表原有的行、ask_labels、改动文件没看全、
+   来自 fork 的 PR（merge_officer.exception_reasons；v3 按全局规则「先问清单」缩小，ADR-016 修订 2；v4 按路径的例外全部放开，修订 3）。
    合并官判「退回」的不拦，理由写进账本。每次合并在 merge_policy 的账本先记「要合」、再记结果；合并走 REST 合并接口，
    只有接口回执说这次合上了才记成按策略合并（_merge_verdict，和托管合并同一套证据标准）；结果不明的不重发，巡视时只读核对。
    合并请求由独立的看门进程起、自带硬期限（发起它的进程死了也到点收场）。结果不明、PR 还开着且版本没变的，没有
@@ -25,7 +25,11 @@
   3. 本机主目录的主分支没有没推的提交；
   4. 仓库登记了 ci，且这个 HEAD 的 GitHub 检查全部通过（还在跑、没过、一项都没有都停下）；
      主账号不执行 PR 里的代码（#190 不变量 2）：没登记 ci 的仓库不走飞书合并，也不在本机跑测试；
-  5. 合并命令带 --match-head-commit（服务端再校验一次 HEAD），合并后回读确认已合并。
+  5. 合并命令带 --match-head-commit（服务端再校验一次 HEAD），合并后回读确认已合并；
+  6. 改动清单（agent-kit#210，require_change_list）：有代码或测试改动的 PR，正文要有 agent-kit 脚本生成、对应当前 HEAD 的
+     改动清单，且在本机仓库目录里按 PR 真实版本重算的结论是可以合并；判定交给本机装好的 agent-kit（change-guard.mjs
+     merge-check --dir），和会话里 guard-git 拦合并同一套；
+     核对跑不成也停。卡片合并、按策略合并、巡视补合都要过；撤回 PR（按策略合并的撤回内容核对过的、托管合并的撤销 PR）不要求。
 连 GitHub 的只读调用（取状态、回读）碰到网络瞬断（EOF、SSL_ERROR_SYSCALL、超时、connection reset）时隔 3 秒、5 秒各重试一次；
 合并、留言这类写操作不重试，合并靠 --match-head-commit 和回读确认，不会重复合并。
 没合并、没退回时固定说四件事（一两句话）：卡在哪一步（取 PR 状态、核对版本、跑测试、执行合并、合并后回读；退回另有留言退回）、
@@ -61,6 +65,7 @@ import io
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -101,6 +106,12 @@ TRANSIENT = re.compile(r"rate limit|\(HTTP 429\)|secondary|abuse|Head branch was
                        r"\(HTTP 409\)|merge already in progress", re.I)
 SHA40 = re.compile(r"^[0-9a-f]{40}$")
 SECURITY = "/usr/bin/security"
+# 改动清单核对（agent-kit#210）：合并前把 PR 交给本机装好的 agent-kit 判断，和会话里 guard-git 拦合并是同一个判定。
+# node 先按环境变量，再按 PATH（Hermes 网关的 PATH 里有它自带的 node），最后看 Homebrew 的常见位置。
+CHANGE_GUARD = Path(os.environ.get("DT_CHANGE_GUARD")
+                    or "~/Library/Application Support/agent-kit/runtime/git-hooks/change-guard.mjs").expanduser()
+NODE = (os.environ.get("DT_NODE") or shutil.which("node")
+        or next((n for n in ("/opt/homebrew/bin/node", "/usr/local/bin/node") if os.access(n, os.X_OK)), "node"))
 CUSTODY_CRED = {"Natsukashii1997/dt-sandbox": ("dt-merge-executor", "dt-sandbox")}  # 托管合并凭据（#132）：完整仓库名 → 钥匙串 (service, account)
 CUSTODY_PATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
 CUSTODY_PASS = ("HOME", "LANG", "LC_ALL", "TMPDIR", "SSL_CERT_FILE", "SSL_CERT_DIR",  # 托管合并子进程只继承这些
@@ -341,7 +352,31 @@ def require_ci_passed(p):
         raise Stop("CI 还在跑：" + "、".join(waiting), "等 CI 跑完{again}")
 
 
-def check_pr(card, rules, main, ci=False):
+def require_change_list(p, repo):
+    """改动清单核对（agent-kit#210）：有代码或测试改动的 PR，正文要有脚本生成、对应当前版本、结论可以合并的改动清单
+    （没有测试保护的大改先补测试；删改原有测试这类改变已有行为的项由另一家模型审过）。判定在 agent-kit 的
+    git-hooks/change-guard.mjs（merge-check），这里只转交、照它的结论停：它在本机仓库目录里按 PR 的基线和当前版本
+    重算一遍，正文写的结论只用来核对版本。核对跑不成（没装、node 找不到、超时）也停：宁可这次不合，不在核对缺席时放行。"""
+    at("核对改动清单")
+    path, _ = project_of(repo.split("/")[-1])
+    data = json.dumps({"repo": repo, "number": p.get("number"), "body": p.get("body") or "", "headRefOid": p.get("headRefOid"),
+                       "baseRefOid": p.get("baseRefOid"), "baseRefName": p.get("baseRefName"),
+                       "files": [f.get("path", "") for f in p.get("files") or []], "changedFiles": p.get("changedFiles")})
+    try:
+        r = subprocess.run([NODE, str(CHANGE_GUARD), "merge-check", "--dir", str(path)], input=data, capture_output=True,
+                           text=True, timeout=120)
+    except (OSError, subprocess.SubprocessError) as e:
+        raise Stop(f"改动清单的核对没跑成（{clip(str(e))}）",
+                   "在电脑上交给 Claude 会话：确认本机装好了 agent-kit（node tools/install.mjs --apply），之后{again}")
+    if r.returncode == 1:
+        raise Stop(f"PR 的改动清单不满足合并条件：{clip(r.stdout.strip(), 300)}",
+                   "交回开这个 PR 的会话照这句话补齐改动清单，补好后{again}")
+    if r.returncode != 0:
+        raise Stop(f"改动清单的核对没跑成（退出码 {r.returncode}：{clip(r.stderr.strip() or r.stdout.strip())}）",
+                   "在电脑上交给 Claude 会话：确认本机装好了 agent-kit（node tools/install.mjs --apply），之后{again}")
+
+
+def check_pr(card, rules, main, ci=False, change_list=True):
     at("取 PR 状态")
     p = gh_read(["pr", "view", str(card["pr"]), "--repo", card["repo"], "--json", VIEW_FIELDS], f"{card['repo']}#{card['pr']} 取状态")
     at("核对版本")
@@ -353,6 +388,9 @@ def check_pr(card, rules, main, ci=False):
         raise Stop(f"PR 不是合进 {main}（是 {p.get('baseRefName')}）", "在电脑上交给 Claude 会话看")
     if p.get("isDraft"):
         raise Stop("PR 还是草稿", "等开 PR 的会话转成正式 PR、发了新卡片再决定")
+    if change_list:
+        require_change_list(p, card["repo"])
+        at("核对版本")
     tier = mo.tier_of(card["repo"], sorted(f.get("path", "") for f in p.get("files") or []), rules)
     if tier == "L3":
         raise Stop("改动碰了敏感路径（L3），飞书里不合并", "在电脑上交给 Claude 会话处理")
@@ -716,7 +754,7 @@ def merge_revert_as_owner(repo, pr, head):
     failed＝回读仍没合并。"""
     card = {"repo": repo, "pr": pr, "head": head}
     rules = mo.load_rules()
-    p = check_pr(card, rules, "main", ci=True)
+    p = check_pr(card, rules, "main", ci=True, change_list=False)    # 撤销 PR 是把托管合并倒回去，不要求改动清单（agent-kit#210）
     require_named_checks(p, (rules.get("revert_required_checks") or {}).get(repo))
     at("执行合并")
     res = run_owner_merge(card)
@@ -820,6 +858,13 @@ def _res(status, text, **kw):
     return {"status": status, "text": text, **kw}
 
 
+def verified_revert(repo, pr, head):
+    """这个版本是不是合并执行器开出、内容核对过正好倒回一次按策略合并的撤回 PR（账本里记成 revert_head 的）。
+    这种 PR 回到合并前的样子，不要求改动清单（agent-kit#210）；核对没成（head_unverified、head_pending）的不算。"""
+    return any(m.get("repo") == repo and str((m.get("revert") or {}).get("revert_pr")) == str(pr)
+               and (m.get("revert") or {}).get("revert_head") == head for m in MP.merges())
+
+
 def auto_try(repo, pr, by, rules, want=None, register=True):
     """按策略合并一个 PR（调用方持 MP.locked()）。返回 {"status", "text", …}，status：
     off 策略没生效；uncovered 仓库不在 act.repos 或没登记 CI；exception 例外，仍问常浩；frozen 上一次结果不明还没核对；
@@ -868,7 +913,7 @@ def auto_try(repo, pr, by, rules, want=None, register=True):
         next((h for h in MP.handoffs() if (h["repo"], str(h["pr"]), h["head"]) == (repo, str(pr), head)), None)
     card = {"repo": repo, "pr": str(pr), "head": head, "title": f["title"]}
     try:
-        p = check_pr(card, rules, main, ci=True)
+        p = check_pr(card, rules, main, ci=True, change_list=not verified_revert(repo, pr, head))
         git(path, "fetch", "-q", "origin")
         ahead = git(path, "rev-list", "--count", f"origin/{main}..{main}")
         if ahead != "0":

@@ -21,15 +21,23 @@ DigitalTwin/openloop/（ledger.json 当前账本、history/<日期>.json 每天�
 并到一起后状态取最需要人的，其余来源记在 links。提到不止一个开着的 PR 的不并，只在两边的 links 里互相记一笔（related）。
 
 一行的字段照规格第 4 节：id、what、state、owner、evidence、next、check_at、blocked、done_when、links、since；
-另带 source、project、evidence_at、stalled（到 check_at 证据没变）。owner 只照来源写的填，判不出来写「未知」。
+另带 source、project、evidence_at、stalled（到 check_at 证据没变；处置写的复查时间到了、记完以后没新证据也算，另记 disposition_due）。owner 只照来源写的填，判不出来写「未知」。
 「记录和事实对不上」（规格第 6 节末）单列在 mismatches：CURRENT 的节标题或主线项写着待合并 / 未合并，
 而那个 PR（或那张 issue 的 PR）已合并或已关。
 
-命令：scan（扫描并写账本）、show（打印账本）。未安装；接日报、午晚单在 5a-3。
+处置记录（#361 前置，docs/技能架构.md 台账 D-13）：猛鬼兽处理完账本里一件事，经 dispose 记一条处置（当前事实、卡在哪、
+负责人、下一步、下次检查时间、怎样算完、谁记的，可带出处和备注），追加到 DigitalTwin/openloop/dispositions.jsonl（只追加）。
+下次 scan 时每行多一个 disposition（这一行和并进来的各来源里最近的一条处置）；来源算出来的 state、owner、next、check_at 一概不动，
+处置和来源分开看。「记录和事实对不上」那一类也能记处置，但不能写成已完成（规格 5b-4：交给事实核对）。技能不直接改账本。
+
+命令：scan（扫描并写账本）、show（打印账本）、dispose（记一条处置）。未安装；接日报、午晚单在 5a-3。
 """
 import argparse
+import contextlib
 import datetime as dt
+import fcntl
 import importlib.util
+import io
 import json
 import os
 import re
@@ -765,10 +773,13 @@ def dispatch_source(projects, hub, rules, reviews=None, known=True, now=None, pr
              and (parse_ts(g["updated_at"]) or now) <= now - DISPATCH_OLD]   # 完了一周、上一份也没有的：不再查
     cover["old"] = len(stale)
     mine = [g for g in mine if g not in stale]
-    try:
-        runs = (window_runs if via == "mirror" else read_runs)([g["task_id"] for g in mine])
-    except Fail as e:
-        runs, cover["hub"] = None, str(e)
+    if not mine:   # 没有要查的单就不连中台（12-07 中台停用后，镜像里只剩收掉一周以上的单）；没读就不记「读到了」
+        runs, cover["hub"] = {}, None
+    else:
+        try:
+            runs = (window_runs if via == "mirror" else read_runs)([g["task_id"] for g in mine])
+        except Fail as e:
+            runs, cover["hub"] = None, str(e)
     if runs is None and cover["hub"] == "ok":   # 装过又不在了按读坏了办，同凭证库
         cover["hub"] = "中台库不在了（上一份账本里还读得到）" if pc.get("hub") == "ok" else HUB_MISSING
     by_repo = {}
@@ -1384,6 +1395,165 @@ def out_dir():
     return Path(os.environ.get("DT_OPENLOOP_DIR", "~/Library/Application Support/DigitalTwin/openloop")).expanduser()
 
 
+# ---------- 处置记录 ----------
+
+DISPOSE_NEED = (("fact", "当前事实"), ("owner", "负责人"), ("next", "下一步"), ("done_when", "怎样算完"), ("by", "谁记的"))
+DISPOSE_MORE = (("blocked", "卡在哪"), ("ref", "出处"), ("note", "备注"))   # 可以不写：没卡住、没有消息号
+DISPOSE_MAX = 200                     # 每项最多这么多字：处置是一句话，不是报告；超了拒绝，不悄悄截
+DONE_WORDS = re.compile(r"已完成|已办完|已办结|办结|已结束|已收口|已闭环|已解决|做完了|完成了|办完了|可以关")   # 对不上的不许这样写（辅助拦截）
+FACT_CHECK = "事实核对"               # 对不上的那一类，下一步必须写明交给事实核对（#409 审查 P2-03：只靠关键词拦不住「直接删掉那条」这类写法）
+FACT_CHECK_NEXT = re.compile(rf"交给{FACT_CHECK}[：:]\s*\S")   # 必须以它开头：只「含」这几个字的，「不要交给事实核对，直接删掉」也能过（第 2 轮）
+DISPOSE_KINDS = ("row", "mismatch")
+
+
+def dispositions_path(folder=None):
+    return (folder or out_dir()) / "dispositions.jsonl"
+
+
+def disposable(ledger):
+    """账本里能记处置的编号 → 哪一类：每一行、并进这一行的各来源（parts，只是「相关」的不算），和对不上的那几条。"""
+    out = {}
+    for r in ledger.get("rows") or []:
+        for x in [r, *(r.get("parts") or [])]:
+            if x.get("id"):
+                out.setdefault(x["id"], "row")
+    for m in ledger.get("mismatches") or []:
+        if m.get("id"):
+            out[m["id"]] = "mismatch"
+    return out
+
+
+def dispose(id_, fields, now=None, folder=None):
+    """记一条处置，返回记下的那条。编号要在当前账本里；必填项不能空、每项不超过 DISPOSE_MAX 字；
+    下次检查时间要晚于现在；对不上的那一类不能写成已完成。只追加 dispositions.jsonl，不碰 ledger.json。"""
+    now = now or current()
+    ledger = read_ledger(folder)
+    if ledger is None:
+        raise Fail(f"还没有账本：{(folder or out_dir()) / 'ledger.json'} 不存在或读不了，先跑 scan")
+    kind = disposable(ledger).get(id_)
+    if kind is None:
+        raise Fail(f"账本里没有 {id_}（按 {ledger.get('generated_at')} 那份账本）：编号照 show 的原样写，并成一行的写那一行或其中任一来源的编号")
+    rec = {}
+    for key, label in DISPOSE_NEED + DISPOSE_MORE:
+        v = " ".join(str(fields.get(key) or "").split())
+        if not v and (key, label) in DISPOSE_NEED:
+            raise Fail(f"处置缺{label}")
+        if len(v) > DISPOSE_MAX:
+            raise Fail(f"{label}超过 {DISPOSE_MAX} 字，写短一点")
+        rec[key] = v
+    check = parse_ts(fields.get("check_at"))
+    if not check:
+        raise Fail("下次检查时间读不懂：写成 2026-11-28T10:00（北京时间）这样")
+    if check <= now:
+        raise Fail(f"下次检查时间 {stamp(check)} 不晚于现在 {stamp(now)}")
+    if kind == "mismatch":
+        # 处置本身（事实、卡在哪、下一步、怎样算完）不许写成已完成，下一步必须是交给事实核对；
+        # 出处和备注不查：备注里引常浩的原话（「别写成已完成」）不算宣称办完了（#409 审查 P2-03）
+        if not FACT_CHECK_NEXT.match(rec["next"]):
+            raise Fail(f"{id_} 是「记录和事实对不上」：只能交给事实核对，下一步要写明「交给{FACT_CHECK}：…」")
+        hit = next((label for key, label in DISPOSE_NEED + DISPOSE_MORE if key not in ("ref", "note") and DONE_WORDS.search(rec[key])), None)
+        if hit:
+            raise Fail(f"{id_} 是「记录和事实对不上」：只能交给事实核对，处置的{hit}不能写成已完成")
+    rec = {"at": iso(now), "id": id_, "kind": kind, **rec, "check_at": iso(check), "ledger_at": ledger.get("generated_at")}
+    path = dispositions_path(folder)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    line = (json.dumps(rec, ensure_ascii=False) + "\n").encode("utf-8")
+    with open(path, "a+b") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)        # 几个会话同时记：整行写完再放锁，不交错
+        try:
+            # 上一次写到一半断了（文件末尾没有换行）：先补一个换行，坏的那半行自成一行被跳过，不把这一条也拖坏（#409 审查 P2-01）
+            if f.seek(0, os.SEEK_END):
+                f.seek(-1, os.SEEK_END)
+                if f.read(1) != b"\n":
+                    f.write(b"\n")
+            f.write(line)
+            f.flush()
+            os.fsync(f.fileno())
+        finally:
+            fcntl.flock(f, fcntl.LOCK_UN)
+    return rec
+
+
+def valid_disposition(rec):
+    """一条处置记录的样子完整：dispose 写出来的每一项都在、类型和长度对、时间读得懂。
+    只是 JSON 读得懂还不够——缺项的（例如只有 id 和 at）会盖掉之前那条完整的，按坏行算（#409 审查 P2-02）。"""
+    if not (isinstance(rec, dict) and isinstance(rec.get("id"), str) and rec["id"] and rec.get("kind") in DISPOSE_KINDS):
+        return False
+    at, check = parse_ts(rec.get("at")), parse_ts(rec.get("check_at"))
+    if not (at and check and check > at):     # dispose 只写复查时间晚于记录时间的；反过来的不是它写的（第 2 轮 P2-05）
+        return False
+    for key, _ in DISPOSE_NEED + DISPOSE_MORE:
+        v = rec.get(key)
+        if not isinstance(v, str) or len(v) > DISPOSE_MAX or (not v.strip() and (key, _) in DISPOSE_NEED):
+            return False
+    return True
+
+
+def read_dispositions(folder=None):
+    """(每个编号最近的一条处置, 读不懂的行数)。文件没有就是没有处置；坏行（写到一半、手改坏了）跳过并计数，不拖垮扫描。"""
+    latest, bad = {}, 0
+    try:
+        with open(dispositions_path(folder), "rb") as f:
+            fcntl.flock(f, fcntl.LOCK_SH)
+            raw = f.read()
+    except FileNotFoundError:
+        return {}, 0
+    for line in raw.decode("utf-8", "replace").splitlines():
+        if not line.strip():
+            continue
+        try:
+            rec = json.loads(line)
+            ok = valid_disposition(rec)
+        except ValueError:
+            ok = False
+        if not ok:
+            bad += 1
+            continue
+        old = latest.get(rec["id"])
+        if old is None or parse_ts(rec["at"]) >= parse_ts(old["at"]):   # 同一时刻记了两条：后写的算
+            latest[rec["id"]] = rec
+    return latest, bad
+
+
+def disposition_due(r, d, now):
+    """处置写的复查时间到了、记完以后这一行没有新证据（常浩 12-01 定，规格第 6 节）。证据时间取不到按没变算，宁可多报。
+    「这一行的证据」取这一行和并进来的各来源里最新的那个：行上的 evidence_at 只是主导来源的，
+    别的来源（会话、主线项）记完以后有了新动静也算有新证据（#409 审查 P1-01）。
+    时间都只到秒（parse_ts 去掉毫秒）：同一秒里先记处置、后有证据的，算没新证据——只会多报一次「停了」，不会漏报（审查 P3-01，按秒级接受）。"""
+    check, at = parse_ts(d.get("check_at")), parse_ts(d.get("at"))
+    evs = [t for t in (parse_ts(x.get("evidence_at")) for x in [r, *(r.get("parts") or [])]) if t]
+    ev = max(evs) if evs else None
+    return bool(check and at and now >= check and (ev is None or ev <= at))
+
+
+def attach(ledger, folder=None, now=None):
+    """把处置并进账本：每行、每条对不上的多一个 disposition（它和并进来的各来源里最近的一条，没有就是 None）。
+    来源算出来的 state、owner、next、check_at 不动；账本里已经没有的编号，处置留在文件里不报错，只计数。
+    行的「停了」多一种来由（常浩 12-01 定）：处置写的复查时间到了、记完以后没有新证据，也算停了，另记 disposition_due；
+    对不上的那一类没有「停了」，不加。"""
+    now = now or current()
+    latest, bad = read_dispositions(folder)
+    used = set()
+    for r in ledger.get("rows") or []:
+        ids = [r["id"], *(x["id"] for x in r.get("parts") or [])]
+        mine = [latest[i] for i in ids if i in latest]
+        used.update(i for i in ids if i in latest)
+        r["disposition"] = max(mine, key=lambda d: parse_ts(d["at"])) if mine else None
+        r["disposition_due"] = bool(r["disposition"]) and disposition_due(r, r["disposition"], now)
+        r["stalled"] = bool(r.get("stalled")) or r["disposition_due"]
+    rows = ledger.get("rows") or []
+    rows.sort(key=lambda r: (STATES.index(r["state"]), not r["stalled"], r.get("check_at") or "9", r["id"]))
+    if "counts" in ledger:
+        ledger["counts"]["停了"] = sum(1 for r in rows if r["stalled"])
+    for m in ledger.get("mismatches") or []:
+        m["disposition"] = latest.get(m["id"])
+        used.update([m["id"]] if m["id"] in latest else [])
+    ledger.setdefault("coverage", {})["dispositions"] = {
+        "rows": sum(1 for x in (ledger.get("rows") or []) + (ledger.get("mismatches") or []) if x.get("disposition")),
+        "orphan": len(set(latest) - used), "bad": bad}
+    return ledger
+
+
 def ask_kind(r):
     """一行「等你」的事要常浩做哪种：合并 / 点卡 / 亲手做 / 拍板。午晚单收前三种，日报的拍板候选收最后一种。
     PR 行的「下一步」可能来自并进来的会话：写着合并才算合并，别的是要他亲手做的事。"""
@@ -1524,7 +1694,7 @@ def scan(now=None, fetch=True, hub=None, folder=None, save=True):
     except (OSError, ValueError):
         rules = None
     hub = hub or pdaily_data.GitHub(None, wait=netwait.wait_seconds())
-    ledger = build(now, roster(), hub, rules, prev=read_ledger(folder), fetch=fetch)
+    ledger = attach(build(now, roster(), hub, rules, prev=read_ledger(folder), fetch=fetch), folder, now)
     if save:
         write(ledger, folder)
     return ledger
@@ -1570,7 +1740,17 @@ def gaps(ledger):
         out.append(f"对不上·{name}：{why}（这个项目的「待合并」没核全，沿用上一份里它的）")
     if cov.get("rules"):
         out.append(cov["rules"])
+    if (cov.get("dispositions") or {}).get("bad"):
+        out.append(f"处置记录：dispositions.jsonl 有 {cov['dispositions']['bad']} 行读不懂，跳过了")
     return out
+
+
+def disposition_line(d):
+    """show 里有处置的行多这一行：谁什么时候记的、记了什么。处置是另记的，不改上面那行来源算出来的东西。"""
+    return (f"处置：{stamp(parse_ts(d.get('at')))} {d.get('by')} 记｜事实：{d.get('fact')}"
+            + (f"｜卡在：{d['blocked']}" if d.get("blocked") else "")
+            + f"｜谁：{d.get('owner')}｜下一步：{d.get('next')}｜下次看：{stamp(parse_ts(d.get('check_at')))}｜怎样算完：{d.get('done_when')}"
+            + (f"｜出处：{d['ref']}" if d.get("ref") else "") + (f"｜备注：{d['note']}" if d.get("note") else ""))
 
 
 def render(ledger, now=None):
@@ -1591,6 +1771,9 @@ def render(ledger, now=None):
                        + (f"｜卡在：{r['blocked']}" if r["blocked"] else "")
                        + (f"｜下次看：{stamp(parse_ts(r['check_at']))}" if r["check_at"] else "｜下次看：不催")
                        + f"｜进账本：{stamp(parse_ts(r['since']))}")
+            if r.get("disposition"):
+                out.append("      " + disposition_line(r["disposition"])
+                           + ("｜⚠ 处置写的复查时间到了，记完以后没有新动静" if r.get("disposition_due") else ""))
             together = [f"{x['id']}（{x['state']}" + (f"，下一步：{x['next']}" if x["state"] in STATES[:2] and x.get("next") else "") + "）"
                         for x in r["links"] if not x.get("related")]
             nearby = [x["id"] for x in r["links"] if x.get("related")]
@@ -1601,6 +1784,8 @@ def render(ledger, now=None):
         out.append(f"\n【记录和事实对不上】{len(ledger['mismatches'])}")
         for m in ledger["mismatches"]:
             out.append(f"  {m['project']} {m['where']}：「{m['text']}」→ {m['fact']}")
+            if m.get("disposition"):
+                out.append("      " + disposition_line(m["disposition"]))
     if ledger["unparsed"]:
         out.append(f"\n【主线清单里没解析出来的】{len(ledger['unparsed'])}")
         for u in ledger["unparsed"]:
@@ -1631,8 +1816,37 @@ def main(argv=None):
     s.add_argument("--dry-run", action="store_true", help="只打印账本 JSON，不写文件")
     v = sub.add_parser("show", help="打印当前账本")
     v.add_argument("--json", action="store_true", help="原样输出 ledger.json")
-    a = ap.parse_args(argv)
+    d = sub.add_parser("dispose", help="给账本里一行记一条处置（只追加 dispositions.jsonl，下次 scan 并进这一行）")
+    d.add_argument("--id", required=True, help="账本编号，照 show 的原样写")
+    d.add_argument("--fact", required=True, help="当前事实")
+    d.add_argument("--blocked", default="", help="卡在哪；没卡住不写")
+    d.add_argument("--owner", required=True, help="现在谁负责")
+    d.add_argument("--next", required=True, help="下一步：谁做什么")
+    d.add_argument("--check-at", required=True, help="下次检查时间，如 2026-11-28T10:00（北京时间），要晚于现在")
+    d.add_argument("--done-when", required=True, help="怎样算完")
+    d.add_argument("--by", required=True, help="谁记的，如 猛鬼兽")
+    d.add_argument("--ref", default="", help="出处：常浩那条消息的消息号、卡片版本等")
+    d.add_argument("--note", default="", help="备注：他的原话和你的理解（原话里有受限内容的不抄）")
+    argv = sys.argv[1:] if argv is None else list(argv)
+    if argv[:1] == ["dispose"]:
+        # dispose 是给技能调的：参数写错也按约定只回一行 JSON、退出码 1，不出 argparse 的用法说明（#409 审查 P2-04）；-h 照常
+        err = io.StringIO()
+        try:
+            with contextlib.redirect_stderr(err):
+                a = ap.parse_args(argv)
+        except SystemExit as e:
+            if e.code in (0, None):
+                raise                                 # -h：照常打印用法、照常退出
+            why = (err.getvalue().strip().splitlines() or ["参数不对"])[-1]
+            print(json.dumps({"ok": False, "why": f"参数不对：{why}，处置没记上"}, ensure_ascii=False))
+            return 1
+    else:
+        a = ap.parse_args(argv)
     try:
+        if a.cmd == "dispose":
+            rec = dispose(a.id, {k: getattr(a, k) for k in ("fact", "blocked", "owner", "next", "check_at", "done_when", "by", "ref", "note")})
+            print(json.dumps({"ok": True, "disposition": rec}, ensure_ascii=False))
+            return 0
         if a.cmd == "scan":
             ledger = scan(fetch=not a.no_fetch, save=not a.dry_run)
             if a.dry_run:
@@ -1648,10 +1862,11 @@ def main(argv=None):
         print(json.dumps(ledger, ensure_ascii=False, indent=1) if a.json else render(ledger))
         return 0
     except Fail as e:
-        print(f"账本没更新：{e}")
+        print(json.dumps({"ok": False, "why": str(e)}, ensure_ascii=False) if a.cmd == "dispose" else f"账本没更新：{e}")
         return 1
     except Exception as e:   # 没料到的错也收成一句：定时跑的时候要看得出「今天没更新」，不是一屏回溯
-        print(f"账本没更新：出错（{type(e).__name__}：{e}）")
+        why = f"出错（{type(e).__name__}：{e}）"
+        print(json.dumps({"ok": False, "why": why + "，处置没记上"}, ensure_ascii=False) if a.cmd == "dispose" else f"账本没更新：{why}")
         return 1
 
 

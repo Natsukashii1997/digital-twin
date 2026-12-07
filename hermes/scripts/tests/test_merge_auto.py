@@ -170,7 +170,7 @@ class Auto(Fixture, unittest.TestCase):
         self.assertEqual(r.returncode, 3)
         self.assertIn("范围哈希对不上", r.stdout)
         self.assertEqual(self.merges_called(), [])
-        for key, value in (("sensitive", []), ("direction_docs", []), ("append_only_docs", []), ("auto", {"tiers": ["L0", "L1", "L2", "L3"]})):
+        for key, value in (("sensitive", []), ("merge_sensitive", []), ("merge_repo_sensitive", {}), ("direction_docs", ["(^|/)PRD\\.md$"]), ("append_only_docs", []), ("auto", {"tiers": ["L0", "L1", "L2", "L3"]})):
             changed = {**self.rules_now(), key: value}
             self.assertNotEqual(MP.scope_sha(changed), MP.scope_sha(self.rules_now()), key)
         same = {**self.rules_now(), "note": "改说明不算", "return_when": {}}
@@ -204,7 +204,7 @@ class Auto(Fixture, unittest.TestCase):
         self.assertEqual((started["event"], started["id"], started["limit"]), ("started", intent["id"], 60.0))   # 请求的起止都有记录
         self.assertEqual(done["ended"], {"how": "自己退出", "exit": 0})
         for key, want in (("repo", "o/app"), ("pr", "5"), ("title", "PR 5"), ("head", self.head), ("base", self.base),
-                          ("tier", "L0"), ("rules_version", "3"), ("suggestion", mo.MERGE), ("checks", ["test"]),
+                          ("tier", "L0"), ("rules_version", "4"), ("suggestion", mo.MERGE), ("checks", ["test"]),
                           ("identity", "owner-gh")):
             self.assertEqual(intent[key], want, key)
         self.assertEqual(intent["auth"], {"type": "owner_approved_policy", "scope_sha256": MP.scope_sha(self.rules_now()),
@@ -229,7 +229,7 @@ class Auto(Fixture, unittest.TestCase):
 
     def test_exceptions_are_not_merged(self):
         self.sign()
-        cases = {"敏感路径": {"files": [{"path": "ops/x.sh"}]}, "定方向文档": {"files": [{"path": "docs/PRD.md"}]}, "已定内容登记表": {"files": [{"path": "docs/DECIDED.md"}]},
+        cases = {"敏感路径": {"files": [{"path": "ops/x.sh"}]}, "已定内容登记表": {"files": [{"path": "docs/DECIDED.md"}]},
                  "标签 needs-info": {"labels": [{"name": "needs-info"}]}}
         for word, kw in cases.items():
             self.update_pr(files=[{"path": "docs/a.md"}], labels=[])
@@ -239,6 +239,15 @@ class Auto(Fixture, unittest.TestCase):
             self.assertIn("属于例外", r.stdout)
             self.assertIn(word, r.stdout)
         self.assertEqual((self.state(), self.merges_called(), self.book(), self.handoffs()), ("OPEN", [], [], []))
+
+    def test_v4_released_paths_merge_by_policy(self):
+        """ADR-016 修订 3（常浩 2026-12-02「开工并放开例外」）：改 CI 工作流、方向文档不再是例外，照样按策略合并。
+        （PRD、ARCHITECTURE、adr、规则文件的判定在 test_merge_officer 里逐个核。）"""
+        self.sign()
+        self.update_pr(files=[{"path": ".github/workflows/ci.yml"}, {"path": "docs/PRD.md"}])
+        r = self.auto()
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertEqual(self.state(), "MERGED")
 
     def test_file_list_not_fully_visible_is_exception(self):
         """gh 一次最多给 100 个改动文件，改名的只给新路径：看不全就判不了有没有碰敏感路径，按例外交常浩。"""
@@ -339,6 +348,21 @@ class Auto(Fixture, unittest.TestCase):
         self.assertEqual(self.book()[0]["ready"]["by"], "会话")
         self.assertEqual(self.calls("lark.jsonl"), [])              # 不是例外：策略生效后不发卡片
 
+    def test_change_list_not_ok_waits_then_patrol_merges_once_fixed(self):
+        """改动清单核对不放行（agent-kit#210）：交出登记，不合；补好后合并官巡视再合，巡视补合同样过核对。"""
+        self.sign()
+        self.guard(1, "PR 正文没有脚本生成的改动清单。\n")
+        r = self.auto()
+        self.assertEqual(r.returncode, 2, r.stdout)
+        self.assertIn("在『核对改动清单』这一步PR 的改动清单不满足合并条件：PR 正文没有脚本生成的改动清单", r.stdout)
+        self.assertEqual((self.state(), self.book()), ("OPEN", []))
+        self.assertEqual(self.scan().stdout, "")
+        self.assertEqual((self.state(), self.book(), len(self.guarded())), ("OPEN", [], 2))
+        self.guard()
+        self.scan()
+        self.assertEqual((self.state(), self.events()), ("MERGED", ["intent", "merged"]))
+        self.assertEqual(len(self.guarded()), 1)
+
     def test_scan_without_handoff_does_not_merge(self):
         self.sign()
         self.scan()
@@ -410,12 +434,12 @@ class Auto(Fixture, unittest.TestCase):
 
     def test_exception_still_gets_card_when_policy_on(self):
         self.sign()
-        self.update_pr(files=[{"path": "docs/PRD.md"}])
+        self.update_pr(labels=[{"name": "needs-info"}])          # v4：L3 只剩凭据路径且不走飞书合并，这里换成能走卡片合并的例外
         self.scan()
         (card,) = self.calls("lark.jsonl")
         text = json.loads(card[card.index("--content") + 1])["body"]["elements"][0]["content"]
         self.assertIn("问常浩", text)
-        self.assertIn("改动定方向文档", text)
+        self.assertIn("needs-info", text)
         r = self.cli(ACT, "merge", self.ref)                         # 例外仍可由常浩点卡片合并（owner_direct）
         self.assertEqual(r.returncode, 0, r.stdout)
         self.assertEqual(self.ledger()[0]["owner"], "合并")
@@ -424,7 +448,7 @@ class Auto(Fixture, unittest.TestCase):
     def test_exception_with_return_reason_still_gets_card(self):
         """例外同时有退回理由（建议是「退回」）：既不会按策略合并，也不能漏发卡片。"""
         self.sign()
-        self.update_pr(files=[{"path": "PRD.md"}], body="没有关联 issue")
+        self.update_pr(files=[{"path": "ops/x.plist"}], body="没有关联 issue")
         self.scan()
         self.assertEqual(self.ledger()[0]["suggestion"], mo.RETURN)
         self.assertEqual(len(self.calls("lark.jsonl")), 1)
@@ -1049,6 +1073,16 @@ class Auto(Fixture, unittest.TestCase):
         self.assertIn("已经开过撤回 PR", again.stdout)
         self.assertIn("撤回 PR 已经合并", again.stdout)
         self.assertEqual(len([c for c in self.calls() if c[:2] == ["pr", "revert"]]), 1)
+
+    def test_verified_revert_pr_needs_no_change_list(self):
+        """内容核对过、正好倒回一次按策略合并的撤回 PR 不要求改动清单（agent-kit#210）：核对就算不放行也照样合。"""
+        self.sign()
+        self.auto()
+        self.assertEqual(len(self.guarded()), 1)
+        self.guard(1, "PR 正文没有脚本生成的改动清单。\n")
+        r = self.cli(ACT, "revert", "app#5", "合错了")
+        self.assertIn("已按策略合并 app#105", r.stdout)
+        self.assertEqual(self.guarded(), [])
 
     def test_revert_pr_waits_for_owner_when_auto_off(self):
         self.set_auto(revert_auto_merge=False)

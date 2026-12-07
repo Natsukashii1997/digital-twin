@@ -229,6 +229,7 @@ class Fixture:
             {"id": "other", "path": str(t / "other"), "main": "main", "category": "活跃", "github": "o/other"}]}))
         self.shadow = t / "shadow"
         self.set_prs({"o/app": {"5": self.pr(5, self.head, ["docs/a.md"])}, "o/other": {"9": self.pr(9, "9" * 40, ["x.md"])}})
+        self.guard()
 
     def tearDown(self):
         subprocess.run(["rm", "-rf", str(self.tmp)], check=False)
@@ -264,8 +265,22 @@ class Fixture:
         data["o/app"][str(_number)].update(kw)
         self.set_prs(data)
 
+    def guard(self, code=0, out=""):
+        """改动清单核对（agent-kit 的 change-guard.mjs merge-check）的替身：按 code 退出、打印 out，每次调用的参数和输入
+        记进 FAKE_DIR/guard.jsonl（换替身时清空）。默认放行。"""
+        (self.fake / "guard.jsonl").unlink(missing_ok=True)
+        (self.fake / "node").write_text(
+            "#!/usr/bin/env python3\nimport json, os, sys\n"
+            "rec = {'args': sys.argv[1:], 'input': json.loads(sys.stdin.read())}\n"
+            "open(os.path.join(os.environ['FAKE_DIR'], 'guard.jsonl'), 'a').write(json.dumps(rec) + '\\n')\n"
+            f"sys.stdout.write({out!r})\nsys.exit({code})\n", encoding="utf-8")
+        (self.fake / "node").chmod(0o755)
+
+    def guarded(self):
+        return self.calls("guard.jsonl")
+
     def env(self, extra=None):
-        return {**os.environ, "FAKE_DIR": str(self.fake), "DT_GH": str(self.fake / "gh"), "DT_LARK_CLI": str(self.fake / "lark-cli"),
+        return {**os.environ, "FAKE_DIR": str(self.fake), "DT_NODE": str(self.fake / "node"), "DT_GH": str(self.fake / "gh"), "DT_LARK_CLI": str(self.fake / "lark-cli"),
                 "DT_ROSTER": str(self.roster), "DT_SHADOW_DIR": str(self.shadow), "DT_MERGE_RULES": str(self.rules),
                 "DT_MERGE_RUNS": str(self.tmp / "runs"), "DT_MERGE_DIR": str(self.tmp / "merge"),
                 "FEISHU_HOME_CHANNEL": "oc_test0001", "DT_NOW": "2026-11-07T10:00:00+08:00",
@@ -373,7 +388,35 @@ class MergeAct(Fixture, unittest.TestCase):
         self.assert_stopped("草稿", before=lambda: self.update_pr(isDraft=True))
 
     def test_stop_when_l3(self):
-        self.assert_stopped("L3", todo="在电脑上交给 Claude 会话处理", before=lambda: self.update_pr(files=[{"path": ".github/workflows/x.yml"}]))
+        self.assert_stopped("L3", todo="在电脑上交给 Claude 会话处理", before=lambda: self.update_pr(files=[{"path": "ops/x.plist"}]))
+
+    def test_stop_when_change_list_not_ok(self):
+        """改动清单核对不放行（agent-kit#210）：常浩点了卡片也不合，原因照核对脚本的话说；交给它的是这次读到的 PR。"""
+        self.guard(1, "改动清单的结论是「不能合并（1 项未审）」：要另一家模型审过。\n")
+        self.assert_stopped("改动清单不满足合并条件：改动清单的结论是「不能合并（1 项未审）」", step="核对改动清单",
+                            todo="交回开这个 PR 的会话照这句话补齐改动清单，补好后再点一次合并")
+        (call,) = self.guarded()
+        self.assertEqual(call["args"][1:], ["merge-check", "--dir", str(self.main)])
+        self.assertTrue(call["args"][0].endswith("agent-kit/runtime/git-hooks/change-guard.mjs"), call["args"])
+        got = call["input"]
+        self.assertEqual((got["repo"], got["number"], got["headRefOid"], got["baseRefOid"], got["baseRefName"], got["files"],
+                          got["changedFiles"]), ("o/app", 5, self.head, self.base, "main", ["docs/a.md"], 1))
+        self.assertIn("body", got)
+
+    def test_stop_when_change_list_check_cannot_run(self):
+        """核对跑不成（脚本报错、node 找不到）也不合：不在核对缺席时放行。"""
+        self.guard(2, "")
+        self.assert_stopped("改动清单的核对没跑成（退出码 2", step="核对改动清单", todo="确认本机装好了 agent-kit")
+        (self.fake / "node").unlink()
+        self.assert_stopped("改动清单的核对没跑成", step="核对改动清单", todo="之后再点一次合并")
+
+    def test_button_merge_checks_change_list(self):
+        self.scan()
+        self.guard(1, "PR 正文没有脚本生成的改动清单。\n")
+        r = self.cli(ACT, "button", "merge", self.ref, "--chat", "oc_test0001")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("没有脚本生成的改动清单", self.texts()[-1])
+        self.assertNotIn(["pr", "merge"], [c[:2] for c in self.calls()])
 
     def test_stop_when_local_main_unpushed(self):
         def local_commit():
