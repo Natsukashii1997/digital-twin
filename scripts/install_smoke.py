@@ -86,12 +86,12 @@ def layout_paths(root):
     return home, scripts, cwd
 
 
-def child_environment(home):
-    env = os.environ.copy()
+def child_environment(home, base=None):
+    env = (os.environ if base is None else base).copy()
     for key in PROXIES:
         env.pop(key, None)
-    env.update({"HOME": str(home), "TZ": "UTC", "DT_NET_WAIT_SECONDS": "0",
-                "PYTHONDONTWRITEBYTECODE": "1"})
+    env = {key: value for key, value in env.items() if not key.startswith("PYTHON")}
+    env.update({"HOME": str(home), "TZ": "UTC", "DT_NET_WAIT_SECONDS": "0"})
     return env
 
 
@@ -141,7 +141,7 @@ def stage_install(scripts_dir, prompt_dir):
 
 def run_one(py, script, args, cwd, env, timeout=60):
     try:
-        return subprocess.run([py, str(script), *args], cwd=str(cwd), env=env,
+        return subprocess.run([py, "-E", "-B", str(script), *args], cwd=str(cwd), env=env,
                               stdin=subprocess.DEVNULL, capture_output=True, text=True,
                               timeout=timeout, check=False)
     except subprocess.TimeoutExpired as exc:
@@ -155,7 +155,7 @@ def run_one(py, script, args, cwd, env, timeout=60):
 
 def run_python_code(py, code, cwd, env, timeout=60):
     try:
-        return subprocess.run([py, "-c", code], cwd=str(cwd), env=env,
+        return subprocess.run([py, "-E", "-B", "-c", code], cwd=str(cwd), env=env,
                               stdin=subprocess.DEVNULL, capture_output=True, text=True,
                               timeout=timeout, check=False)
     except subprocess.TimeoutExpired as exc:
@@ -192,6 +192,9 @@ def main(argv=None):
     print("数据路径（HOME）：{}".format(home), flush=True)
     print("TZ：{}".format(env["TZ"]), flush=True)
     print("代理变量：{}".format(", ".join("{}={}".format(k, env.get(k, "")) for k in PROXIES)), flush=True)
+    python_variables = sorted(key for key in os.environ if key.startswith("PYTHON"))
+    print("子进程 Python 隔离：启动参数 -E -B；已清除 PYTHON* 变量：{}".format(
+        ", ".join(python_variables) if python_variables else "无"), flush=True)
     print("路径长度：安装目录 {} 字符，数据目录 {} 字符；工作目录：{}".format(
         len(str(scripts_dir)), len(str(home)), cwd), flush=True)
     results = []
