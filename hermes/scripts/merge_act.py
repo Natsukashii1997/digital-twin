@@ -20,11 +20,11 @@
 不变基、不改代码、不安装、不写 CURRENT。
 
 合并前逐项核对，任一不满足就停下说明（《工程流程》第 5 节、ARCHITECTURE 5.5）：
-  1. 仓库在 merge_rules.json 的 act.repos 里；风险档不是 L3（L3 不走飞书）；
+  1. 仓库在覆盖范围里（merge_rules.json 的 act：名册里属于 act.owner 的活跃项目，不在 act.exclude，#489）；风险档不是 L3（L3 不走飞书）；
   2. PR 还开着、不是草稿、HEAD 仍是卡片上的、base 是主分支、没冲突、不落后（mergeStateStatus 为 CLEAN）；
   3. 本机主目录的主分支没有没推的提交；
-  4. 仓库登记了 ci，且这个 HEAD 的 GitHub 检查全部通过（还在跑、没过、一项都没有都停下）；
-     主账号不执行 PR 里的代码（#190 不变量 2）：没登记 ci 的仓库不走飞书合并，也不在本机跑测试；
+  4. 这个 HEAD 的 GitHub 检查全部通过（还在跑、没过、一项都没有都停下）；
+     主账号不执行 PR 里的代码（#190 不变量 2）：没有 CI 的仓库合不了，也不在本机跑测试；
   5. 合并命令带 --match-head-commit（服务端再校验一次 HEAD），合并后回读确认已合并；
   6. 改动清单（agent-kit#210，require_change_list）：有代码或测试改动的 PR，正文要有 agent-kit 脚本生成、对应当前 HEAD 的
      改动清单，且在本机仓库目录里按 PR 真实版本重算的结论是可以合并；判定交给本机装好的 agent-kit（change-guard.mjs
@@ -183,10 +183,6 @@ def update_cards(fn):
     return data
 
 
-def act_repos(rules):
-    return (rules.get("act") or {}).get("repos") or {}
-
-
 def card_ref(repo, pr, head):
     return f"{repo.split('/')[-1]}#{pr}@{head[:7]}"
 
@@ -226,14 +222,13 @@ def home_chat():
 
 
 def send_cards(rows, facts_by_key, chat=None):
-    """scan 判出新的「PR × HEAD」后调用：act.repos 里的仓库每个发一张卡片。返回出错说明列表。"""
+    """scan 判出新的「PR × HEAD」后调用：覆盖范围里的仓库（mo.coverage_gap）每个发一张卡片。返回出错说明列表。"""
     rules = mo.load_rules()
-    covered = act_repos(rules)
     sent = {(c["repo"], str(c["pr"]), c["head"]) for c in read_cards()["cards"]}
     errors = []
     for r in rows:
         key = (r["repo"], r["pr"], r["head_sha"])
-        if r["repo"].split("/")[-1] not in covered or key in sent:
+        if mo.coverage_gap(rules, r["repo"]) or key in sent:
             continue
         chat = chat if chat is not None else home_chat()     # 有要发的才去找 chat_id
         if not chat.startswith("oc_"):
@@ -774,17 +769,13 @@ def merge_revert_as_owner(repo, pr, head):
 def cmd_merge(ref):
     card = find_card(ref)
     rules = mo.load_rules()
-    conf = act_repos(rules).get(card["repo"].split("/")[-1])
-    if not conf:
-        raise Stop("这个仓库还没开飞书合并（merge_rules.json 的 act.repos）", "在电脑上交给 Claude 会话处理")
+    gap = mo.coverage_gap(rules, card["repo"])
+    if gap:
+        raise Stop(gap, "在电脑上交给 Claude 会话处理")
     path, main = project_of(card["repo"].split("/")[-1])
     if MP.unsettled(card["repo"], card["pr"]):
         raise Stop("这个 PR 上一次按策略合并结果不明，还没核对清楚",
                    "先到 GitHub 上看它合上没有：已经合上就不用再点；还开着的话，请开 PR 的会话推一个新提交，等新卡片再决定")
-    if not conf.get("ci"):
-        at("跑测试")
-        raise Stop("这个仓库没有 CI；主账号不执行 PR 里的代码，飞书合并不在本机跑测试",
-                   "先给这个仓库配 GitHub CI，再在 merge_rules.json 的 act.repos 里登记 ci: true")
     check_pr(card, rules, main, ci=True)
     git(path, "fetch", "-q", "origin")
     ahead = git(path, "rev-list", "--count", f"origin/{main}..{main}")
@@ -867,7 +858,7 @@ def verified_revert(repo, pr, head):
 
 def auto_try(repo, pr, by, rules, want=None, register=True):
     """按策略合并一个 PR（调用方持 MP.locked()）。返回 {"status", "text", …}，status：
-    off 策略没生效；uncovered 仓库不在 act.repos 或没登记 CI；exception 例外，仍问常浩；frozen 上一次结果不明还没核对；
+    off 策略没生效；uncovered 仓库不在覆盖范围里（mo.coverage_gap）；exception 例外，仍问常浩；frozen 上一次结果不明还没核对；
     waiting 机械检查现在没过（已登记交出的，合并官每轮再试）；capped 今天到上限；merged；failed 回读确认没合上
     （permanent：登录、权限、分支规则这类不会自己好的拒绝）；unsure 合并命令发了、回读没成功（下一轮只读核对，不重发）。
     GitHub 没给出改动文件总数或来源仓库的，和别的例外一样返回 exception（#260-P2-09）。
@@ -878,8 +869,9 @@ def auto_try(repo, pr, by, rules, want=None, register=True):
     on, why, sig = MP.active(rules)
     if not on:
         return _res("off", f"{ref} 没合并：{why}。这个 PR 仍等常浩说合并。")
-    if not (act_repos(rules).get(name) or {}).get("ci"):
-        return _res("uncovered", f"{ref} 没合并：这个仓库不在合并执行器覆盖范围里（merge_rules.json 的 act.repos，要登记了 CI）。仍等常浩说合并。")
+    gap = mo.coverage_gap(rules, repo)
+    if gap:
+        return _res("uncovered", f"{ref} 没合并：{gap}。仍等常浩说合并。")
     if MP.unsettled(repo, pr):
         return _res("frozen", f"{ref} 没合并：上一次按策略合并结果不明，还没核对清楚。合并官巡视时只读核对，不会重发，这期间不要另外合并。"
                               "PR 一直开着、版本没变的不会自己放开：要合就给它推一个新提交，再重新交出。")
@@ -1049,7 +1041,7 @@ def auto_scan(rules, open_now, settled):
     合并被 GitHub 拒绝（每个 PR 每天说一次）；合成功的默认不说，进日报（auto.notify 为 each 时每个都说）。"""
     conf = MP.auto_conf(rules)
     day = mo.now()[:10]
-    covered = lambda repo: bool((act_repos(rules).get(repo.split("/")[-1]) or {}).get("ci"))  # noqa: E731
+    covered = lambda repo: not mo.coverage_gap(rules, repo)  # noqa: E731
     said = reconcile_unsettled()                           # 1. 上次结果不明的：只读核对，不重发
     done = MP.bypassed()                                   # 2. 已合并却没经合并执行器的：留一条记录
     since = MP.active(rules)[2]["signed_at"]               # 只算这次签了以后合的：签之前（或关着的时候）合的本来就不归策略管

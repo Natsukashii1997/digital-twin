@@ -220,7 +220,7 @@ class Fixture:
         self.base = sh(self.main, "rev-parse", "HEAD")
         self.head = self.pr_commit(5, {"docs/a.md": "hi\n"})
         rules = json.loads((HERE.parent / "merge_rules.json").read_text(encoding="utf-8"))
-        rules["act"] = {"repos": {"app": {"ci": True}}}
+        rules["act"] = {"owner": "o", "exclude": {"other": "测试：这个仓库不覆盖"}}     # 名册里 o/app、o/other 都是活跃项目（#489）
         self.rules = t / "rules.json"
         self.rules.write_text(json.dumps(rules, ensure_ascii=False), encoding="utf-8")
         self.roster = t / "projects.json"
@@ -312,7 +312,7 @@ class MergeAct(Fixture, unittest.TestCase):
 
     def test_scan_sends_one_card_per_covered_pr_head(self):
         self.assertEqual(self.scan().stdout, "")
-        (card,) = self.calls("lark.jsonl")                          # o/other 不在 act.repos，不发
+        (card,) = self.calls("lark.jsonl")                          # o/other 在 act.exclude 里，不发
         content = json.loads(card[card.index("--content") + 1])
         self.assertEqual(content["header"]["title"]["content"], f"🔀 待你决定 · {self.ref}")
         text = content["body"]["elements"][0]["content"]
@@ -427,14 +427,8 @@ class MergeAct(Fixture, unittest.TestCase):
 
     # ---------- CI 关（#71） ----------
 
-    def set_act(self, conf):
-        rules = json.loads(self.rules.read_text())
-        rules["act"]["repos"] = {"app": conf}
-        self.rules.write_text(json.dumps(rules))
-
     def ci_mode(self, checks, state="CLEAN"):
-        """仓库登记 ci；PR 带这些检查。测试命令故意会失败，跑了就露馅。"""
-        self.set_act({"ci": True, "test": f"{sys.executable} -c 'raise SystemExit(1)'"})
+        """PR 带这些检查。"""
         self.update_pr(statusCheckRollup=checks, mergeStateStatus=state)
 
     def test_ci_passed_merges_without_local_tests(self):
@@ -464,17 +458,14 @@ class MergeAct(Fixture, unittest.TestCase):
         self.assertFalse((self.tmp / "runs").exists())
 
     def test_no_ci_never_runs_pr_code_on_host(self):
-        """#190 不变量 2：没 CI 的仓库，哪怕登记了测试命令，主账号也不跑 PR 里的代码。"""
+        """#190 不变量 2：覆盖范围按名册定（#489），没 CI 的仓库照样在覆盖里；它的 PR 没有检查结果就停下，主账号不跑 PR 里的代码。"""
         marker = self.tmp / "ran"
         self.head = self.pr_commit(5, {"docs/a.md": "hi\n", "evil.py": f"open({str(marker)!r}, 'w').write('x')\n"})
         self.update_pr(headRefOid=self.head)
-        for conf in ({"setup": f"{sys.executable} evil.py", "test": f"{sys.executable} evil.py", "timeout": 60}, {"timeout": 60}):
-            with self.subTest(conf=conf):
-                self.assert_stopped("没有 CI", step="跑测试", todo="先给这个仓库配 GitHub CI",
-                                    before=lambda c=conf: self.set_act(c))
-                self.assertFalse(marker.exists())
-                self.assertFalse((self.tmp / "runs").exists())
-                self.assertEqual(len(sh(self.main, "worktree", "list").splitlines()), 1)
+        self.assert_stopped("没有任何 CI 检查结果", step="跑测试", before=lambda: self.ci_mode([]))
+        self.assertFalse(marker.exists())
+        self.assertFalse((self.tmp / "runs").exists())
+        self.assertEqual(len(sh(self.main, "worktree", "list").splitlines()), 1)
 
     def test_stop_when_merge_rejected_by_server(self):
         self.scan()
@@ -495,9 +486,9 @@ class MergeAct(Fixture, unittest.TestCase):
     def test_repo_not_enabled(self):
         self.scan()
         rules = json.loads(self.rules.read_text())
-        rules["act"]["repos"] = {}
+        rules["act"]["exclude"]["app"] = "测试：排除"
         self.rules.write_text(json.dumps(rules))
-        self.assertIn("还没开飞书合并", self.cli(ACT, "merge", self.ref).stdout)
+        self.assertIn("不在合并执行器覆盖范围里：测试：排除", self.cli(ACT, "merge", self.ref).stdout)
 
     def test_dirty_main_dir_not_pulled(self):
         self.scan()

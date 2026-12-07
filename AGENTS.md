@@ -11,7 +11,7 @@
 1. **猛鬼兽（Hermes 机器人）的主动推送**：个人项目日报、AI 前沿群学习报告、AI HOT 热点榜、GitHub 周报卡片、未闭环账本的午间单和晚间单、每周一的追问基线和待决提案、skill 月度体检；常浩在飞书私聊问它的事照常答。
 2. **亚古兽的工作侧**：记忆日报、企微侧边栏汇报和多维表同步（装在 `~/.hermes/profiles/agumon/`）。
 3. **共享件**，PAIOS 也在用：
-   - 合并执行器 `hermes/scripts/merge_act.py`（装在 `~/.hermes/scripts/`）：PAIOS 合并 7 个仓库时调它的 `auto`、`revert`。
+   - 合并执行器 `hermes/scripts/merge_act.py`（装在 `~/.hermes/scripts/`）：PAIOS 合并时调它的 `auto`、`revert`；覆盖名册里常浩账号的全部活跃项目，只排除 `merge_rules.json` 的 `act.exclude`（#489）。
    - 项目名册 `projects.json`：PAIOS 的工作台、核对脚本按它认项目、拦派单。
    - 飞书发信配置 `~/Library/Application Support/DigitalTwin/owner_chat_id`、`lark_cli`：PAIOS 的早报靠它发到私聊。
    - 每日巡检 `ops/health_check.py`、工程自检 `ops/self_check.py`。

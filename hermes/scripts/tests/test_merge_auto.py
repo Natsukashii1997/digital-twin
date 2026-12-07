@@ -161,15 +161,18 @@ class Auto(Fixture, unittest.TestCase):
         self.assertEqual(self.merges_called(), [])
 
     def test_scope_change_voids_signature(self):
-        """签过之后规则里的授权范围变了（多了一个仓库、放宽了风险档）：策略自动失效，回到发卡片。"""
+        """签过之后规则里的授权范围变了（排除名单少了一个仓库、换了账号、放宽了风险档）：策略自动失效，回到发卡片。"""
         self.sign()
         rules = self.rules_now()
-        rules["act"]["repos"]["other"] = {"ci": True}
+        rules["act"]["exclude"] = {}
         self.rules.write_text(json.dumps(rules, ensure_ascii=False), encoding="utf-8")
         r = self.auto()
         self.assertEqual(r.returncode, 3)
         self.assertIn("范围哈希对不上", r.stdout)
         self.assertEqual(self.merges_called(), [])
+        self.assertNotEqual(MP.scope_sha({**self.rules_now(), "act": {"owner": "x", "exclude": {}}}), MP.scope_sha(self.rules_now()))
+        self.assertEqual(MP.scope_sha({**self.rules_now(), "act": {**self.rules_now()["act"], "note": "改了说明"}}),
+                         MP.scope_sha(self.rules_now()))                     # 说明文字不算范围
         for key, value in (("sensitive", []), ("merge_sensitive", []), ("merge_repo_sensitive", {}), ("direction_docs", ["(^|/)PRD\\.md$"]), ("append_only_docs", []), ("auto", {"tiers": ["L0", "L1", "L2", "L3"]})):
             changed = {**self.rules_now(), key: value}
             self.assertNotEqual(MP.scope_sha(changed), MP.scope_sha(self.rules_now()), key)
@@ -308,7 +311,30 @@ class Auto(Fixture, unittest.TestCase):
         self.sign()
         r = self.auto("other#9")
         self.assertEqual(r.returncode, 3)
-        self.assertIn("不在合并执行器覆盖范围里", r.stdout)
+        self.assertIn("不在合并执行器覆盖范围里：测试：这个仓库不覆盖", r.stdout)
+
+    def test_new_roster_project_covered_without_resign(self):
+        """#489：新项目进名册就覆盖，规则不用改、策略不用重签；不在名册、别的账号、冻结的项目都不覆盖。"""
+        self.sign()
+        roster = json.loads(self.roster.read_text())
+        roster["projects"] += [
+            {"id": "fresh", "path": str(self.main), "main": "main", "category": "活跃", "github": "o/fresh"},
+            {"id": "theirs", "path": str(self.main), "main": "main", "category": "活跃", "github": "x/theirs"},
+            {"id": "old", "path": str(self.main), "main": "main", "category": "冻结", "github": "o/old"}]
+        self.roster.write_text(json.dumps(roster))
+        prs = json.loads((self.fake / "prs.json").read_text())
+        for repo in ("o/fresh", "x/theirs", "o/old", "o/ghost"):
+            prs[repo] = {"7": self.pr(7, self.head, ["docs/a.md"])}
+        self.set_prs(prs)
+        r = self.auto("fresh#7")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)                # 合上了：策略没因名册变化失效
+        for ref, code, why in (("theirs#7", 3, "不属于 o 账号"), ("old#7", 3, "名册（projects.json）里没有这个活跃项目"),
+                               ("ghost#7", 1, "名册里没有 ghost")):              # 名册里根本没有的，认仓库那一步就停
+            with self.subTest(ref=ref):
+                r = self.auto(ref)
+                self.assertEqual(r.returncode, code, r.stdout + r.stderr)
+                self.assertIn(why, r.stdout)
+        self.assertEqual(len(self.merges_called()), 1)                          # 只合了 fresh
 
     def test_wrong_head_prefix_stops(self):
         self.sign()
@@ -1495,7 +1521,13 @@ class Policy(unittest.TestCase):
     def test_repo_rules_have_auto_section(self):
         self.assertEqual(self.rules["auto"]["tiers"], ["L0", "L1", "L2"])
         self.assertNotIn("L3", self.rules["auto"]["tiers"])
-        self.assertTrue(all(c.get("ci") for c in self.rules["act"]["repos"].values()))   # 覆盖的仓库都登记了 CI
+        # #489：按规则覆盖名册里常浩账号的活跃项目；没有 CI 的 postpane 排除，并写明原因
+        self.assertEqual(self.rules["act"]["owner"], "Natsukashii1997")
+        self.assertIn("#73", self.rules["act"]["exclude"]["postpane"])
+        with unittest.mock.patch.object(mo, "ROSTER", HERE.parent.parent.parent / "projects.json"):
+            covered = {r.split("/")[-1] for r in mo.covered_repos(self.rules)}
+        self.assertTrue({"agent-autoloop", "personal-ai-os", "digital-twin", "digiworld"} <= covered, covered)
+        self.assertNotIn("postpane", covered)
 
     def test_sign_then_active_then_off(self):
         self.assertEqual(MP.active(self.rules)[:2], (False, "自动合并没开（还没签）"))
@@ -1604,11 +1636,16 @@ class Policy(unittest.TestCase):
         self.assertTrue(MP.active(self.rules)[0])
 
     def test_status_gives_sign_words_when_off(self):
-        text = MP.describe(MP.status(self.rules))
+        with unittest.mock.patch.object(mo, "ROSTER", HERE.parent.parent.parent / "projects.json"):
+            text = MP.describe(MP.status(self.rules))
         self.assertIn(f"开自动合并 {self.sha[:12]}", text)
+        self.assertIn("覆盖名册里 Natsukashii1997 的全部活跃项目，新项目进名册就算", text)        # #489
+        self.assertIn("personal-ai-os", text)
+        self.assertIn("；不含 postpane）", text)
         self.assertIn("每个 PR 仍发卡片", text)
         MP.do_sign("om_1", self.rules)
-        self.assertIn("自动合并开着：L0、L1、L2", MP.describe(MP.status(self.rules)))
+        with unittest.mock.patch.object(mo, "ROSTER", HERE.parent.parent.parent / "projects.json"):
+            self.assertIn("自动合并开着：L0、L1、L2", MP.describe(MP.status(self.rules)))
 
     def test_revert_attempts_fold_first_time_and_quiet_mark(self):
         """撤回的几次尝试折成一条：first_at 留第一次的时间（找候选、比创建时间用），quiet_at 是最近一次尝试结束的记录，

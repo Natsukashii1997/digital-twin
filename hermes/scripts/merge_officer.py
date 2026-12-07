@@ -319,6 +319,29 @@ def active_repos():
     return [p["github"] for p in projects if p.get("category") == "活跃" and p.get("github")]
 
 
+def coverage_gap(rules, repo):
+    """合并执行器为什么不覆盖这个仓库（#489）；覆盖就返回空串。repo 写完整名或短名都行。
+    覆盖范围按规则定，不按名单：名册里登记了 GitHub 的活跃项目，属于 act.owner 账号、不在 act.exclude 里。
+    新项目进名册就覆盖，不用改规则、不用重签；没有 CI 的仓库照样合不了（合并前要求这个版本的检查非空且全部通过）。"""
+    act = rules.get("act") or {}
+    owner = (act.get("owner") or "").lower()
+    name = (repo or "").split("/")[-1].lower()
+    for skip, why in (act.get("exclude") or {}).items():
+        if skip.lower() == name:
+            return f"这个仓库不在合并执行器覆盖范围里：{why}"
+    for full in active_repos():
+        if (repo or "").lower() in (full.lower(), full.split("/")[-1].lower()):
+            if not owner or full.split("/")[0].lower() != owner:
+                return f"这个仓库不在合并执行器覆盖范围里：不属于 {act.get('owner') or '（规则没写 act.owner）'} 账号"
+            return ""
+    return "这个仓库不在合并执行器覆盖范围里：项目名册（projects.json）里没有这个活跃项目"
+
+
+def covered_repos(rules):
+    """合并执行器现在覆盖的仓库（完整名），给状态和日报看。"""
+    return [r for r in active_repos() if not coverage_gap(rules, r)]
+
+
 def new_row(f, rules, source, at):
     tier, sug, why = evaluate(f, rules)
     return {"evaluated_at": at, "source": source, "repo": f["repo"], "pr": str(f["pr"]), "title": f["title"],
