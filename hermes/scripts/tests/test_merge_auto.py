@@ -352,9 +352,9 @@ class Auto(Fixture, unittest.TestCase):
             with self.subTest(ref=ref):
                 r = self.auto(ref)
                 self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
-                self.assertIn("本机项目名册和 origin/main 上的不一致", r.stdout)
+                self.assertIn("本机项目名册和 GitHub 上最新的不一致", r.stdout)
         sh(self.main, "commit", "-qam", "名册")                                 # 提交了没推送也不算
-        self.assertIn("本机项目名册和 origin/main 上的不一致", self.auto("fresh#7").stdout)
+        self.assertIn("本机项目名册和 GitHub 上最新的不一致", self.auto("fresh#7").stdout)
         self.assertEqual(self.merges_called(), [])
 
     def test_roster_pr_that_widens_coverage_needs_owner(self):
@@ -386,7 +386,61 @@ class Auto(Fixture, unittest.TestCase):
                     self.assertIn("由开 PR 的会话请常浩回「合并」", r.stdout)
                 else:
                     self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                    sh(self.main, "pull", "-q", "--ff-only")                    # 合进去的名册改动拉回本机，名册才又可信
         self.assertEqual(len(self.merges_called()), 2)                          # 只合了 9、10
+
+    def test_roster_changed_on_github_is_fetched_first(self):
+        """#490 第 2 轮审查 P1-01：GitHub 上已经把项目冻结了、本机还是旧名册时，不能按旧名册继续合；取不到 GitHub 就停。"""
+        self.sign()
+        peer = self.tmp / "peer"
+        subprocess.run(["git", "clone", "-q", str(self.remote), str(peer)], check=True, capture_output=True)
+        sh(peer, "config", "user.email", "t@t")
+        sh(peer, "config", "user.name", "t")
+        roster = json.loads((peer / "projects.json").read_text())
+        roster["projects"][0]["category"] = "冻结"
+        (peer / "projects.json").write_text(json.dumps(roster))
+        sh(peer, "commit", "-qam", "冻结 app")
+        sh(peer, "push", "-q", "origin", "main")
+        r = self.auto()
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertIn("本机项目名册和 GitHub 上最新的不一致", r.stdout)
+        sh(self.main, "pull", "-q", "--ff-only")                                # 拉齐以后按新名册：app 已冻结，不覆盖
+        self.assertIn("名册（projects.json）里没有这个活跃项目", self.auto().stdout)
+        sh(self.main, "config", "--unset", f"url.{self.remote}.insteadOf")      # GitHub 连不上：换成一个不存在的地址
+        sh(self.main, "config", f"url.{self.tmp / 'gone.git'}.insteadOf", "https://github.com/o/app.git")
+        r = self.auto()
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertIn("取不到 GitHub 上最新的项目名册", r.stdout)
+        self.assertEqual(self.merges_called(), [])
+
+    def test_roster_repo_known_from_git_remote_only(self):
+        """#490 第 2 轮审查 P1-01：名册所在仓库按名册目录的 git 远端认，名册内容（如 path 字段）改成什么都不影响；认不出就不合。"""
+        import merge_officer as mo
+        roster = json.loads(self.roster.read_text())
+        roster["projects"][0]["path"] = str(self.tmp / "elsewhere")
+        self.set_roster(roster)
+        with unittest.mock.patch.object(mo, "ROSTER", self.roster):
+            self.assertEqual(mo.roster_source(), ("o/app", "projects.json", ""))
+        self.sign()
+        sh(self.main, "remote", "set-url", "origin", str(self.remote))
+        r = self.auto()
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertIn("认不出项目名册所在的 GitHub 仓库", r.stdout)
+        self.assertEqual(self.merges_called(), [])
+
+    def test_cli_short_name_must_be_unique(self):
+        """#490 第 2 轮审查 P2-01：命令入口同样不认有歧义的短名，要写完整名；完整名照常合。"""
+        self.sign()
+        roster = json.loads(self.roster.read_text())
+        roster["projects"].append({"id": "twin", "path": str(self.tmp / "twin"), "main": "main", "category": "活跃", "github": "x/app"})
+        self.set_roster(roster)
+        r = self.auto("app#5")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("名册里有 2 个仓库都叫 app", r.stdout)
+        self.assertIn("要写完整仓库名", r.stdout)
+        self.assertEqual(self.merges_called(), [])
+        r = self.auto("o/app#5")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
     def test_ambiguous_short_name_not_covered(self):
         """#489 审查 P2-01：同短名有几个仓库时短名不认，和名册顺序无关；完整名照常认。"""

@@ -323,25 +323,59 @@ def _active(projects):
     return [p["github"] for p in projects if p.get("category") == "活跃" and p.get("github")]
 
 
+def _git_out(d, *args, timeout=30):
+    r = subprocess.run(["git", "-C", d, *args], capture_output=True, text=True, timeout=timeout)
+    return r.stdout if r.returncode == 0 else None
+
+
+def roster_source():
+    """（名册所在仓库的完整名, 名册在仓库里的相对路径, 认不出的原因）。按名册目录的 git 远端认（#490 第 2 轮审查 P1-01），
+    不读名册里能被 PR 改掉的字段；认不出就是认不出，调用方一律按不可信办。"""
+    d = str(ROSTER.parent)
+    try:
+        url, prefix = _git_out(d, "config", "--get", "remote.origin.url"), _git_out(d, "rev-parse", "--show-prefix")
+    except (OSError, subprocess.SubprocessError) as e:
+        return "", "", f"读不了项目名册所在的仓库（{type(e).__name__}）"
+    m = re.search(r"github\.com[:/]([\w.-]+)/([\w.-]+?)(?:\.git)?/?$", (url or "").strip())
+    if not m or prefix is None:
+        return "", "", "认不出项目名册所在的 GitHub 仓库（名册目录的 origin 不是 GitHub 仓库）"
+    return f"{m[1]}/{m[2]}", prefix.strip() + ROSTER.name, ""
+
+
 def trusted_roster():
-    """（项目列表, 不可信的原因）。覆盖范围只认名册已提交、且和 origin/main 上一致的版本（#489 审查 P1-01）：
-    名册是合并执行器覆盖范围的来源，本机没提交、没推送或没拉齐的改动不能扩大覆盖。"""
+    """（项目列表, 不可信的原因）。覆盖范围只认 GitHub 上最新的已提交名册（#489 审查 P1-01，第 2 轮）：每次先 fetch 名册仓库的
+    main，取不到就不可信；本机名册和刚取到的 origin/main 逐字节一致才用。本机没提交、没推送、没拉齐，或远端已经冻结、
+    删掉某个项目而本机还是旧的，都不按它覆盖。"""
+    repo, rel, why = roster_source()
+    if why:
+        return [], why
     d = str(ROSTER.parent)
     try:
         local = ROSTER.read_text(encoding="utf-8")
-        pre = subprocess.run(["git", "-C", d, "rev-parse", "--show-prefix"], capture_output=True, text=True, timeout=30)
-        got = pre.returncode == 0 and subprocess.run(
-            ["git", "-C", d, "show", f"origin/main:{pre.stdout.strip()}{ROSTER.name}"], capture_output=True, text=True, timeout=30)
+        fetched = _git_out(d, "fetch", "-q", "origin", "main", timeout=120)
+        got = fetched is not None and _git_out(d, "show", f"origin/main:{rel}")
     except (OSError, subprocess.SubprocessError) as e:
         return [], f"读不了项目名册（{type(e).__name__}）"
-    if not got or got.returncode != 0:
+    if fetched is None:
+        return [], f"取不到 GitHub 上最新的项目名册（{repo} fetch 失败），先不按名册合并"
+    if got is None or got is False:
         return [], "项目名册读不到 origin/main 上的已提交版本"
-    if got.stdout != local:
-        return [], "本机项目名册和 origin/main 上的不一致（有没提交、没推送或没拉齐的改动），先拉齐名册"
+    if got != local:
+        return [], "本机项目名册和 GitHub 上最新的不一致（有没提交、没推送或没拉齐的改动），先拉齐名册"
     try:
         return json.loads(local)["projects"], ""
     except (ValueError, KeyError, TypeError):
         return [], "项目名册不是合法的 JSON"
+
+
+def resolve_repo(projects, ref):
+    """（名册条目, 认不出的原因）：完整名精确对；短名只在名册里唯一时才认，同短名几个仓库一律不认（#490 审查 P2-01）。"""
+    want = (ref or "").lower()
+    hits = [p for p in projects if p.get("github") and
+            (p["github"].lower() == want if "/" in want else p["github"].split("/")[-1].lower() == want)]
+    if len(hits) > 1:
+        return None, f"名册里有 {len(hits)} 个仓库都叫 {want}（{'、'.join(p['github'] for p in hits)}），要写完整仓库名"
+    return (hits[0], "") if hits else (None, f"名册里没有 {ref}")
 
 
 def roster_gap(rules, projects, repo):
@@ -370,11 +404,11 @@ def covered_in(rules, projects):
     return [r for r in _active(projects) if not roster_gap(rules, projects, r)]
 
 
-def coverage_gap(rules, repo):
-    """合并执行器为什么不覆盖这个仓库（#489）；覆盖就返回空串。覆盖范围按规则定、不按名单，名册只认可信版本（trusted_roster）。
-    新项目进名册就覆盖，不用改规则、不用重签；但让覆盖变大的名册改动本身不按策略合并（merge_act.roster_growth）。
-    没有 CI 的仓库照样合不了（合并前要求这个版本的检查非空且全部通过）。"""
-    projects, why = trusted_roster()
+def coverage_gap(rules, repo, snap=None):
+    """合并执行器为什么不覆盖这个仓库（#489）；覆盖就返回空串。覆盖范围按规则定、不按名单，名册只认可信版本（trusted_roster）；
+    snap 给同一轮里事先取好的 trusted_roster() 结果，免得每个仓库都 fetch 一次。新项目进名册就覆盖，不用改规则、不用重签；
+    但让覆盖变大的名册改动本身不按策略合并（merge_act.roster_growth）。没有 CI 的仓库照样合不了。"""
+    projects, why = snap or trusted_roster()
     return f"这个仓库不在合并执行器覆盖范围里：{why}" if why else roster_gap(rules, projects, repo)
 
 
@@ -382,17 +416,6 @@ def covered_repos(rules):
     """合并执行器现在覆盖的仓库（完整名），给状态和日报看；名册不可信时为空。"""
     projects, why = trusted_roster()
     return [] if why else covered_in(rules, projects)
-
-
-def roster_repo():
-    """名册所在仓库的完整名（名册文件放在哪个项目的目录里）；认不出返回空串。"""
-    try:
-        for p in json.loads(ROSTER.read_text(encoding="utf-8"))["projects"]:
-            if p.get("path") and p.get("github") and Path(p["path"]).expanduser().resolve() == ROSTER.parent.resolve():
-                return p["github"]
-    except (OSError, ValueError, KeyError, TypeError):
-        pass
-    return ""
 
 
 def new_row(f, rules, source, at):

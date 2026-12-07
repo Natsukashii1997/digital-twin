@@ -209,6 +209,9 @@ class Fixture:
         subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(self.remote)], check=True)
         self.main = t / "work/app"
         subprocess.run(["git", "clone", "-q", str(self.remote), str(self.main)], check=True, capture_output=True)
+        # origin 写成 GitHub 地址、实际指向裸仓库：执行器按名册目录的 git 远端认名册仓库（#490 第 2 轮审查）
+        sh(self.main, "remote", "set-url", "origin", "https://github.com/o/app.git")
+        sh(self.main, "config", f"url.{self.remote}.insteadOf", "https://github.com/o/app.git")
         sh(self.main, "config", "user.email", "t@t")
         sh(self.main, "config", "user.name", "t")
         (self.main / "check.py").write_text("import pathlib, sys\nsys.exit(1 if pathlib.Path('fail').exists() else 0)\n")
