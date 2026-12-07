@@ -1707,6 +1707,10 @@ class Policy(unittest.TestCase):
         self.assertIn("#73", self.rules["act"]["exclude"]["postpane"])
         with unittest.mock.patch.object(mo, "trusted_roster", REAL_ROSTER):
             covered = {r.split("/")[-1] for r in mo.covered_repos(self.rules)}
+        projects = REAL_ROSTER()[0]
+        eligible = {p["github"].split("/")[-1] for p in projects if p.get("category") == "活跃" and p.get("github")
+                    and p["github"].split("/")[0] == "Natsukashii1997"}
+        self.assertEqual(covered, eligible - {"postpane"})                  # 符合条件的活跃项目一个不漏，只少排除的 postpane
         self.assertTrue({"agent-autoloop", "personal-ai-os", "digital-twin", "digiworld"} <= covered, covered)
         self.assertNotIn("postpane", covered)
 
