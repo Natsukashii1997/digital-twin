@@ -133,7 +133,9 @@ def scope(rules):
     """决定「哪些 PR 能按策略合并」的全部内容：改了其中任何一项都要常浩重签。"""
     out = {k: rules.get(k) for k in SCOPE_KEYS}
     out["auto"] = {k: v for k, v in (rules.get("auto") or {}).items() if k != "note"}     # 说明文字不算范围
-    out["repos"] = (rules.get("act") or {}).get("repos") or {}
+    act = rules.get("act") or {}                                                       # 覆盖规则（#489）：账号和排除了哪些仓库；
+    out["act"] = {**{k: v for k, v in act.items() if k not in ("note", "exclude")},     # 说明和排除原因是给人看的，改了不用重签
+                  "exclude": sorted(k.lower() for k in act.get("exclude") or {})}
     return out
 
 
@@ -418,7 +420,8 @@ def status(rules=None):
     except Rejected as e:
         waiting, why = [], why or str(e)
     return {"active": ok, "why": why, "signature": sig, "scope_sha256": scope_sha(rules), "rules_version": rules["version"],
-            "tiers": conf.get("tiers") or [], "repos": sorted(scope(rules)["repos"]), "daily_cap": conf.get("daily_cap"),
+            "tiers": conf.get("tiers") or [], "repos": sorted(r.split("/")[-1] for r in mo.covered_repos(rules)),
+            "owner": (rules.get("act") or {}).get("owner"), "exclude": sorted((rules.get("act") or {}).get("exclude") or {}), "daily_cap": conf.get("daily_cap"),
             "merged_today": merged_count(day), "handoffs": waiting,
             "unsettled": [{k: m.get(k) for k in ("id", "repo", "pr", "head", "at", "status")} for m in unsettled()],
             "ledger": str(ledger_path()), "bad_lines": lines()[1]}
@@ -434,7 +437,8 @@ def describe(st):
         out.append(f"自动合并没生效：{st['why']}。现在每个 PR 仍发卡片等常浩点。")
         if st["tiers"]:
             out.append(f"要开：常浩在猛鬼兽私聊发「开自动合并 {st['scope_sha256'][:12]}」，范围是 {'、'.join(st['tiers'])}，"
-                       f"仓库 {'、'.join(st['repos'])}，每天最多 {st['daily_cap']} 个。")
+                       f"覆盖名册里 {st['owner']} 的全部活跃项目，新项目进名册就算（进名册的 PR 要常浩回一次合并；现在是 {'、'.join(st['repos'])}"
+                       + (f"；不含 {'、'.join(st['exclude'])}" if st["exclude"] else "") + f"），每天最多 {st['daily_cap']} 个。")
     for h in st["handoffs"]:
         out.append(f"等着合：{h['repo']}#{h['pr']}@{h['head'][:7]}（{h['by']} {h['at'][:16]} 交出）")
     for m in st["unsettled"]:
