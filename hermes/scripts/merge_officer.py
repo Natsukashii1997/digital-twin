@@ -375,7 +375,7 @@ def roster_on_github(repo, rel, ref):
     if not isinstance(got, dict) or got.get("encoding") != "base64" or not isinstance(got.get("content"), str):
         raise GhError("读 GitHub 上的项目名册：返回的不是文件内容")
     try:
-        return base64.b64decode(got["content"]).decode("utf-8")
+        return base64.b64decode(re.sub(r"\s", "", got["content"]), validate=True).decode("utf-8")   # 非法字符不忽略（第 4 轮审查 P3）
     except (ValueError, UnicodeDecodeError):
         raise GhError("读 GitHub 上的项目名册：内容解不开")
 
@@ -405,23 +405,35 @@ def trusted_roster():
 EXEC_FIELDS = ("github", "category", "path", "main")   # 合并执行器从名册读的字段（覆盖判断、本机目录、目标分支）；执行器新读一个字段要加进来
 
 
+def _exec_view(projects):
+    """（按完整仓库名小写 → 执行配置, 重复登记的仓库）。按 github 认项目（#490 第 4 轮审查），id 可以随便改，不当身份用。"""
+    view, dup = {}, set()
+    for p in projects:
+        g = (p.get("github") or "").lower()
+        if g:
+            if g in view:
+                dup.add(g)
+            view[g] = {k: p.get(k) for k in EXEC_FIELDS}
+    return view, dup
+
+
 def roster_changes(rules, before, after):
-    """名册改动里要常浩确认的（#489 审查 P1-01，#490 第 3 轮）：让覆盖变大（新增活跃项目、冻结转活跃、改仓库），或改了
-    覆盖中项目的执行配置（EXEC_FIELDS 里的 path、main 等）。缩小覆盖、只改说明的不算。返回理由列表。"""
+    """名册改动里要常浩确认的（#489 审查 P1-01，#490 第 3、4 轮）：覆盖范围有任何变化（新增、冻结转活跃、冻结、删除、改仓库），
+    或覆盖中项目的执行配置（EXEC_FIELDS：github、category、path、main）变了。项目按完整仓库名对照，不按可改的 id；
+    同一个仓库在名册里登记两次也要确认。排除名单里本来不覆盖的项目、只改说明的，照常。返回理由列表。"""
+    b_cov, a_cov = {r.lower() for r in covered_in(rules, before)}, {r.lower() for r in covered_in(rules, after)}
+    (b_view, b_dup), (a_view, a_dup) = _exec_view(before), _exec_view(after)
     out = []
-    grown = sorted(set(covered_in(rules, after)) - set(covered_in(rules, before)))
-    if grown:
-        out.append(f"合并执行器会多覆盖 {'、'.join(grown)}：新项目准入要常浩确认")
-    cov = {r.lower() for r in covered_in(rules, before) + covered_in(rules, after)}
-    old = {p.get("id") or p.get("github"): p for p in before}
-    moved = []
-    for p in after:
-        q = old.get(p.get("id") or p.get("github"))
-        in_cov = q is not None and ((q.get("github") or "").lower() in cov or (p.get("github") or "").lower() in cov)
-        if in_cov and any(p.get(k) != q.get(k) for k in EXEC_FIELDS):
-            moved.append(str(p.get("id") or p.get("github")))
+    if a_cov - b_cov:
+        out.append(f"合并执行器会多覆盖 {'、'.join(sorted(a_cov - b_cov))}：新项目准入要常浩确认")
+    if b_cov - a_cov:
+        out.append(f"合并执行器会不再覆盖 {'、'.join(sorted(b_cov - a_cov))}：退出覆盖要常浩确认")
+    moved = sorted(g for g in b_cov & a_cov if b_view.get(g) != a_view.get(g))
     if moved:
         out.append(f"改了覆盖中项目 {'、'.join(moved)} 的执行配置（{'、'.join(EXEC_FIELDS)}）：要常浩确认")
+    dup = sorted(a_dup - b_dup)
+    if dup:
+        out.append(f"名册里 {'、'.join(dup)} 登记了不止一次：要常浩确认")
     return out
 
 

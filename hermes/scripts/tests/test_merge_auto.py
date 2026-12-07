@@ -358,8 +358,9 @@ class Auto(Fixture, unittest.TestCase):
         self.assertEqual(self.merges_called(), [])
 
     def test_roster_pr_that_widens_coverage_needs_owner(self):
-        """#489 审查 P1-01，#490 第 3 轮：名册是覆盖范围和执行配置的来源。让覆盖变大（新增活跃项目、冻结转活跃）、改覆盖中项目的
-        path 或 main 的名册 PR 不按策略合并，交常浩回「合并」；只改说明、缩小覆盖的照常按策略合并。都从 auto 入口走。"""
+        """#489 审查 P1-01，#490 第 3、4 轮：名册是覆盖范围和执行配置的来源。覆盖有任何增减（新增、冻结转活跃、冻结、删除）、
+        改覆盖中项目的 path 或 main（连 id 一起改也算）、同一仓库登记两次的名册 PR 不按策略合并，交常浩回「合并」；
+        只改说明、删掉排除名单里本来不覆盖的项目，照常按策略合并。都从 auto 入口走。"""
         self.sign()
         thaw = json.loads(self.roster.read_text())
         thaw["projects"].append({"id": "old", "path": str(self.main), "main": "main", "category": "冻结", "github": "o/old"})
@@ -372,10 +373,15 @@ class Auto(Fixture, unittest.TestCase):
         cases = [(7, lambda ps: ps.append({"id": "fresh", "path": str(self.main), "main": "main", "category": "活跃", "github": "o/fresh"}),
                   "合并执行器会多覆盖 o/fresh：新项目准入要常浩确认"),
                  (8, lambda ps: ps[-1].update(category="活跃"), "合并执行器会多覆盖 o/old"),
-                 (9, lambda ps: ps[0].update(main="dev"), "改了覆盖中项目 app 的执行配置"),
-                 (10, lambda ps: ps[0].update(path=str(self.tmp / "elsewhere")), "改了覆盖中项目 app 的执行配置"),
-                 (11, lambda ps: ps[0].update(notes="只改说明"), ""),
-                 (12, lambda ps: ps.remove(next(p for p in ps if p["id"] == "other")), "")]
+                 (9, lambda ps: ps[0].update(main="dev"), "改了覆盖中项目 o/app 的执行配置"),
+                 (10, lambda ps: ps[0].update(path=str(self.tmp / "elsewhere")), "改了覆盖中项目 o/app 的执行配置"),
+                 (11, lambda ps: ps[0].update(id="app-v2", path=str(self.tmp / "elsewhere"), main="dev"),
+                  "改了覆盖中项目 o/app 的执行配置"),                                  # 连 id 一起改也认得出（第 4 轮审查）
+                 (12, lambda ps: ps[0].update(category="冻结"), "合并执行器会不再覆盖 o/app：退出覆盖要常浩确认"),
+                 (13, lambda ps: ps.pop(0), "合并执行器会不再覆盖 o/app"),           # 删掉覆盖中的项目
+                 (14, lambda ps: ps.append(dict(ps[0], id="app-copy")), "名册里 o/app 登记了不止一次"),
+                 (15, lambda ps: ps[0].update(notes="只改说明"), ""),
+                 (16, lambda ps: ps.remove(next(p for p in ps if p["id"] == "other")), "")]   # 排除名单里本来不覆盖的，删掉照合
         for number, fn, why in cases:
             with self.subTest(pr=number):
                 base = sh(self.main, "rev-parse", "HEAD")
@@ -391,7 +397,7 @@ class Auto(Fixture, unittest.TestCase):
                 else:
                     self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
                     sh(self.main, "pull", "-q", "--ff-only")                    # 合进去的名册改动拉回本机，名册才又可信
-        self.assertEqual(len(self.merges_called()), 2)                          # 只合了 11、12
+        self.assertEqual(len(self.merges_called()), 2)                          # 只合了 15、16
 
     def test_roster_changed_on_github_is_fetched_first(self):
         """#490 第 2、3 轮审查 P1-01：GitHub 上已经把项目冻结了、本机还是旧名册时，不能按旧名册继续合；本机 git 的取远端配置
