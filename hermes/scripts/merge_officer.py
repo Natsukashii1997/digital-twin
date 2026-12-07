@@ -16,7 +16,7 @@
 
 scan 每一轮（定时任务这样跑）：
   1. 判定新的「PR × 版本」，给已关闭的 PR 补结局；
-  2. 策略没生效（merge_policy.active 为否）：act.repos 里开着的 PR 版本各发一张卡片，等常浩点（#67）；
+  2. 策略没生效（merge_policy.active 为否）：覆盖范围里（coverage_gap，#489）开着的 PR 版本各发一张卡片，等常浩点（#67）；
      策略生效：只给例外（问常浩）发卡片，其余交给 merge_act.auto_scan 按策略合并（交出过、机械检查全过才合）。
      发没发过按卡片记录算：判定之后才变成例外（加了 needs-info）、或策略后来关了的，下一轮补发；
   3. 策略生效时，发现覆盖仓库的 PR 已经合并、账本里却没有合并执行器的记录，记一条 bypass（没经合并执行器）；
@@ -319,27 +319,80 @@ def active_repos():
     return [p["github"] for p in projects if p.get("category") == "活跃" and p.get("github")]
 
 
-def coverage_gap(rules, repo):
-    """合并执行器为什么不覆盖这个仓库（#489）；覆盖就返回空串。repo 写完整名或短名都行。
-    覆盖范围按规则定，不按名单：名册里登记了 GitHub 的活跃项目，属于 act.owner 账号、不在 act.exclude 里。
-    新项目进名册就覆盖，不用改规则、不用重签；没有 CI 的仓库照样合不了（合并前要求这个版本的检查非空且全部通过）。"""
+def _active(projects):
+    return [p["github"] for p in projects if p.get("category") == "活跃" and p.get("github")]
+
+
+def trusted_roster():
+    """（项目列表, 不可信的原因）。覆盖范围只认名册已提交、且和 origin/main 上一致的版本（#489 审查 P1-01）：
+    名册是合并执行器覆盖范围的来源，本机没提交、没推送或没拉齐的改动不能扩大覆盖。"""
+    d = str(ROSTER.parent)
+    try:
+        local = ROSTER.read_text(encoding="utf-8")
+        pre = subprocess.run(["git", "-C", d, "rev-parse", "--show-prefix"], capture_output=True, text=True, timeout=30)
+        got = pre.returncode == 0 and subprocess.run(
+            ["git", "-C", d, "show", f"origin/main:{pre.stdout.strip()}{ROSTER.name}"], capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError) as e:
+        return [], f"读不了项目名册（{type(e).__name__}）"
+    if not got or got.returncode != 0:
+        return [], "项目名册读不到 origin/main 上的已提交版本"
+    if got.stdout != local:
+        return [], "本机项目名册和 origin/main 上的不一致（有没提交、没推送或没拉齐的改动），先拉齐名册"
+    try:
+        return json.loads(local)["projects"], ""
+    except (ValueError, KeyError, TypeError):
+        return [], "项目名册不是合法的 JSON"
+
+
+def roster_gap(rules, projects, repo):
+    """按给定的名册判覆盖（#489）：活跃、登记了 GitHub、属于 act.owner 账号、不在 act.exclude 里的项目覆盖；覆盖就返回空串。
+    repo 写完整名就按完整名精确对；写短名只在名册里唯一时才认，同短名有几个仓库的一律不认（审查 P2-01）。"""
     act = rules.get("act") or {}
     owner = (act.get("owner") or "").lower()
-    name = (repo or "").split("/")[-1].lower()
+    want = (repo or "").lower()
+    name = want.split("/")[-1]
+    head = "这个仓库不在合并执行器覆盖范围里："
     for skip, why in (act.get("exclude") or {}).items():
         if skip.lower() == name:
-            return f"这个仓库不在合并执行器覆盖范围里：{why}"
-    for full in active_repos():
-        if (repo or "").lower() in (full.lower(), full.split("/")[-1].lower()):
-            if not owner or full.split("/")[0].lower() != owner:
-                return f"这个仓库不在合并执行器覆盖范围里：不属于 {act.get('owner') or '（规则没写 act.owner）'} 账号"
-            return ""
-    return "这个仓库不在合并执行器覆盖范围里：项目名册（projects.json）里没有这个活跃项目"
+            return head + why
+    active = _active(projects)
+    hits = [f for f in active if (f.lower() == want if "/" in want else f.split("/")[-1].lower() == name)]
+    if len(hits) > 1:
+        return head + f"名册里有 {len(hits)} 个活跃项目都叫 {name}（{'、'.join(hits)}），要写完整仓库名"
+    if not hits:
+        return head + "项目名册（projects.json）里没有这个活跃项目"
+    if not owner or hits[0].split("/")[0].lower() != owner:
+        return head + f"不属于 {act.get('owner') or '（规则没写 act.owner）'} 账号"
+    return ""
+
+
+def covered_in(rules, projects):
+    return [r for r in _active(projects) if not roster_gap(rules, projects, r)]
+
+
+def coverage_gap(rules, repo):
+    """合并执行器为什么不覆盖这个仓库（#489）；覆盖就返回空串。覆盖范围按规则定、不按名单，名册只认可信版本（trusted_roster）。
+    新项目进名册就覆盖，不用改规则、不用重签；但让覆盖变大的名册改动本身不按策略合并（merge_act.roster_growth）。
+    没有 CI 的仓库照样合不了（合并前要求这个版本的检查非空且全部通过）。"""
+    projects, why = trusted_roster()
+    return f"这个仓库不在合并执行器覆盖范围里：{why}" if why else roster_gap(rules, projects, repo)
 
 
 def covered_repos(rules):
-    """合并执行器现在覆盖的仓库（完整名），给状态和日报看。"""
-    return [r for r in active_repos() if not coverage_gap(rules, r)]
+    """合并执行器现在覆盖的仓库（完整名），给状态和日报看；名册不可信时为空。"""
+    projects, why = trusted_roster()
+    return [] if why else covered_in(rules, projects)
+
+
+def roster_repo():
+    """名册所在仓库的完整名（名册文件放在哪个项目的目录里）；认不出返回空串。"""
+    try:
+        for p in json.loads(ROSTER.read_text(encoding="utf-8"))["projects"]:
+            if p.get("path") and p.get("github") and Path(p["path"]).expanduser().resolve() == ROSTER.parent.resolve():
+                return p["github"]
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return ""
 
 
 def new_row(f, rules, source, at):

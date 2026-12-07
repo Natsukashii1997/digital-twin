@@ -318,6 +318,24 @@ def git(cwd, *args, timeout=120):
     return r.stdout.strip()
 
 
+def roster_growth(repo, f, rules, path, main):
+    """#489 审查 P1-01：名册是合并执行器覆盖范围的来源，让覆盖变大的名册改动（新增活跃项目、冻结转活跃、改 GitHub 仓库）
+    不按策略合并，新项目准入由常浩回一次「合并」；之后这个项目的 PR 不用再问、策略不用重签。缩小覆盖、不影响覆盖的改动照常。
+    只取 Git 对象（fetch 主分支和 refs/pull/<号>/head 后 git show），不检出、不运行；核对不了按例外办。返回例外理由列表。"""
+    if (mo.roster_repo() or "").lower() != repo.lower():
+        return []
+    rel = mo.ROSTER.name
+    if rel not in f["paths"]:
+        return []
+    try:
+        git(path, "fetch", "-q", "origin", main, f"refs/pull/{f['pr']}/head")
+        before, after = (json.loads(git(path, "show", f"{sha}:{rel}"))["projects"] for sha in (f["base_sha"], f["head_sha"]))
+        grown = sorted(set(mo.covered_in(rules, after)) - set(mo.covered_in(rules, before)))
+    except (Stop, ValueError, KeyError, TypeError) as e:
+        return [f"改了项目名册，核对不了它会不会扩大合并执行器的覆盖范围（{getattr(e, 'why', type(e).__name__)}）"]
+    return [f"改了项目名册，合并执行器会多覆盖 {'、'.join(grown)}：新项目准入要常浩确认"] if grown else []
+
+
 def project_of(name):
     for p in json.loads(mo.ROSTER.read_text(encoding="utf-8"))["projects"]:
         if (p.get("github") or "").split("/")[-1] == name:
@@ -892,9 +910,10 @@ def auto_try(repo, pr, by, rules, want=None, register=True):
             raise stop
         tier, sug, reasons = mo.evaluate(f, rules)
         exc = mo.exception_reasons(f, rules)
-        out = exc and _res("exception", f"{ref} 属于例外，不按策略合并，仍要常浩决定：{'；'.join(exc)}。"
-                           + ("L3 不走飞书合并，在电脑上处理。" if tier == "L3" else "合并官巡视时会发卡片给常浩。"),
-                           tier=tier, reasons=exc)
+        grow = [] if exc else roster_growth(repo, f, rules, path, main)   # 合并官不会为它发卡片：由开 PR 的会话请常浩回「合并」
+        out = (exc or grow) and _res("exception", f"{ref} 属于例外，不按策略合并，仍要常浩决定：{'；'.join(exc or grow)}。"
+                                     + ("L3 不走飞书合并，在电脑上处理。" if tier == "L3" else "合并官巡视时会发卡片给常浩。" if exc
+                                        else "由开 PR 的会话请常浩回「合并」。"), tier=tier, reasons=exc or grow)
         return f, tier, sug, reasons, out or None
 
     f, tier, sug, reasons, exc = judge(p)

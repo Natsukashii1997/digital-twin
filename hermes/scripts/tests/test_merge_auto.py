@@ -171,6 +171,9 @@ class Auto(Fixture, unittest.TestCase):
         self.assertIn("范围哈希对不上", r.stdout)
         self.assertEqual(self.merges_called(), [])
         self.assertNotEqual(MP.scope_sha({**self.rules_now(), "act": {"owner": "x", "exclude": {}}}), MP.scope_sha(self.rules_now()))
+        said = lambda why: {**self.rules_now(), "act": {"owner": "o", "exclude": {"other": why}}}  # noqa: E731
+        self.assertEqual(MP.scope_sha(said("原因甲")), MP.scope_sha(said("换了说法")))   # 排除原因是给人看的，不算范围（审查 P3-01）
+        self.assertNotEqual(MP.scope_sha(said("原因甲")), MP.scope_sha({**said("x"), "act": {"owner": "o", "exclude": {"Other2": "x"}}}))
         self.assertEqual(MP.scope_sha({**self.rules_now(), "act": {**self.rules_now()["act"], "note": "改了说明"}}),
                          MP.scope_sha(self.rules_now()))                     # 说明文字不算范围
         for key, value in (("sensitive", []), ("merge_sensitive", []), ("merge_repo_sensitive", {}), ("direction_docs", ["(^|/)PRD\\.md$"]), ("append_only_docs", []), ("auto", {"tiers": ["L0", "L1", "L2", "L3"]})):
@@ -321,7 +324,7 @@ class Auto(Fixture, unittest.TestCase):
             {"id": "fresh", "path": str(self.main), "main": "main", "category": "活跃", "github": "o/fresh"},
             {"id": "theirs", "path": str(self.main), "main": "main", "category": "活跃", "github": "x/theirs"},
             {"id": "old", "path": str(self.main), "main": "main", "category": "冻结", "github": "o/old"}]
-        self.roster.write_text(json.dumps(roster))
+        self.set_roster(roster)
         prs = json.loads((self.fake / "prs.json").read_text())
         for repo in ("o/fresh", "x/theirs", "o/old", "o/ghost"):
             prs[repo] = {"7": self.pr(7, self.head, ["docs/a.md"])}
@@ -335,6 +338,81 @@ class Auto(Fixture, unittest.TestCase):
                 self.assertEqual(r.returncode, code, r.stdout + r.stderr)
                 self.assertIn(why, r.stdout)
         self.assertEqual(len(self.merges_called()), 1)                          # 只合了 fresh
+
+    def test_uncommitted_roster_never_widens_coverage(self):
+        """#489 审查 P1-01：本机名册没提交、没推送的改动不算数，覆盖范围只认和 origin/main 一致的名册。"""
+        self.sign()
+        roster = json.loads(self.roster.read_text())
+        roster["projects"].append({"id": "fresh", "path": str(self.main), "main": "main", "category": "活跃", "github": "o/fresh"})
+        self.roster.write_text(json.dumps(roster))                              # 只改本机文件
+        prs = json.loads((self.fake / "prs.json").read_text())
+        prs["o/fresh"] = {"7": self.pr(7, self.head, ["docs/a.md"])}
+        self.set_prs(prs)
+        for ref in ("fresh#7", "app#5"):                                        # 名册不可信时谁都不合，连原来覆盖的也停
+            with self.subTest(ref=ref):
+                r = self.auto(ref)
+                self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+                self.assertIn("本机项目名册和 origin/main 上的不一致", r.stdout)
+        sh(self.main, "commit", "-qam", "名册")                                 # 提交了没推送也不算
+        self.assertIn("本机项目名册和 origin/main 上的不一致", self.auto("fresh#7").stdout)
+        self.assertEqual(self.merges_called(), [])
+
+    def test_roster_pr_that_widens_coverage_needs_owner(self):
+        """#489 审查 P1-01：名册是覆盖范围的来源。让覆盖变大的名册 PR（新增活跃项目、冻结转活跃）不按策略合并，交常浩回「合并」；
+        不影响覆盖或缩小覆盖的名册 PR 照常按策略合并。"""
+        self.sign()
+        base = json.loads(self.roster.read_text())
+        grow = {"projects": base["projects"] + [
+            {"id": "fresh", "path": str(self.main), "main": "main", "category": "活跃", "github": "o/fresh"}]}
+        thaw = {"projects": base["projects"] + [
+            {"id": "old", "path": str(self.main), "main": "main", "category": "冻结", "github": "o/old"}]}
+        self.set_roster(thaw)
+        self.base = sh(self.main, "rev-parse", "HEAD")
+        woken = json.loads(json.dumps(thaw))
+        woken["projects"][-1]["category"] = "活跃"
+        same = json.loads(json.dumps(thaw))
+        same["projects"][0]["notes"] = "只改说明"
+        shrink = {"projects": [p for p in thaw["projects"] if p["id"] != "other"]}
+        for number, data, grown in ((7, grow, "o/fresh"), (8, woken, "o/old"), (9, same, ""), (10, shrink, "")):
+            with self.subTest(pr=number):
+                head = self.pr_commit(number, {"projects.json": json.dumps(data)})
+                prs = json.loads((self.fake / "prs.json").read_text())
+                prs["o/app"][str(number)] = self.pr(number, head, ["projects.json"], baseRefOid=self.base)
+                self.set_prs(prs)
+                r = self.auto(f"app#{number}")
+                if grown:
+                    self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+                    self.assertIn(f"合并执行器会多覆盖 {grown}：新项目准入要常浩确认", r.stdout)
+                    self.assertIn("由开 PR 的会话请常浩回「合并」", r.stdout)
+                else:
+                    self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(len(self.merges_called()), 2)                          # 只合了 9、10
+
+    def test_ambiguous_short_name_not_covered(self):
+        """#489 审查 P2-01：同短名有几个仓库时短名不认，和名册顺序无关；完整名照常认。"""
+        import merge_officer as mo
+        rules = {"act": {"owner": "o", "exclude": {}}}
+        a = {"id": "a", "category": "活跃", "github": "o/foo"}
+        b = {"id": "b", "category": "活跃", "github": "x/foo"}
+        for projects in ([a, b], [b, a]):
+            with self.subTest(order=[p["github"] for p in projects]):
+                self.assertIn("名册里有 2 个活跃项目都叫 foo", mo.roster_gap(rules, projects, "foo"))
+                self.assertEqual(mo.roster_gap(rules, projects, "o/foo"), "")
+                self.assertIn("不属于 o 账号", mo.roster_gap(rules, projects, "x/foo"))
+                self.assertEqual(mo.covered_in(rules, projects), ["o/foo"])
+
+    def test_no_checks_never_merges_by_policy(self):
+        """#489 审查 P2-04：覆盖范围按名册定以后，没有 CI 的覆盖仓库按策略合并时也必然停下：不发合并请求、不记要合、不跑 PR 代码。"""
+        marker = self.tmp / "ran"
+        self.head = self.pr_commit(5, {"docs/a.md": "hi\n", "evil.py": f"open({str(marker)!r}, 'w').write('x')\n"})
+        self.update_pr(headRefOid=self.head, statusCheckRollup=[])
+        self.sign()
+        r = self.auto()
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("没有任何 CI 检查结果", r.stdout)
+        self.assertEqual(self.merges_called(), [])
+        self.assertNotIn("intent", self.events())
+        self.assertFalse(marker.exists())
 
     def test_wrong_head_prefix_stops(self):
         self.sign()
@@ -1495,6 +1573,11 @@ class Auto(Fixture, unittest.TestCase):
         self.assertEqual(len(self.reverts_called()), 2)
 
 
+def REAL_ROSTER():
+    """仓库里的真名册当作可信版本（CI 的检出里没有 origin/main，可信核对另有夹具测）。"""
+    return json.loads((HERE.parent.parent.parent / "projects.json").read_text(encoding="utf-8"))["projects"], ""
+
+
 class Policy(unittest.TestCase):
     """签署：常浩在私聊发「开自动合并 <范围哈希前 12 位>」。回读核验打桩，其余走真逻辑。"""
 
@@ -1524,7 +1607,7 @@ class Policy(unittest.TestCase):
         # #489：按规则覆盖名册里常浩账号的活跃项目；没有 CI 的 postpane 排除，并写明原因
         self.assertEqual(self.rules["act"]["owner"], "Natsukashii1997")
         self.assertIn("#73", self.rules["act"]["exclude"]["postpane"])
-        with unittest.mock.patch.object(mo, "ROSTER", HERE.parent.parent.parent / "projects.json"):
+        with unittest.mock.patch.object(mo, "trusted_roster", REAL_ROSTER):
             covered = {r.split("/")[-1] for r in mo.covered_repos(self.rules)}
         self.assertTrue({"agent-autoloop", "personal-ai-os", "digital-twin", "digiworld"} <= covered, covered)
         self.assertNotIn("postpane", covered)
@@ -1636,15 +1719,15 @@ class Policy(unittest.TestCase):
         self.assertTrue(MP.active(self.rules)[0])
 
     def test_status_gives_sign_words_when_off(self):
-        with unittest.mock.patch.object(mo, "ROSTER", HERE.parent.parent.parent / "projects.json"):
+        with unittest.mock.patch.object(mo, "trusted_roster", REAL_ROSTER):
             text = MP.describe(MP.status(self.rules))
         self.assertIn(f"开自动合并 {self.sha[:12]}", text)
-        self.assertIn("覆盖名册里 Natsukashii1997 的全部活跃项目，新项目进名册就算", text)        # #489
+        self.assertIn("覆盖名册里 Natsukashii1997 的全部活跃项目，新项目进名册就算（进名册的 PR 要常浩回一次合并；现在是", text)        # #489
         self.assertIn("personal-ai-os", text)
         self.assertIn("；不含 postpane）", text)
         self.assertIn("每个 PR 仍发卡片", text)
         MP.do_sign("om_1", self.rules)
-        with unittest.mock.patch.object(mo, "ROSTER", HERE.parent.parent.parent / "projects.json"):
+        with unittest.mock.patch.object(mo, "trusted_roster", REAL_ROSTER):
             self.assertIn("自动合并开着：L0、L1、L2", MP.describe(MP.status(self.rules)))
 
     def test_revert_attempts_fold_first_time_and_quiet_mark(self):

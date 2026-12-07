@@ -214,6 +214,11 @@ class Fixture:
         (self.main / "check.py").write_text("import pathlib, sys\nsys.exit(1 if pathlib.Path('fail').exists() else 0)\n")
         (self.main / "README.md").write_text("v1\n")
         (self.main / "fixture-id").write_text(os.urandom(8).hex() + "\n")   # 每个夹具的提交号都不一样：全量并行跑时，
+        # 名册放在 app 的仓库里、提交并推上去：执行器只认和 origin/main 一致的名册（#489 审查 P1-01），名册所在仓库就是 o/app
+        self.roster = self.main / "projects.json"
+        self.roster.write_text(json.dumps({"projects": [
+            {"id": "app", "path": str(self.main), "main": "main", "category": "活跃", "github": "o/app"},
+            {"id": "other", "path": str(t / "other"), "main": "main", "category": "活跃", "github": "o/other"}]}))
         sh(self.main, "add", ".")                                           # 别的分片同一秒建的夹具不会撞上同一个版本号（查进程表靠它认请求）
         sh(self.main, "commit", "-qm", "init")
         sh(self.main, "push", "-q", "origin", "main")
@@ -223,16 +228,18 @@ class Fixture:
         rules["act"] = {"owner": "o", "exclude": {"other": "测试：这个仓库不覆盖"}}     # 名册里 o/app、o/other 都是活跃项目（#489）
         self.rules = t / "rules.json"
         self.rules.write_text(json.dumps(rules, ensure_ascii=False), encoding="utf-8")
-        self.roster = t / "projects.json"
-        self.roster.write_text(json.dumps({"projects": [
-            {"id": "app", "path": str(self.main), "main": "main", "category": "活跃", "github": "o/app"},
-            {"id": "other", "path": str(t / "other"), "main": "main", "category": "活跃", "github": "o/other"}]}))
         self.shadow = t / "shadow"
         self.set_prs({"o/app": {"5": self.pr(5, self.head, ["docs/a.md"])}, "o/other": {"9": self.pr(9, "9" * 40, ["x.md"])}})
         self.guard()
 
     def tearDown(self):
         subprocess.run(["rm", "-rf", str(self.tmp)], check=False)
+
+    def set_roster(self, data):
+        """改名册并提交、推到主分支（可信的名册）。"""
+        self.roster.write_text(json.dumps(data))
+        sh(self.main, "commit", "-qam", "名册")
+        sh(self.main, "push", "-q", "origin", "main")
 
     def pr_commit(self, number, files, parent="main"):
         """在一个分支上做提交、推到裸仓库，并建 GitHub 那样的 refs/pull/<号>/head。"""
