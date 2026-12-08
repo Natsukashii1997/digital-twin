@@ -1159,8 +1159,9 @@ def record_bypasses(rules, settled, since):
         return
     timeline, why = MP.coverage_timeline(rules, since)
     for r in cands:
-        rest = {"title": r["title"], "head": r["outcome_head"], "tier": r["tier"], "suggestion": r["suggestion"],
-                "merged_at": r["outcome_at"], "policy_signed_at": since}
+        seen = r["head_sha"] == r["outcome_head"]           # 合进去的版本巡视看到过没有；没看到就不拿旧版本的判定顶（#498 审查 P2-07）
+        rest = {"title": r["title"], "head": r["outcome_head"], "tier": r["tier"] if seen else "未判定",
+                "suggestion": r["suggestion"] if seen else "未判定", "merged_at": r["outcome_at"], "policy_signed_at": since}
         if not r["outcome_at"]:                            # GitHub 说合了却没给合并时间：核对不了，记待核实，不会自动结算（#498 审查 P1-01 D）
             MP.append({"event": "bypass_unknown", "repo": r["repo"], "pr": r["pr"], **rest, "why": "GitHub 没给合并时间",
                        "note": "PR 已合并、账本里没有合并执行器的记录；GitHub 没给合并时间，核对不了是不是签署后、在覆盖里合的，待人工核实"})

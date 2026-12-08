@@ -1565,6 +1565,36 @@ class Auto(Fixture, unittest.TestCase):
         self.assertEqual(self.events_of("bypass", "bypass_cleared"), [])
         self.assertEqual(len(self.events_of("bypass_unknown")), 1)
 
+    def test_unknown_roster_repo_does_not_crash_scan(self):
+        """#498 第 5 轮审查 P1-01 F：记绕过时认不出名册仓库（origin 不是 GitHub 地址）：巡视不崩，记待核实并写明原因。"""
+        self.sign()
+        self.scan()
+        self.update_pr(state="MERGED", mergedAt="2026-11-07T10:05:00Z")
+        sh(self.main, "remote", "set-url", "origin", "file:///nowhere/app.git")
+        self.scan()
+        (u,) = self.events_of("bypass_unknown")
+        self.assertTrue(u["why"].startswith("认不出名册仓库"), u["why"])
+
+    def test_merged_with_closed_time_only_uses_it(self):
+        """#498 第 5 轮审查 P1-01 D 口径：已合并的 PR 只给了 closedAt（合并就是关闭，两者是同一刻）：用它当合并时间，照常判。"""
+        self.sign()
+        self.scan()
+        self.update_pr(state="MERGED", closedAt="2026-11-07T10:05:00Z")      # 没有 mergedAt
+        self.scan()
+        (b,) = self.bypasses()
+        self.assertEqual(b["merged_at"], "2026-11-07T10:05:00Z")
+        self.assertEqual(self.events_of("bypass_unknown"), [])
+
+    def test_bypass_for_unseen_head_has_no_borrowed_verdict(self):
+        """#498 第 5 轮审查 P2-07：巡视只看到过版本 A，合进去的是没被看到的版本 C：绕过记 C，风险档和建议写「未判定」，不拿 A 的顶。"""
+        self.sign()
+        self.scan()                                                  # 看到 A
+        head_c = self.pr_commit(5, {"docs/a.md": "C\n"})
+        self.update_pr(state="MERGED", mergedAt="2026-11-07T10:05:00Z", headRefOid=head_c)
+        self.scan()
+        (b,) = self.bypasses()
+        self.assertEqual((b["head"], b["tier"], b["suggestion"]), (head_c, "未判定", "未判定"))
+
     def test_one_bypass_per_pr_even_with_several_heads(self):
         """#498 第 4 轮审查 P2-06：同一个 PR 被巡视看到过两个版本、最后合了：只记一条绕过，记合进去的那个版本。"""
         self.sign()

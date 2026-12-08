@@ -362,11 +362,11 @@ def coverage_timeline(rules, signed_at):
     """合并执行器的覆盖范围随时间怎么变（#491）：[(名册这一版进 main 的时间, 这一版覆盖的仓库小写集合)]，按时间从早到晚。
     按 GitHub 上 main 里名册文件的提交历史算（提交时间用提交者时间，squash 合并就是合进 main 的时间），往前翻到签署时间之前
     那一版为止；各版内容按提交号缓存在 roster-history.json。覆盖按现在的规则（act.owner、act.exclude）算：规则改了要重签，
-    签署时间之前的不归策略管。名册仓库认不出、读不到、读不全返回 None（调用方说明「核对不了」，不当成在覆盖里或不在）。
-    调用方持 locked()。"""
+    签署时间之前的不归策略管。返回 (时间线, 读不到的原因)：名册仓库认不出、读不到、读不全、历史是空的，时间线为 None、
+    原因写明（调用方记待核实，不当成在覆盖里或不在，#498 审查 P1-01）。调用方持 locked()。"""
     src, rel, why = mo.roster_source()
     if why:
-        return None
+        return None, f"认不出名册仓库（{why}）"
     path = home() / "roster-history.json"
     try:
         cache = _read_json(path, lambda: {"projects": {}}).get("projects")
