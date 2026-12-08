@@ -1153,19 +1153,19 @@ def record_bypasses(rules, settled, since):
         return
     timeline = MP.coverage_timeline(rules, since)
     for r in cands:
-        rec = {"repo": r["repo"], "pr": r["pr"], "title": r["title"], "head": r["outcome_head"], "tier": r["tier"],
-               "suggestion": r["suggestion"], "merged_at": r["outcome_at"], "policy_signed_at": since}
+        rest = {"title": r["title"], "head": r["outcome_head"], "tier": r["tier"], "suggestion": r["suggestion"],
+                "merged_at": r["outcome_at"], "policy_signed_at": since}
         if timeline is None:
-            MP.append({"event": "bypass_unknown", **rec,
+            MP.append({"event": "bypass_unknown", "repo": r["repo"], "pr": r["pr"], **rest,
                        "note": "PR 已合并、账本里没有合并执行器的记录；名册历史读不到，核对不了合并那一刻在不在覆盖里，待核实"})
         elif MP.covered_at(timeline, r["repo"], r["outcome_at"]):
-            MP.append({"event": "bypass", **rec, "note": BYPASS_NOTE})
+            MP.append({"event": "bypass", "repo": r["repo"], "pr": r["pr"], **rest, "note": BYPASS_NOTE})
     if timeline is None:
         return
     for (repo, pr), u in unknown.items():                 # 以前读不到历史的：这一轮读到了，结算
-        rec = {k: u.get(k) for k in ("repo", "pr", "title", "head", "tier", "suggestion", "merged_at", "policy_signed_at")}
+        rest = {k: u.get(k) for k in ("title", "head", "tier", "suggestion", "merged_at", "policy_signed_at")}
         if MP.covered_at(timeline, repo, u["merged_at"]):
-            MP.append({"event": "bypass", **rec, "note": BYPASS_NOTE + "（名册历史之前读不到，这一轮核实）"})
+            MP.append({"event": "bypass", "repo": repo, "pr": pr, **rest, "note": BYPASS_NOTE + "（名册历史之前读不到，这一轮核实）"})
         else:
             MP.append({"event": "bypass_cleared", "repo": repo, "pr": pr, "merged_at": u["merged_at"],
                        "note": "核实：合并那一刻这个项目不在覆盖里，不算绕过"})
