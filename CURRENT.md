@@ -1,10 +1,17 @@
 # 数字分身 · 当前状态
 
-当前阶段目标：① 降级保留：猛鬼兽、亚古兽的推送照常发，PAIOS 在用的共享件（合并执行器、项目名册、飞书发信配置）不断，冻结的执行底座按停用单逐步停掉；② 未闭环账本上线，量出追问基线（丁线 5a）。（2026-12-06 常浩定降级保留，① 取代 11-20 的「dt-sandbox 跑通 5 单」，执行底座已冻结；② 沿用 11-20 的，digital-twin#266）
+当前阶段目标：① 降级保留：猛鬼兽、亚古兽的推送照常发，PAIOS 在用的共享件（合并执行器、项目名册、飞书发信配置）不断，冻结的执行底座 12-07 已停（账号和数据保留）；② 未闭环账本上线，量出追问基线（丁线 5a）。（2026-12-06 常浩定降级保留，① 取代 11-20 的「dt-sandbox 跑通 5 单」，执行底座已冻结；② 沿用 11-20 的，digital-twin#266）
 
 底层框架以 Personal AI OS 仓库的 `docs/最终施工方案.md`、`docs/原始总纲.md` 为准（2026-12-06 起；本仓库的 [总纲 v2.3](docs/个人AI底层架构总纲-v2.3.md) 冻结归档、只查历史）；需求以 [PRD.md](PRD.md) 为准（v1.4，2026-11-20；12-06 定位调整写在第 0 节，冲突以它为准；v1.1 起逐版拍板，各版改了什么见 PRD 文件头）。本文件只记进度和唯一的下一步，新的记录写在最上面。
 
 证据目录：`~/Library/Application Support/DigitalTwin/evidence/<批次目录>/`（备份含密钥，权限 700/600，不进仓库）。
+
+## 2026-12-07：冻结的执行底座已停用（常浩「按顺序停」，#487）
+
+- 按常浩批的顺序停：① 巡检去掉过滤代理、门卫规则、工人接单三项检查，账本没有要查的派单就不连中台（#487 已合并 `27cbf5c`，新的 `health_check.py`、`openloop.py` 12-07 已装，和 main 逐字节一致；12-08 09:45 的巡检日志里已没有这三项）；② 猛鬼兽的派单技能 autoloop 已卸、网关已重连，两张过期派单已收掉；③④ 9 个系统服务（gate.publisher、gate.intake、gate.readonly、gate.gatekeeper、gate.hub、worker-up、pf-dt-worker、probe.dt-gate、probe.dt-secretary）常浩亲手输密码后全部停下，plist 挪到 `/Library/Application Support/DigitalTwin/retired-2026-12-07/`；⑤ 过滤代理 egress 已停，plist 挪到证据目录 `retire-2026-12-07/launchagents/`。
+- 12-08 现查：系统域已没有 cn.digital-twin 服务，主账号域只剩巡检 `cn.digital-twin.health`；门卫账号下 12-04 起没人管的飞书事件长连接进程（lark-cli event _bus）也已不在。dt-gate、dt-worker、dt-secretary 三个账号和它们的数据都没删，账号下只剩系统自带的后台进程。
+- 撤回：证据目录 `retire-2026-12-07/` 里有「撤回-恢复系统服务.sh」（挪回 plist 并重新加载，要 sudo）、技能备份 `skills/autoloop`、装机前的旧脚本 `installed-before/`。
+- 顺带看到、没处理：12-08 巡检报 12-07 有 15 次主对话走了回退模型 deepseek-flash，原因没查。
 
 ## 2026-12-06：降级保留——定位改成 PAIOS 的飞书侧和共享件，执行底座冻结（#485）
 
