@@ -380,31 +380,35 @@ def coverage_timeline(rules, signed_at):
             got = mo.gh_json(["api", "--hostname", "github.com",
                               f"repos/{src}/commits?path={rel}&sha=main&per_page=100&page={page}"], "读名册的提交历史")
             if not isinstance(got, list):
-                return None
+                return None, "名册提交历史接口返回的不是列表"
             commits += [(c["commit"]["committer"]["date"], c["sha"]) for c in got]
             if len(got) < 100 or (commits and merged_since(signed_at, commits[-1][0])):
                 break                                      # 翻完了，或已经翻到签署之前的那一版
         else:
-            return None                                    # 翻了 10 页还没到签署之前：读不全，不猜
+            return None, "名册提交历史翻了 10 页还没到签署之前，读不全"
+        if not commits:                                    # main 上名册明明在，历史却是空的：证据对不上，不当成「当时没有覆盖」
+            return None, "名册提交历史是空的"
         timeline = []
         for at, sha in reversed(commits):
             if not _roster_list(cache.get(sha)):           # 没缓存过，或缓存里这一版坏了：从 GitHub 重读（#498 审查 P2-05）
                 cache[sha] = json.loads(mo.roster_on_github(src, rel, sha))["projects"]
                 if not _roster_list(cache[sha]):
-                    return None
+                    return None, f"名册 {sha[:7]} 那一版的内容不是项目列表"
                 fresh = True
             timeline.append((at, {r.lower() for r in mo.covered_in(rules, cache[sha])}))
-    except (mo.GhError, ValueError, KeyError, TypeError, AttributeError):
-        return None
+    except (mo.GhError, ValueError, KeyError, TypeError, AttributeError) as e:
+        return None, f"读名册历史出错（{str(e).split('：', 1)[-1][-120:] or type(e).__name__}）"
     if fresh:
         _write(path, json.dumps({"projects": cache}, ensure_ascii=False) + "\n")
-    return timeline
+    return timeline, ""
 
 
 def _roster_list(v):
-    """是不是一份能用的名册项目列表：列表、每项是对象、github 和 category 不是就是字符串。"""
-    return isinstance(v, list) and all(isinstance(p, dict) and all(isinstance(p.get(k), (str, type(None))) for k in mo.EXEC_FIELDS)
-                                       for p in v)
+    """是不是一份能用的名册项目列表：列表、每项是对象；category 必须有、是字符串（覆盖判断靠它，缺了不能当空值）；
+    EXEC_FIELDS 里别的字段可以没有（没登记 GitHub 的项目就没有 github），有就得是字符串或 null（#498 审查 P2-05）。"""
+    return isinstance(v, list) and all(
+        isinstance(p, dict) and isinstance(p.get("category"), str)
+        and all(isinstance(p.get(k), (str, type(None))) for k in mo.EXEC_FIELDS) for p in v)
 
 
 def covered_at(timeline, repo, stamp):

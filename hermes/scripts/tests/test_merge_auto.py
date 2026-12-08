@@ -1540,6 +1540,44 @@ class Auto(Fixture, unittest.TestCase):
         (c,) = self.events_of("bypass_cleared")
         self.assertEqual(c["pr"], "5")
 
+    def test_empty_roster_history_stays_unknown_with_reason(self):
+        """#498 第 4 轮审查 P1-01 C、E：名册明明在、提交历史接口却回空列表：证据对不上，记待核实并写明原因，不结算成「不算」。"""
+        self.sign()
+        self.scan()
+        (self.fake / "history_empty").write_text("1")
+        self.update_pr(state="MERGED", mergedAt="2026-11-07T10:05:00Z")
+        self.scan()
+        (u,) = self.events_of("bypass_unknown")
+        self.assertEqual(u["why"], "名册提交历史是空的")
+        self.assertIn("名册提交历史是空的", u["note"])
+        self.scan_at("2026-11-07T19:00:00+08:00")
+        self.assertEqual(self.events_of("bypass_cleared", "bypass"), [])
+
+    def test_merged_without_merge_time_is_not_settled(self):
+        """#498 第 4 轮审查 P1-01 D：说合了却没给合并时间：不结算（结了就再也不补、绕过也记不上），下一轮读到时间再结。"""
+        self.sign()
+        self.scan()
+        self.update_pr(state="MERGED")                       # 没有 mergedAt
+        self.scan()
+        self.assertEqual(self.ledger()[0]["outcome"], "")
+        self.update_pr(mergedAt="2026-11-07T10:05:00Z")
+        self.scan()
+        self.assertEqual(self.ledger()[0]["outcome"], mo.MERGED)
+        self.assertEqual(len(self.bypasses()), 1)
+
+    def test_one_bypass_per_pr_even_with_several_heads(self):
+        """#498 第 4 轮审查 P2-06：同一个 PR 被巡视看到过两个版本、最后合了：只记一条绕过，记合进去的那个版本。"""
+        self.sign()
+        self.scan()                                                  # 看到版本 A
+        head_b = self.pr_commit(5, {"docs/a.md": "B\n"})
+        self.update_pr(headRefOid=head_b)
+        self.scan()                                                  # 看到版本 B
+        self.assertEqual(len([r for r in self.ledger() if (r["repo"], r["pr"]) == ("o/app", "5")]), 2)
+        self.update_pr(state="MERGED", mergedAt="2026-11-07T10:05:00Z")
+        self.scan()
+        (b,) = self.bypasses()
+        self.assertEqual(b["head"], head_b)
+
     def test_frozen_repo_outcome_read_error_is_reported(self):
         """#498 第 3 轮审查：冻结项目补结局读不到时，除了 404（仓库删了）都要报出来，下一轮再补，不静默丢。"""
         self.sign()
@@ -1554,6 +1592,19 @@ class Auto(Fixture, unittest.TestCase):
         self.scan_at("2026-11-07T11:00:00+08:00")                   # 下一轮读到了：补上、记绕过
         self.assertEqual(self.ledger()[0]["outcome"], mo.MERGED)
         self.assertEqual(len(self.bypasses()), 1)
+
+    def test_cache_entry_missing_category_is_reread(self):
+        """#498 第 4 轮审查 P2-05：缓存里某一版的项目缺了 category（覆盖判断靠它）：不当空值，从 GitHub 重读。"""
+        self.sign()
+        self.scan()
+        shas = sh(self.remote, "log", "--format=%H", "main", "--", "projects.json").split()
+        self.dir.mkdir(exist_ok=True)
+        (self.dir / "roster-history.json").write_text(json.dumps({"projects": {s: [{"github": "o/app"}] for s in shas}}))
+        self.update_pr(state="MERGED", mergedAt="2026-11-07T10:05:00Z")
+        self.scan()
+        self.assertEqual(len(self.bypasses()), 1)                    # 用的是重读的真名册：app 当时活跃
+        cache = json.loads((self.dir / "roster-history.json").read_text())["projects"]
+        self.assertTrue(all(p.get("category") for s in shas for p in cache[s]))
 
     def test_bad_entry_in_roster_history_cache_is_reread(self):
         """#498 第 3 轮审查 P2-05：缓存是合法 JSON、但某一版的内容不是项目列表：那一版从 GitHub 重读，照常记账。"""

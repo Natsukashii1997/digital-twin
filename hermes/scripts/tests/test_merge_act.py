@@ -86,6 +86,8 @@ if args[:1] == ["api"] and any("/commits?path=" in a for a in args):   # 名册�
     q = parse_qs(spec.split("?", 1)[1])
     if (root / "history_fail").exists():
         sys.stderr.write("gh: Server Error (HTTP 502)\n"); sys.exit(1)
+    if (root / "history_empty").exists():                 # 接口回空列表（#498 审查 P1-01 C）
+        print("[]"); sys.exit(0)
     log = subprocess.run(["git", "--git-dir", (root / "repo_git").read_text().strip(), "log", "--format=%H %cI", q["sha"][0], "--",
                           q["path"][0]], capture_output=True, text=True).stdout.split("\n")
     rows = [l.split(" ", 1) for l in log if l.strip()]

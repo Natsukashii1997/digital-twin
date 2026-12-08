@@ -1145,19 +1145,25 @@ def record_bypasses(rules, settled, since):
     现在的覆盖顶替（#498 第 3 轮审查 P1-01），记一条 bypass_unknown（待核实），以后哪一轮读到了再结算成 bypass 或 bypass_cleared。"""
     done = MP.bypassed()
     unknown = MP.unknown_bypasses()
-    cands = [r for r in settled
-             if r["outcome"] == mo.MERGED and not r.get("owner") and (r["repo"], r["pr"]) not in done | set(unknown)
-             and MP.merged_since(r["outcome_at"], since)
-             and not MP.find_merged(r["repo"], r["pr"], statuses=("merged", "merged_unknown"))]   # 来源不明的另有记录
+    skip = done | set(unknown)
+    by_pr = {}                                             # 同一个 PR 看到过几个版本、都补上了同一个合并结局：只记一条，
+    for r in settled:                                      # 优先合进去的那个版本那一行（#498 审查 P2-06）
+        key = (r["repo"], r["pr"])
+        if (r["outcome"] == mo.MERGED and not r.get("owner") and key not in skip
+                and MP.merged_since(r["outcome_at"], since)
+                and not MP.find_merged(r["repo"], r["pr"], statuses=("merged", "merged_unknown"))):   # 来源不明的另有记录
+            if key not in by_pr or r["head_sha"] == r["outcome_head"]:
+                by_pr[key] = r
+    cands = list(by_pr.values())
     if not cands and not unknown:
         return
-    timeline = MP.coverage_timeline(rules, since)
+    timeline, why = MP.coverage_timeline(rules, since)
     for r in cands:
         rest = {"title": r["title"], "head": r["outcome_head"], "tier": r["tier"], "suggestion": r["suggestion"],
                 "merged_at": r["outcome_at"], "policy_signed_at": since}
         if timeline is None:
-            MP.append({"event": "bypass_unknown", "repo": r["repo"], "pr": r["pr"], **rest,
-                       "note": "PR 已合并、账本里没有合并执行器的记录；名册历史读不到，核对不了合并那一刻在不在覆盖里，待核实"})
+            MP.append({"event": "bypass_unknown", "repo": r["repo"], "pr": r["pr"], **rest, "why": why,
+                       "note": f"PR 已合并、账本里没有合并执行器的记录；名册历史读不到（{why}），核对不了合并那一刻在不在覆盖里，待核实"})
         elif MP.covered_at(timeline, r["repo"], r["outcome_at"]):
             MP.append({"event": "bypass", "repo": r["repo"], "pr": r["pr"], **rest, "note": BYPASS_NOTE})
     if timeline is None:
