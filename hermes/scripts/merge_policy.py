@@ -34,6 +34,8 @@
                         revert_quiet    再跑撤回时查过本机进程表，上次开撤回 PR 的请求进程已经不在
                                         （后两种的时间是重新开之前静默期的起点）
                       另有 bypass（PR 已合并但没经合并执行器）单行记录。
+  coverage.json       各覆盖仓库这一次进入覆盖的时间（#491）：合并官巡视时维护，退出覆盖就删，再进来按那一轮的时间重记；
+                      第一次建文件时按策略签署时间记。绕过只算合并时间不早于签署时间和这个时间的。
   handoffs.json       交出登记：会话调 merge_act.py auto 时记下「仓库、PR、完整 HEAD、谁、什么时候」。绑定版本：之后 PR 有新提交，登记作废
                       （合并官确认 PR 关了、合了或换了版本才作废；只是没列出来的不算）。
   auto.lock           合并锁：按策略合并、合并官巡视一次只跑一个（上限判断和写账本在同一把锁里），一轮可能占几分钟。
@@ -354,6 +356,20 @@ def merged_since(merged_at, since):
         return utc(merged_at) >= utc(since)
     except (TypeError, ValueError):
         return False
+
+
+def coverage_since(covered, signed_at):
+    """各覆盖仓库这一次进入覆盖的时间（#491，调用方持 locked()）：项目冻结（退出覆盖）期间手动合的 PR，转回活跃后补结局时
+    不能记成绕过。covered 是这一轮覆盖的完整仓库名（名册可信时才传）；文件第一次建时按签署时间记（之前都按签署时间算，
+    行为不变），之后新进来的按这一轮的时间记，退出覆盖的删掉。返回 {完整仓库名小写: 时间}。"""
+    path = home() / "coverage.json"
+    first = not path.exists()
+    old = _read_json(path, lambda: {"since": {}}).get("since") or {}
+    stamp = mo.now()
+    since = {r.lower(): old.get(r.lower()) or (signed_at if first else stamp) for r in covered}
+    if first or since != old:
+        _write(path, json.dumps({"since": since}, ensure_ascii=False, indent=2) + "\n")
+    return since
 
 
 def bypassed():

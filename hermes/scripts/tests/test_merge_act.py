@@ -62,6 +62,8 @@ if args[:1] == ["api"] and any("/contents/" in a for a in args):   # GitHub 文�
     # 读名册不是 PR 操作，不记进 calls.jsonl
     if (root / "contents_fail").exists():
         sys.stderr.write('Get "https://api.github.com/repos/x/contents": EOF\n'); sys.exit(1)
+    if (root / "contents_corrupt").exists():                          # 内容里有 base64 以外的字符（#493）
+        print(json.dumps({"encoding": "base64", "content": "e30=@@"})); sys.exit(0)
     spec = next(a for a in args if "/contents/" in a)
     path, _, ref = spec.split("/contents/", 1)[1].partition("?ref=")
     r = subprocess.run(["git", "--git-dir", (root / "repo_git").read_text().strip(), "show", ref + ":" + path], capture_output=True)
@@ -69,6 +71,15 @@ if args[:1] == ["api"] and any("/contents/" in a for a in args):   # GitHub 文�
         sys.stderr.write("gh: Not Found (HTTP 404)\n"); sys.exit(1)
     import base64
     print(json.dumps({"encoding": "base64", "content": base64.b64encode(r.stdout).decode()})); sys.exit(0)
+REQ = "/protection/required_status_checks"
+if args[:1] == ["api"] and any(a.endswith(REQ) for a in args):   # main 分支保护要求的检查（#492）：protection.json 按仓库给，
+    # 不写的默认要求 test，写 null 的当没开分支保护；读设置不是 PR 操作，不记进 calls.jsonl
+    spec = next(a for a in args if a.endswith(REQ)).split("/")
+    conf = json.loads((root / "protection.json").read_text()) if (root / "protection.json").exists() else {}
+    need = conf.get(spec[1] + "/" + spec[2], ["test"])
+    if need is None:
+        sys.stderr.write("gh: Branch not protected (HTTP 404)\n"); sys.exit(1)
+    print(json.dumps({"strict": False, "contexts": need, "checks": [{"context": c, "app_id": 15368} for c in need]})); sys.exit(0)
 with open(root / "calls.jsonl", "a", encoding="utf-8") as f:
     f.write(json.dumps(args, ensure_ascii=False) + "\n")
 def hang(name):

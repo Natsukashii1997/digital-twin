@@ -420,7 +420,8 @@ def _exec_view(projects):
 def roster_changes(rules, before, after):
     """名册改动里要常浩确认的（#489 审查 P1-01，#490 第 3、4 轮）：覆盖范围有任何变化（新增、冻结转活跃、冻结、删除、改仓库），
     或覆盖中项目的执行配置（EXEC_FIELDS：github、category、path、main）变了。项目按完整仓库名对照，不按可改的 id；
-    同一个仓库在名册里登记两次也要确认。排除名单里本来不覆盖的项目、只改说明的，照常。返回理由列表。"""
+    同一个仓库在名册里登记两次、或原来登记两次的少了一条（有歧义的短名会重新能解析，#493）也要确认。
+    排除名单里本来不覆盖的项目、只改说明的，照常。返回理由列表。"""
     b_cov, a_cov = {r.lower() for r in covered_in(rules, before)}, {r.lower() for r in covered_in(rules, after)}
     (b_view, b_dup), (a_view, a_dup) = _exec_view(before), _exec_view(after)
     out = []
@@ -434,6 +435,9 @@ def roster_changes(rules, before, after):
     dup = sorted(a_dup - b_dup)
     if dup:
         out.append(f"名册里 {'、'.join(dup)} 登记了不止一次：要常浩确认")
+    gone = sorted(b_dup - a_dup)
+    if gone:
+        out.append(f"名册里 {'、'.join(gone)} 不再重复登记（原来登记了不止一次）：要常浩确认")
     return out
 
 
