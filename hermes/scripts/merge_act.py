@@ -789,7 +789,11 @@ def required_checks(repo, branch):
         raise Stop("读规则集：返回的不是规则列表，核对不了必须通过的检查", "隔几分钟{again}，还不行就在电脑上交给 Claude 会话看")
     for r in rules:
         if r.get("type") == "required_status_checks":
-            names |= {c.get("context") for c in ((r.get("parameters") or {}).get("required_status_checks") or []) if c.get("context")}
+            checks = (r.get("parameters") or {}).get("required_status_checks") if isinstance(r.get("parameters"), dict) else None
+            if (not isinstance(checks, list) or not checks
+                    or not all(isinstance(c, dict) and isinstance(c.get("context"), str) and c["context"] for c in checks)):
+                raise Stop("读规则集：必须通过的检查那条规则结构不对（没有检查名），核对不了", "在电脑上交给 Claude 会话看规则集设置")
+            names |= {c["context"] for c in checks}
         elif r.get("type") == "workflows":
             raise Stop(f"{branch} 的规则集要求特定工作流通过，合并执行器核对不了这种要求",
                        "在电脑上交给 Claude 会话：改成要求检查名（分支保护或规则集的 required_status_checks），或请常浩回「合并」")
@@ -1132,6 +1136,41 @@ def reconcile_unsettled(repo=None, pr=None, remind=True):
     return said
 
 
+BYPASS_NOTE = "PR 已合并，账本里没有合并执行器的记录（会话或网页上直接合的）"
+
+
+def record_bypasses(rules, settled, since):
+    """记「没经合并执行器的合并」（调用方持 MP.locked()）。只算签署后合的、合并那一刻项目在覆盖里的（#491）：还没准入、
+    冻结中合的不算，合完才冻结的照算。合并那一刻在不在覆盖里按名册提交历史判（MP.coverage_timeline）；读不到历史时不拿
+    现在的覆盖顶替（#498 第 3 轮审查 P1-01），记一条 bypass_unknown（待核实），以后哪一轮读到了再结算成 bypass 或 bypass_cleared。"""
+    done = MP.bypassed()
+    unknown = MP.unknown_bypasses()
+    cands = [r for r in settled
+             if r["outcome"] == mo.MERGED and not r.get("owner") and (r["repo"], r["pr"]) not in done | set(unknown)
+             and MP.merged_since(r["outcome_at"], since)
+             and not MP.find_merged(r["repo"], r["pr"], statuses=("merged", "merged_unknown"))]   # 来源不明的另有记录
+    if not cands and not unknown:
+        return
+    timeline = MP.coverage_timeline(rules, since)
+    for r in cands:
+        rec = {"repo": r["repo"], "pr": r["pr"], "title": r["title"], "head": r["outcome_head"], "tier": r["tier"],
+               "suggestion": r["suggestion"], "merged_at": r["outcome_at"], "policy_signed_at": since}
+        if timeline is None:
+            MP.append({"event": "bypass_unknown", **rec,
+                       "note": "PR 已合并、账本里没有合并执行器的记录；名册历史读不到，核对不了合并那一刻在不在覆盖里，待核实"})
+        elif MP.covered_at(timeline, r["repo"], r["outcome_at"]):
+            MP.append({"event": "bypass", **rec, "note": BYPASS_NOTE})
+    if timeline is None:
+        return
+    for (repo, pr), u in unknown.items():                 # 以前读不到历史的：这一轮读到了，结算
+        rec = {k: u.get(k) for k in ("repo", "pr", "title", "head", "tier", "suggestion", "merged_at", "policy_signed_at")}
+        if MP.covered_at(timeline, repo, u["merged_at"]):
+            MP.append({"event": "bypass", **rec, "note": BYPASS_NOTE + "（名册历史之前读不到，这一轮核实）"})
+        else:
+            MP.append({"event": "bypass_cleared", "repo": repo, "pr": pr, "merged_at": u["merged_at"],
+                       "note": "核实：合并那一刻这个项目不在覆盖里，不算绕过"})
+
+
 def auto_scan(rules, open_now, settled):
     """合并官每轮巡视时调（调用方持 MP.locked()，策略已确认生效）。open_now：这一轮读到的 open PR 状态；
     settled：这一轮刚有了结局的判定行。返回要常浩知道的话（没有就是空列表）：结果不明、只读核对的结论、到上限、
@@ -1141,25 +1180,8 @@ def auto_scan(rules, open_now, settled):
     snap = mo.trusted_roster()                             # 这一轮只取一次名册
     covered = lambda repo: not mo.coverage_gap(rules, repo, snap)  # noqa: E731
     said = reconcile_unsettled()                           # 1. 上次结果不明的：只读核对，不重发
-    done = MP.bypassed()                                   # 2. 已合并却没经合并执行器的：留一条记录
     since = MP.active(rules)[2]["signed_at"]               # 只算这次签了以后合的：签之前（或关着的时候）合的本来就不归策略管
-    timeline, read = None, False                           # 覆盖时间线（#491）：有要记的才读，一轮只读一次；读不到是 None
-    for r in settled:
-        key = (r["repo"], r["pr"])
-        if (r["outcome"] == mo.MERGED and not r.get("owner") and key not in done
-                and MP.merged_since(r["outcome_at"], since)
-                and not MP.find_merged(*key, statuses=("merged", "merged_unknown"))):      # 来源不明的另有记录，不重复算绕过
-            if not read:
-                timeline, read = MP.coverage_timeline(rules, since), True
-            # 归不归策略管看合并那一刻在不在覆盖里（还没准入、冻结中合的不算；合完才冻结的照算，#498 审查 P1-01）；
-            # 时间线读不到才退回看现在
-            if not (MP.covered_at(timeline, r["repo"], r["outcome_at"]) if timeline is not None else covered(r["repo"])):
-                continue
-            MP.append({"event": "bypass", "repo": r["repo"], "pr": r["pr"], "title": r["title"], "head": r["outcome_head"],
-                       "tier": r["tier"], "suggestion": r["suggestion"], "merged_at": r["outcome_at"], "policy_signed_at": since,
-                       "note": "PR 已合并，账本里没有合并执行器的记录（会话或网页上直接合的）"
-                               + ("" if timeline is not None else "；名册历史读不到，没核对合并那一刻在不在覆盖里")})
-            done.add(key)
+    record_bypasses(rules, settled, since)                 # 2. 已合并却没经合并执行器的：留一条记录
     now_open = {(f["repo"], str(f["pr"])): f for f in open_now}
     hand, todo = {}, []                                    # todo：这一轮要试的 (仓库, 号, 版本, 交出登记)
     for h in list(MP.handoffs()):                          # 3. 交出登记：确认 PR 关了、合了或有了新提交才作废（#260-P2-10）

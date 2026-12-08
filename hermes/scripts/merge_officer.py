@@ -570,11 +570,13 @@ def scan(verbose, act):
                 settled.append(r)
     live = set(active_repos())
     for r in rows:                                     # 看到过开着、项目后来冻结或移出名册的 PR：只读补结局（#498 审查 P1-01），
-        if r["outcome"] or r["repo"] in live:          # 合的时候在覆盖里的照样要记绕过；读不到下一轮再试，不报错（仓库可能已删）
+        if r["outcome"] or r["repo"] in live:          # 合的时候在覆盖里的照样要记绕过；读不到下一轮再试
             continue
         try:
             end = gh_json(["pr", "view", r["pr"], "--repo", r["repo"], "--json", END_FIELDS], f"{r['repo']}#{r['pr']} 取结局")
-        except GhError:
+        except GhError as e:
+            if not re.search(r"HTTP 404", str(e)):       # 仓库删了（404）才不报；权限、网络等照样报出来（#498 第 3 轮审查）
+                errors.append(str(e))
             continue
         if settle(r, end):
             settled.append(r)

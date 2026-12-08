@@ -33,7 +33,8 @@
                         revert_unsure   开撤回 PR 的请求结束了、没拿到撤回 PR 的网址（sent：请求发出去没有）
                         revert_quiet    再跑撤回时查过本机进程表，上次开撤回 PR 的请求进程已经不在
                                         （后两种的时间是重新开之前静默期的起点）
-                      另有 bypass（PR 已合并但没经合并执行器）单行记录。
+                      另有 bypass（PR 已合并但没经合并执行器）单行记录；名册历史读不到、核对不了合并那一刻在不在覆盖里的
+                      先记 bypass_unknown（待核实），以后读到了结算成 bypass 或 bypass_cleared（不算绕过）（#491）。
   roster-history.json 名册各版本的项目列表缓存（按 GitHub 上名册文件的提交号存，版本不会变，读过就不再读，#491）。
   handoffs.json       交出登记：会话调 merge_act.py auto 时记下「仓库、PR、完整 HEAD、谁、什么时候」。绑定版本：之后 PR 有新提交，登记作废
                       （合并官确认 PR 关了、合了或换了版本才作废；只是没列出来的不算）。
@@ -387,15 +388,23 @@ def coverage_timeline(rules, signed_at):
             return None                                    # 翻了 10 页还没到签署之前：读不全，不猜
         timeline = []
         for at, sha in reversed(commits):
-            if sha not in cache:
+            if not _roster_list(cache.get(sha)):           # 没缓存过，或缓存里这一版坏了：从 GitHub 重读（#498 审查 P2-05）
                 cache[sha] = json.loads(mo.roster_on_github(src, rel, sha))["projects"]
+                if not _roster_list(cache[sha]):
+                    return None
                 fresh = True
             timeline.append((at, {r.lower() for r in mo.covered_in(rules, cache[sha])}))
-    except (mo.GhError, ValueError, KeyError, TypeError):
+    except (mo.GhError, ValueError, KeyError, TypeError, AttributeError):
         return None
     if fresh:
         _write(path, json.dumps({"projects": cache}, ensure_ascii=False) + "\n")
     return timeline
+
+
+def _roster_list(v):
+    """是不是一份能用的名册项目列表：列表、每项是对象、github 和 category 不是就是字符串。"""
+    return isinstance(v, list) and all(isinstance(p, dict) and all(isinstance(p.get(k), (str, type(None))) for k in mo.EXEC_FIELDS)
+                                       for p in v)
 
 
 def covered_at(timeline, repo, stamp):
@@ -411,6 +420,18 @@ def covered_at(timeline, repo, stamp):
 
 def bypassed():
     return {(r["repo"], str(r["pr"])) for r in lines()[0] if r["event"] == "bypass"}
+
+
+def unknown_bypasses():
+    """记成待核实（bypass_unknown）、还没结算成 bypass 或 bypass_cleared 的：{(仓库, 号): 那条记录}。"""
+    out = {}
+    for r in lines()[0]:
+        key = (r.get("repo"), str(r.get("pr")))
+        if r["event"] == "bypass_unknown":
+            out[key] = r
+        elif r["event"] in ("bypass", "bypass_cleared"):
+            out.pop(key, None)
+    return out
 
 
 # ---------- 交出登记 ----------
