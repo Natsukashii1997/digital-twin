@@ -1150,7 +1150,7 @@ def record_bypasses(rules, settled, since):
     for r in settled:                                      # 优先合进去的那个版本那一行（#498 审查 P2-06）
         key = (r["repo"], r["pr"])
         if (r["outcome"] == mo.MERGED and not r.get("owner") and key not in skip
-                and MP.merged_since(r["outcome_at"], since)
+                and (not r["outcome_at"] or MP.merged_since(r["outcome_at"], since))     # 没给合并时间的也进来，记待核实
                 and not MP.find_merged(r["repo"], r["pr"], statuses=("merged", "merged_unknown"))):   # 来源不明的另有记录
             if key not in by_pr or r["head_sha"] == r["outcome_head"]:
                 by_pr[key] = r
@@ -1161,7 +1161,10 @@ def record_bypasses(rules, settled, since):
     for r in cands:
         rest = {"title": r["title"], "head": r["outcome_head"], "tier": r["tier"], "suggestion": r["suggestion"],
                 "merged_at": r["outcome_at"], "policy_signed_at": since}
-        if timeline is None:
+        if not r["outcome_at"]:                            # GitHub 说合了却没给合并时间：核对不了，记待核实，不会自动结算（#498 审查 P1-01 D）
+            MP.append({"event": "bypass_unknown", "repo": r["repo"], "pr": r["pr"], **rest, "why": "GitHub 没给合并时间",
+                       "note": "PR 已合并、账本里没有合并执行器的记录；GitHub 没给合并时间，核对不了是不是签署后、在覆盖里合的，待人工核实"})
+        elif timeline is None:
             MP.append({"event": "bypass_unknown", "repo": r["repo"], "pr": r["pr"], **rest, "why": why,
                        "note": f"PR 已合并、账本里没有合并执行器的记录；名册历史读不到（{why}），核对不了合并那一刻在不在覆盖里，待核实"})
         elif MP.covered_at(timeline, r["repo"], r["outcome_at"]):
@@ -1169,6 +1172,8 @@ def record_bypasses(rules, settled, since):
     if timeline is None:
         return
     for (repo, pr), u in unknown.items():                 # 以前读不到历史的：这一轮读到了，结算
+        if not u.get("merged_at"):
+            continue                                       # 没有合并时间的结算不了，留着待人工核实
         rest = {k: u.get(k) for k in ("title", "head", "tier", "suggestion", "merged_at", "policy_signed_at")}
         if MP.covered_at(timeline, repo, u["merged_at"]):
             MP.append({"event": "bypass", "repo": repo, "pr": pr, **rest, "note": BYPASS_NOTE + "（名册历史之前读不到，这一轮核实）"})

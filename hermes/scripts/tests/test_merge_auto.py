@@ -1553,17 +1553,17 @@ class Auto(Fixture, unittest.TestCase):
         self.scan_at("2026-11-07T19:00:00+08:00")
         self.assertEqual(self.events_of("bypass_cleared", "bypass"), [])
 
-    def test_merged_without_merge_time_is_not_settled(self):
-        """#498 第 4 轮审查 P1-01 D：说合了却没给合并时间：不结算（结了就再也不补、绕过也记不上），下一轮读到时间再结。"""
+    def test_merged_without_merge_time_stays_unknown(self):
+        """#498 第 4 轮审查 P1-01 D：说合了却没给合并时间：不当成「签署前合的」漏掉，记待核实写明原因；之后读到历史也不自动结算。"""
         self.sign()
         self.scan()
         self.update_pr(state="MERGED")                       # 没有 mergedAt
         self.scan()
-        self.assertEqual(self.ledger()[0]["outcome"], "")
-        self.update_pr(mergedAt="2026-11-07T10:05:00Z")
-        self.scan()
-        self.assertEqual(self.ledger()[0]["outcome"], mo.MERGED)
-        self.assertEqual(len(self.bypasses()), 1)
+        (u,) = self.events_of("bypass_unknown")
+        self.assertEqual(u["why"], "GitHub 没给合并时间")
+        self.scan_at("2026-11-07T19:00:00+08:00")
+        self.assertEqual(self.events_of("bypass", "bypass_cleared"), [])
+        self.assertEqual(len(self.events_of("bypass_unknown")), 1)
 
     def test_one_bypass_per_pr_even_with_several_heads(self):
         """#498 第 4 轮审查 P2-06：同一个 PR 被巡视看到过两个版本、最后合了：只记一条绕过，记合进去的那个版本。"""

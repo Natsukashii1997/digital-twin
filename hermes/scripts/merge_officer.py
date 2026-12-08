@@ -503,8 +503,6 @@ def settle(row, end):
     state = end.get("state")
     if state not in ("MERGED", "CLOSED"):
         return False
-    if state == "MERGED" and not end.get("mergedAt"):
-        return False                                   # 说合了却没给合并时间：不结算，下一轮再读（绕过统计要合并时间，#498 审查 P1-01）
     row["outcome"] = MERGED if state == "MERGED" else CLOSED
     row["outcome_at"] = end.get("mergedAt") or end.get("closedAt") or ""
     row["outcome_head"] = end.get("headRefOid") or ""
