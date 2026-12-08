@@ -1358,6 +1358,15 @@ class Auto(Fixture, unittest.TestCase):
         r = self.auto()
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
+    def test_ruleset_reply_not_a_list_stops(self):
+        """#498 第 2 轮审查 P2-02：规则集接口返回的不是列表（结构变了、出错页）不当成没有规则集，停。"""
+        self.sign()
+        self.rulesets({"message": "something odd"})
+        r = self.auto()
+        self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("规则集", r.stdout)
+        self.assertEqual(self.merges_called(), [])
+
     def test_required_check_must_pass_every_run(self):
         """#498 审查：同名检查跑了几次（重跑、矩阵），有一次不是 SUCCESS 就不算。"""
         self.sign()
@@ -1451,6 +1460,30 @@ class Auto(Fixture, unittest.TestCase):
         (b,) = self.bypasses()
         self.assertEqual((b["pr"], b["merged_at"]), ("5", "2026-11-07T05:15:00Z"))
         self.assertNotIn("读不到", b["note"])
+
+    def test_merge_while_covered_then_frozen_before_scan_is_bypass(self):
+        """#498 第 2 轮审查 P1-01：合的时候在覆盖里、下一轮巡视之前项目冻结了：巡视照样补这个已经看到过的 PR 的结局（只读），
+        按合并那一刻的覆盖记绕过；冻结一直不解也不漏。"""
+        self.sign()
+        self.scan()                                                  # 10:00 记下 PR 5
+        self.update_pr(state="MERGED", mergedAt="2026-11-07T02:15:00Z")       # 10:15 还在覆盖里时手动合
+        self.freeze_app(False, "2026-11-07T10:20:00+08:00")
+        self.scan_at("2026-11-07T10:30:00+08:00")
+        self.assertEqual(self.ledger()[0]["outcome"], mo.MERGED)
+        (b,) = self.bypasses()
+        self.assertEqual((b["pr"], b["merged_at"]), ("5", "2026-11-07T02:15:00Z"))
+
+    def test_corrupt_roster_history_cache_is_rebuilt(self):
+        """#498 第 2 轮审查 P2-05：本机名册历史缓存坏了不让整轮巡视静默结束：当没有缓存，从 GitHub 重建，照常记账。"""
+        self.sign()
+        self.scan()
+        self.dir.mkdir(exist_ok=True)
+        (self.dir / "roster-history.json").write_text("{坏了")
+        self.update_pr(state="MERGED", mergedAt="2026-11-07T10:05:00Z")
+        self.scan()
+        (b,) = self.bypasses()
+        self.assertNotIn("读不到", b["note"])
+        self.assertIsInstance(json.loads((self.dir / "roster-history.json").read_text())["projects"], dict)
 
     def test_bypass_still_recorded_when_roster_history_unreadable(self):
         """#491：名册历史读不到时不猜「不在覆盖里」而漏记：照记绕过，写明没核对合并那一刻在不在覆盖里。"""

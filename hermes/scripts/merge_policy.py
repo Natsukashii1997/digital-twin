@@ -367,7 +367,12 @@ def coverage_timeline(rules, signed_at):
     if why:
         return None
     path = home() / "roster-history.json"
-    cache = _read_json(path, lambda: {"projects": {}}).get("projects") or {}
+    try:
+        cache = _read_json(path, lambda: {"projects": {}}).get("projects")
+    except Rejected:
+        cache = None                                       # 缓存坏了就当没有，从 GitHub 重建（#498 审查 P2-05）
+    fresh = not isinstance(cache, dict)
+    cache = cache if isinstance(cache, dict) else {}
     try:
         commits = []
         for page in range(1, 11):
@@ -380,7 +385,6 @@ def coverage_timeline(rules, signed_at):
                 break                                      # 翻完了，或已经翻到签署之前的那一版
         else:
             return None                                    # 翻了 10 页还没到签署之前：读不全，不猜
-        fresh = False
         timeline = []
         for at, sha in reversed(commits):
             if sha not in cache:

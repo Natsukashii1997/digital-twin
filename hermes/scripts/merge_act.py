@@ -785,7 +785,9 @@ def required_checks(repo, branch):
     except _NoProtection:
         pass                                               # 没开经典分支保护：看规则集
     rules = gh_read(["api", f"repos/{repo}/rules/branches/{branch}"], "读规则集")
-    for r in rules if isinstance(rules, list) else []:
+    if not isinstance(rules, list) or not all(isinstance(r, dict) for r in rules):   # 结构不对不当成没有规则集（#498 审查 P2-02）
+        raise Stop("读规则集：返回的不是规则列表，核对不了必须通过的检查", "隔几分钟{again}，还不行就在电脑上交给 Claude 会话看")
+    for r in rules:
         if r.get("type") == "required_status_checks":
             names |= {c.get("context") for c in ((r.get("parameters") or {}).get("required_status_checks") or []) if c.get("context")}
         elif r.get("type") == "workflows":
@@ -1144,13 +1146,15 @@ def auto_scan(rules, open_now, settled):
     timeline, read = None, False                           # 覆盖时间线（#491）：有要记的才读，一轮只读一次；读不到是 None
     for r in settled:
         key = (r["repo"], r["pr"])
-        if (r["outcome"] == mo.MERGED and covered(r["repo"]) and not r.get("owner") and key not in done
+        if (r["outcome"] == mo.MERGED and not r.get("owner") and key not in done
                 and MP.merged_since(r["outcome_at"], since)
                 and not MP.find_merged(*key, statuses=("merged", "merged_unknown"))):      # 来源不明的另有记录，不重复算绕过
             if not read:
                 timeline, read = MP.coverage_timeline(rules, since), True
-            if timeline is not None and not MP.covered_at(timeline, r["repo"], r["outcome_at"]):
-                continue                                   # 合的时候这个项目不在覆盖里（还没准入、冻结中）：不归策略管
+            # 归不归策略管看合并那一刻在不在覆盖里（还没准入、冻结中合的不算；合完才冻结的照算，#498 审查 P1-01）；
+            # 时间线读不到才退回看现在
+            if not (MP.covered_at(timeline, r["repo"], r["outcome_at"]) if timeline is not None else covered(r["repo"])):
+                continue
             MP.append({"event": "bypass", "repo": r["repo"], "pr": r["pr"], "title": r["title"], "head": r["outcome_head"],
                        "tier": r["tier"], "suggestion": r["suggestion"], "merged_at": r["outcome_at"], "policy_signed_at": since,
                        "note": "PR 已合并，账本里没有合并执行器的记录（会话或网页上直接合的）"

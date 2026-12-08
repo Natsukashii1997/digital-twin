@@ -568,6 +568,16 @@ def scan(verbose, act):
                     continue
             if settle(r, end):
                 settled.append(r)
+    live = set(active_repos())
+    for r in rows:                                     # 看到过开着、项目后来冻结或移出名册的 PR：只读补结局（#498 审查 P1-01），
+        if r["outcome"] or r["repo"] in live:          # 合的时候在覆盖里的照样要记绕过；读不到下一轮再试，不报错（仓库可能已删）
+            continue
+        try:
+            end = gh_json(["pr", "view", r["pr"], "--repo", r["repo"], "--json", END_FIELDS], f"{r['repo']}#{r['pr']} 取结局")
+        except GhError:
+            continue
+        if settle(r, end):
+            settled.append(r)
     append_facts(facts)
     write_rows(rows)
     said = []
