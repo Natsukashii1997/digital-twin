@@ -33,7 +33,9 @@
                         revert_unsure   开撤回 PR 的请求结束了、没拿到撤回 PR 的网址（sent：请求发出去没有）
                         revert_quiet    再跑撤回时查过本机进程表，上次开撤回 PR 的请求进程已经不在
                                         （后两种的时间是重新开之前静默期的起点）
-                      另有 bypass（PR 已合并但没经合并执行器）单行记录。
+                      另有 bypass（PR 已合并但没经合并执行器）单行记录；名册历史读不到、核对不了合并那一刻在不在覆盖里的
+                      先记 bypass_unknown（待核实），以后读到了结算成 bypass 或 bypass_cleared（不算绕过）（#491）。
+  roster-history.json 名册各版本的项目列表缓存（按 GitHub 上名册文件的提交号存，版本不会变，读过就不再读，#491）。
   handoffs.json       交出登记：会话调 merge_act.py auto 时记下「仓库、PR、完整 HEAD、谁、什么时候」。绑定版本：之后 PR 有新提交，登记作废
                       （合并官确认 PR 关了、合了或换了版本才作废；只是没列出来的不算）。
   auto.lock           合并锁：按策略合并、合并官巡视一次只跑一个（上限判断和写账本在同一把锁里），一轮可能占几分钟。
@@ -356,8 +358,84 @@ def merged_since(merged_at, since):
         return False
 
 
+def coverage_timeline(rules, signed_at):
+    """合并执行器的覆盖范围随时间怎么变（#491）：[(名册这一版进 main 的时间, 这一版覆盖的仓库小写集合)]，按时间从早到晚。
+    按 GitHub 上 main 里名册文件的提交历史算（提交时间用提交者时间，squash 合并就是合进 main 的时间），往前翻到签署时间之前
+    那一版为止；各版内容按提交号缓存在 roster-history.json。覆盖按现在的规则（act.owner、act.exclude）算：规则改了要重签，
+    签署时间之前的不归策略管。返回 (时间线, 读不到的原因)：名册仓库认不出、读不到、读不全、历史是空的，时间线为 None、
+    原因写明（调用方记待核实，不当成在覆盖里或不在，#498 审查 P1-01）。调用方持 locked()。"""
+    src, rel, why = mo.roster_source()
+    if why:
+        return None, f"认不出名册仓库（{why}）"
+    path = home() / "roster-history.json"
+    try:
+        cache = _read_json(path, lambda: {"projects": {}}).get("projects")
+    except Rejected:
+        cache = None                                       # 缓存坏了就当没有，从 GitHub 重建（#498 审查 P2-05）
+    fresh = not isinstance(cache, dict)
+    cache = cache if isinstance(cache, dict) else {}
+    try:
+        commits = []
+        for page in range(1, 11):
+            got = mo.gh_json(["api", "--hostname", "github.com",
+                              f"repos/{src}/commits?path={rel}&sha=main&per_page=100&page={page}"], "读名册的提交历史")
+            if not isinstance(got, list):
+                return None, "名册提交历史接口返回的不是列表"
+            commits += [(c["commit"]["committer"]["date"], c["sha"]) for c in got]
+            if len(got) < 100 or (commits and merged_since(signed_at, commits[-1][0])):
+                break                                      # 翻完了，或已经翻到签署之前的那一版
+        else:
+            return None, "名册提交历史翻了 10 页还没到签署之前，读不全"
+        if not commits:                                    # main 上名册明明在，历史却是空的：证据对不上，不当成「当时没有覆盖」
+            return None, "名册提交历史是空的"
+        timeline = []
+        for at, sha in reversed(commits):
+            if not _roster_list(cache.get(sha)):           # 没缓存过，或缓存里这一版坏了：从 GitHub 重读（#498 审查 P2-05）
+                cache[sha] = json.loads(mo.roster_on_github(src, rel, sha))["projects"]
+                if not _roster_list(cache[sha]):
+                    return None, f"名册 {sha[:7]} 那一版的内容不是项目列表"
+                fresh = True
+            timeline.append((at, {r.lower() for r in mo.covered_in(rules, cache[sha])}))
+    except (mo.GhError, ValueError, KeyError, TypeError, AttributeError) as e:
+        return None, f"读名册历史出错（{str(e).split('：', 1)[-1][-120:] or type(e).__name__}）"
+    if fresh:
+        _write(path, json.dumps({"projects": cache}, ensure_ascii=False) + "\n")
+    return timeline, ""
+
+
+def _roster_list(v):
+    """是不是一份能用的名册项目列表：列表、每项是对象；category 必须有、是字符串（覆盖判断靠它，缺了不能当空值）；
+    EXEC_FIELDS 里别的字段可以没有（没登记 GitHub 的项目就没有 github），有就得是字符串或 null（#498 审查 P2-05）。"""
+    return isinstance(v, list) and all(
+        isinstance(p, dict) and isinstance(p.get("category"), str)
+        and all(isinstance(p.get(k), (str, type(None))) for k in mo.EXEC_FIELDS) for p in v)
+
+
+def covered_at(timeline, repo, stamp):
+    """这个仓库在 stamp 那一刻在不在覆盖里：取 stamp 时已经生效的最后一版名册；比最早一版还早算不在。"""
+    now = None
+    for at, covered in timeline:
+        if merged_since(stamp, at):
+            now = covered
+        else:
+            break
+    return bool(now) and repo.lower() in now
+
+
 def bypassed():
     return {(r["repo"], str(r["pr"])) for r in lines()[0] if r["event"] == "bypass"}
+
+
+def unknown_bypasses():
+    """记成待核实（bypass_unknown）、还没结算成 bypass 或 bypass_cleared 的：{(仓库, 号): 那条记录}。"""
+    out = {}
+    for r in lines()[0]:
+        key = (r.get("repo"), str(r.get("pr")))
+        if r["event"] == "bypass_unknown":
+            out[key] = r
+        elif r["event"] in ("bypass", "bypass_cleared"):
+            out.pop(key, None)
+    return out
 
 
 # ---------- 交出登记 ----------

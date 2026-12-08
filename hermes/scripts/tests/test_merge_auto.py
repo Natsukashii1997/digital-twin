@@ -400,6 +400,68 @@ class Auto(Fixture, unittest.TestCase):
                     sh(self.main, "pull", "-q", "--ff-only")                    # 合进去的名册改动拉回本机，名册才又可信
         self.assertEqual(len(self.merges_called()), 2)                          # 只合了 15、16
 
+    def test_roster_duplicate_disappearing_needs_owner(self):
+        """#493：名册里原来登记两次的仓库少了一条，原来有歧义的短名又能解析了，也算要常浩确认的变化。"""
+        rules = {"act": {"owner": "o", "exclude": {}}}
+        gone = "名册里 o/app 不再重复登记（原来登记了不止一次）：要常浩确认"
+        for category, also in (("冻结", []), ("活跃", ["合并执行器会多覆盖 o/app：新项目准入要常浩确认"])):
+            with self.subTest(category=category):        # 冻结的：覆盖没变，只靠这一条拦；活跃的：原来有歧义不覆盖，现在覆盖了，两条都报
+                one = {"id": "app", "path": "/a", "main": "main", "category": category, "github": "o/app"}
+                two = dict(one, id="app-copy")
+                self.assertEqual(mo.roster_changes(rules, [one, two], [one]), also + [gone])
+                self.assertEqual(mo.roster_changes(rules, [one], [one]), [])
+
+    def test_corrupt_roster_on_github_is_untrusted(self):
+        """#493：GitHub 返回的名册内容有 base64 以外的字符时不忽略、不猜：名册不可信，执行器停。"""
+        self.sign()
+        (self.fake / "contents_corrupt").write_text("1")
+        r = self.auto()
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertIn("内容解不开", r.stdout)
+        self.assertEqual(self.merges_called(), [])
+
+    def test_stale_local_roster_says_untrusted_not_missing(self):
+        """#493（agent-kit#251 审查）：本机名册旧了、少了 GitHub 名册里有的项目时，auto、revert 都先核对名册可不可信，
+        说「不一致」、返回 3，不说「名册里没有」、返回 1。"""
+        self.sign()
+        roster = json.loads(self.roster.read_text())
+        roster["projects"] = [p for p in roster["projects"] if p["id"] != "app"]
+        self.roster.write_text(json.dumps(roster))                              # 只改本机文件：本机少了 app
+        for args in (("auto", "app#5"), ("revert", "app#5")):
+            with self.subTest(args=args):
+                r = self.cli(ACT, *args)
+                self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+                self.assertIn("本机项目名册和 GitHub 上最新的不一致", r.stdout)
+                self.assertNotIn("名册里没有", r.stdout + r.stderr)
+
+    def test_revert_checks_coverage_before_opening_pr(self):
+        """#493（agent-kit#251 第 3 轮审查）：按策略合过的项目后来退出覆盖（名册已冻结、本机已拉齐），撤回命令开 PR 前就停，
+        返回 3，不开撤回 PR。"""
+        self.sign()
+        self.auto()
+        sh(self.main, "pull", "-q", "--ff-only")                                # 合并把「GitHub」的 main 推前了，先拉齐再改名册
+        roster = json.loads(self.roster.read_text())
+        roster["projects"][0]["category"] = "冻结"
+        self.set_roster(roster)
+        r = self.cli(ACT, "revert", "app#5", "合错了")
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertIn("不在合并执行器覆盖范围里", r.stdout)
+        self.assertEqual([c for c in self.calls() if c[:2] == ["pr", "revert"]], [])
+
+    def test_revert_rechecks_coverage_right_before_opening(self):
+        """#498 审查 P2-03：入口核过覆盖以后、真开撤回 PR 之前，名册 PR 刚合进去把项目冻结了：再读一次 GitHub 名册，返回 3，
+        不记要撤回、不开撤回 PR。"""
+        self.sign()
+        self.auto()
+        roster = json.loads(self.roster.read_text())
+        roster["projects"][0]["category"] = "冻结"
+        (self.fake / "contents_later.json").write_text(json.dumps({"n": 1, "content": json.dumps(roster)}))   # 入口读第 1 次照旧
+        r = self.cli(ACT, "revert", "app#5", "合错了")
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertIn("没撤回", r.stdout)
+        self.assertEqual([c for c in self.calls() if c[:2] == ["pr", "revert"]], [])
+        self.assertNotIn("revert_intent", self.events())
+
     def test_roster_changed_on_github_is_fetched_first(self):
         """#490 第 2、3 轮审查 P1-01：GitHub 上已经把项目冻结了、本机还是旧名册时，不能按旧名册继续合；本机 git 的取远端配置
         （remote.origin.fetch 空着、只取别的分支）、地址改写到别的镜像都改变不了比对的对象；GitHub 读不到就停。"""
@@ -1236,6 +1298,110 @@ class Auto(Fixture, unittest.TestCase):
         self.assertEqual(len({(c["who"], c["i"]) for c in cards}), 100)
         self.assertEqual([f.name for f in self.shadow.iterdir() if ".tmp" in f.name], [])
 
+    # ---------- 分支保护要求的检查（#492） ----------
+
+    def required(self, need):
+        (self.fake / "protection.json").write_text(json.dumps({"o/app": need}))
+
+    def test_required_check_skipped_never_merges(self):
+        """#492：分支保护要求的检查被跳过（SKIPPED）或没跑，不算通过：GitHub 自己把跳过的必需检查当通过，只能执行器自己拦。
+        别的检查成功也不行。"""
+        self.sign()
+        for checks, why in (([{"name": "test", "status": "COMPLETED", "conclusion": "SKIPPED"},
+                              {"name": "lint", "status": "COMPLETED", "conclusion": "SUCCESS"}], "test（SKIPPED）"),
+                            ([{"name": "lint", "status": "COMPLETED", "conclusion": "SUCCESS"}], "test（没跑）"),
+                            ([{"name": "test", "status": "COMPLETED", "conclusion": "NEUTRAL"}], "test（NEUTRAL）")):
+            with self.subTest(why=why):
+                self.update_pr(statusCheckRollup=checks)
+                r = self.auto()
+                self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertIn("分支保护要求的检查没有真正跑成功：" + why, r.stdout)
+        self.assertEqual(self.merges_called(), [])
+
+    def test_required_checks_all_success_merges(self):
+        """#492：要求的检查都 SUCCESS，别的检查跳过也照合（跳过的只要不是要求的那几项）。"""
+        self.sign()
+        self.required(["test", "build"])
+        self.update_pr(statusCheckRollup=[{"name": "test", "status": "COMPLETED", "conclusion": "SUCCESS"},
+                                          {"name": "build", "status": "COMPLETED", "conclusion": "SUCCESS"},
+                                          {"name": "deploy-preview", "status": "COMPLETED", "conclusion": "SKIPPED"}])
+        r = self.auto()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(len(self.merges_called()), 1)
+
+    def test_unprotected_main_never_merges(self):
+        """#492：main 没开分支保护（读不到要求哪些检查），不按策略合并。"""
+        self.sign()
+        self.required(None)
+        r = self.auto()
+        self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("main 没开分支保护", r.stdout)
+        self.assertEqual(self.merges_called(), [])
+
+    def rulesets(self, rules):
+        (self.fake / "rules.json").write_text(json.dumps({"o/app": rules}))
+
+    def test_ruleset_required_checks_count_too(self):
+        """#498 审查 P2-02：规则集要求的检查和经典分支保护的合在一起核；只开了规则集的也认；规则集要求特定工作流的核对不了，停。"""
+        self.sign()
+        rule = lambda *names: {"type": "required_status_checks",                                  # noqa: E731
+                               "parameters": {"required_status_checks": [{"context": n} for n in names]}}
+        self.rulesets([rule("e2e")])
+        r = self.auto()
+        self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("分支保护要求的检查没有真正跑成功：e2e（没跑）", r.stdout)
+        self.rulesets([{"type": "workflows", "parameters": {"workflows": [{"path": ".github/workflows/ci.yml"}]}}])
+        self.assertIn("规则集要求特定工作流通过", self.auto().stdout)
+        self.assertEqual(self.merges_called(), [])
+        self.required(None)                                  # 没开经典分支保护、规则集要求 test：照合
+        self.rulesets([rule("test")])
+        r = self.auto()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_ruleset_reply_not_a_list_stops(self):
+        """#498 第 2 轮审查 P2-02：规则集接口返回的不是列表（结构变了、出错页）不当成没有规则集，停。"""
+        self.sign()
+        self.rulesets({"message": "something odd"})
+        r = self.auto()
+        self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("规则集", r.stdout)
+        self.assertEqual(self.merges_called(), [])
+
+    def test_ruleset_check_rule_without_names_stops(self):
+        """#498 第 3 轮审查 P2-02：required_status_checks 规则没有 parameters、或检查没有名字，不当成空规则，停。"""
+        self.sign()
+        for rules in ([{"type": "required_status_checks"}],
+                      [{"type": "required_status_checks", "parameters": {"required_status_checks": [{"integration_id": 1}]}}]):
+            with self.subTest(rules=rules):
+                self.rulesets(rules)
+                r = self.auto()
+                self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertIn("规则结构不对", r.stdout)
+        self.assertEqual(self.merges_called(), [])
+
+    def test_required_check_must_pass_every_run(self):
+        """#498 审查：同名检查跑了几次（重跑、矩阵），有一次不是 SUCCESS 就不算。"""
+        self.sign()
+        self.update_pr(statusCheckRollup=[{"name": "test", "status": "COMPLETED", "conclusion": "SUCCESS"},
+                                          {"name": "test", "status": "COMPLETED", "conclusion": "SKIPPED"}])
+        r = self.auto()
+        self.assertIn("分支保护要求的检查没有真正跑成功：test（SKIPPED）", r.stdout)
+        self.assertEqual(self.merges_called(), [])
+
+    def test_protection_read_errors(self):
+        """#498 审查 P2-02：读分支保护时网络瞬断按 gh_read 重试，之后照合；403 按权限不足停，不当成没开保护。"""
+        self.sign()
+        self.required("403")
+        r = self.auto()
+        self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("权限不足", r.stdout)
+        self.assertNotIn("没开分支保护", r.stdout)
+        self.required(["test"])
+        (self.fake / "protection_flaky").write_text("2")     # 前两次断开，重试两次后读到（DT_GH_RETRY_WAITS 是 0,0）
+        r = self.auto()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual((self.fake / "protection_flaky").read_text(), "0")
+
     # ---------- 绕过记录 ----------
 
     def test_merge_outside_executor_is_recorded_once(self):
@@ -1263,6 +1429,225 @@ class Auto(Fixture, unittest.TestCase):
         self.scan()                                                  # PR 已不在 open 列表：补结局
         self.assertEqual(self.events(), ["intent", "merged"])
         self.assertEqual(self.ledger()[0]["outcome"], mo.MERGED)
+
+    def freeze_app(self, active, at):
+        roster = json.loads(self.roster.read_text())
+        roster["projects"][0]["category"] = "活跃" if active else "冻结"
+        self.set_roster(roster, at=at)
+
+    def bypasses(self):
+        return [r for r in self.book() if r["event"] == "bypass"]
+
+    def test_merge_while_frozen_is_not_bypass(self):
+        """#491：项目冻结（退出覆盖）期间手动合的 PR，转回活跃后补结局时不算绕过。"""
+        self.sign()
+        self.scan()                                                  # 10:00 app 在覆盖里，合并官记下 PR 5
+        self.freeze_app(False, "2026-11-07T11:00:00+08:00")
+        self.scan_at("2026-11-07T11:30:00+08:00")
+        self.update_pr(state="MERGED", mergedAt="2026-11-07T04:00:00Z")       # 12:00 冻结中手动合
+        self.freeze_app(True, "2026-11-07T13:00:00+08:00")
+        self.scan_at("2026-11-07T13:30:00+08:00")
+        self.assertEqual(self.ledger()[0]["outcome"], mo.MERGED)
+        self.assertEqual(self.bypasses(), [])
+
+    def test_freeze_and_thaw_between_scans_is_not_bypass(self):
+        """#491 第 1 轮审查 P1-02：冻结、转回活跃都发生在两轮巡视之间，巡视从没看到冻结；按名册提交历史仍认得出合的时候不在覆盖里。"""
+        self.sign()
+        self.scan()
+        self.freeze_app(False, "2026-11-07T11:00:00+08:00")
+        self.update_pr(state="MERGED", mergedAt="2026-11-07T03:30:00Z")       # 11:30 冻结中手动合
+        self.freeze_app(True, "2026-11-07T12:00:00+08:00")
+        self.scan_at("2026-11-07T12:30:00+08:00")
+        self.assertEqual(self.bypasses(), [])
+
+    def test_merge_after_thaw_before_first_scan_is_bypass(self):
+        """#491 第 1 轮审查 P1-01：转回活跃（重新进入覆盖）以后、下一轮巡视之前手动合的，照样记绕过；不能拿巡视发现的时间当进入覆盖的时间。"""
+        self.sign()
+        self.scan()
+        self.freeze_app(False, "2026-11-07T11:00:00+08:00")
+        self.scan_at("2026-11-07T11:30:00+08:00")                   # 这一轮看到 app 不在覆盖里
+        self.freeze_app(True, "2026-11-07T13:00:00+08:00")
+        self.update_pr(state="MERGED", mergedAt="2026-11-07T05:15:00Z")       # 13:15 转回活跃后手动合
+        self.scan_at("2026-11-07T13:30:00+08:00")
+        (b,) = self.bypasses()
+        self.assertEqual((b["pr"], b["merged_at"]), ("5", "2026-11-07T05:15:00Z"))
+        self.assertNotIn("读不到", b["note"])
+
+    def test_merge_while_covered_then_frozen_before_scan_is_bypass(self):
+        """#498 第 2 轮审查 P1-01：合的时候在覆盖里、下一轮巡视之前项目冻结了：巡视照样补这个已经看到过的 PR 的结局（只读），
+        按合并那一刻的覆盖记绕过；冻结一直不解也不漏。"""
+        self.sign()
+        self.scan()                                                  # 10:00 记下 PR 5
+        self.update_pr(state="MERGED", mergedAt="2026-11-07T02:15:00Z")       # 10:15 还在覆盖里时手动合
+        self.freeze_app(False, "2026-11-07T10:20:00+08:00")
+        self.scan_at("2026-11-07T10:30:00+08:00")
+        self.assertEqual(self.ledger()[0]["outcome"], mo.MERGED)
+        (b,) = self.bypasses()
+        self.assertEqual((b["pr"], b["merged_at"]), ("5", "2026-11-07T02:15:00Z"))
+
+    def test_corrupt_roster_history_cache_is_rebuilt(self):
+        """#498 第 2 轮审查 P2-05：本机名册历史缓存坏了不让整轮巡视静默结束：当没有缓存，从 GitHub 重建，照常记账。"""
+        self.sign()
+        self.scan()
+        self.dir.mkdir(exist_ok=True)
+        (self.dir / "roster-history.json").write_text("{坏了")
+        self.update_pr(state="MERGED", mergedAt="2026-11-07T10:05:00Z")
+        self.scan()
+        (b,) = self.bypasses()
+        self.assertNotIn("读不到", b["note"])
+        self.assertIsInstance(json.loads((self.dir / "roster-history.json").read_text())["projects"], dict)
+
+    def events_of(self, *names):
+        return [r for r in self.book() if r["event"] in names]
+
+    def test_history_unreadable_records_unknown_then_settles(self):
+        """#498 第 3 轮审查 P1-01：名册历史读不到时不拿现在的覆盖顶替：记待核实（bypass_unknown），不记绕过也不丢；
+        以后读到历史再结算。合时在覆盖里、之后冻结的 → 结算成 bypass。"""
+        self.sign()
+        self.scan()
+        self.update_pr(state="MERGED", mergedAt="2026-11-07T02:15:00Z")       # 10:15 还在覆盖里时手动合
+        self.freeze_app(False, "2026-11-07T10:20:00+08:00")
+        (self.fake / "history_fail").write_text("1")
+        self.scan_at("2026-11-07T10:30:00+08:00")
+        (u,) = self.events_of("bypass_unknown")
+        self.assertEqual((u["pr"], u["merged_at"]), ("5", "2026-11-07T02:15:00Z"))
+        self.assertIn("待核实", u["note"])
+        self.assertEqual(self.bypasses(), [])
+        self.scan_at("2026-11-07T11:00:00+08:00")                   # 还读不到：不重复记
+        self.assertEqual(len(self.events_of("bypass_unknown")), 1)
+        (self.fake / "history_fail").unlink()
+        self.scan_at("2026-11-07T11:30:00+08:00")                   # 读到了：结算
+        (b,) = self.bypasses()
+        self.assertEqual((b["pr"], b["merged_at"]), ("5", "2026-11-07T02:15:00Z"))
+        self.assertIn("这一轮核实", b["note"])
+        self.scan_at("2026-11-07T12:00:00+08:00")
+        self.assertEqual(len(self.bypasses()), 1)                    # 结算过的不再结算
+
+    def test_history_unreadable_merge_while_frozen_settles_cleared(self):
+        """#498 第 3 轮审查 P1-01 反面：冻结中合、现在又活跃，历史读不到时也不当成绕过；读到后结算为不算。"""
+        self.sign()
+        self.scan()
+        self.freeze_app(False, "2026-11-07T11:00:00+08:00")
+        self.update_pr(state="MERGED", mergedAt="2026-11-07T03:30:00Z")       # 11:30 冻结中手动合
+        self.freeze_app(True, "2026-11-07T12:00:00+08:00")
+        (self.fake / "history_fail").write_text("1")
+        self.scan_at("2026-11-07T12:30:00+08:00")
+        self.assertEqual(len(self.events_of("bypass_unknown")), 1)
+        self.assertEqual(self.bypasses(), [])
+        (self.fake / "history_fail").unlink()
+        self.scan_at("2026-11-07T13:00:00+08:00")
+        self.assertEqual(self.bypasses(), [])
+        (c,) = self.events_of("bypass_cleared")
+        self.assertEqual(c["pr"], "5")
+
+    def test_empty_roster_history_stays_unknown_with_reason(self):
+        """#498 第 4 轮审查 P1-01 C、E：名册明明在、提交历史接口却回空列表：证据对不上，记待核实并写明原因，不结算成「不算」。"""
+        self.sign()
+        self.scan()
+        (self.fake / "history_empty").write_text("1")
+        self.update_pr(state="MERGED", mergedAt="2026-11-07T10:05:00Z")
+        self.scan()
+        (u,) = self.events_of("bypass_unknown")
+        self.assertEqual(u["why"], "名册提交历史是空的")
+        self.assertIn("名册提交历史是空的", u["note"])
+        self.scan_at("2026-11-07T19:00:00+08:00")
+        self.assertEqual(self.events_of("bypass_cleared", "bypass"), [])
+
+    def test_merged_without_merge_time_stays_unknown(self):
+        """#498 第 4 轮审查 P1-01 D：说合了却没给合并时间：不当成「签署前合的」漏掉，记待核实写明原因；之后读到历史也不自动结算。"""
+        self.sign()
+        self.scan()
+        self.update_pr(state="MERGED")                       # 没有 mergedAt
+        self.scan()
+        (u,) = self.events_of("bypass_unknown")
+        self.assertEqual(u["why"], "GitHub 没给合并时间")
+        self.scan_at("2026-11-07T19:00:00+08:00")
+        self.assertEqual(self.events_of("bypass", "bypass_cleared"), [])
+        self.assertEqual(len(self.events_of("bypass_unknown")), 1)
+
+    def test_unknown_roster_repo_does_not_crash_scan(self):
+        """#498 第 5 轮审查 P1-01 F：记绕过时认不出名册仓库（origin 不是 GitHub 地址）：巡视不崩，记待核实并写明原因。"""
+        self.sign()
+        self.scan()
+        self.update_pr(state="MERGED", mergedAt="2026-11-07T10:05:00Z")
+        sh(self.main, "remote", "set-url", "origin", "file:///nowhere/app.git")
+        self.scan()
+        (u,) = self.events_of("bypass_unknown")
+        self.assertTrue(u["why"].startswith("认不出名册仓库"), u["why"])
+
+    def test_merged_with_closed_time_only_uses_it(self):
+        """#498 第 5 轮审查 P1-01 D 口径：已合并的 PR 只给了 closedAt（合并就是关闭，两者是同一刻）：用它当合并时间，照常判。"""
+        self.sign()
+        self.scan()
+        self.update_pr(state="MERGED", closedAt="2026-11-07T10:05:00Z")      # 没有 mergedAt
+        self.scan()
+        (b,) = self.bypasses()
+        self.assertEqual(b["merged_at"], "2026-11-07T10:05:00Z")
+        self.assertEqual(self.events_of("bypass_unknown"), [])
+
+    def test_bypass_for_unseen_head_has_no_borrowed_verdict(self):
+        """#498 第 5 轮审查 P2-07：巡视只看到过版本 A，合进去的是没被看到的版本 C：绕过记 C，风险档和建议写「未判定」，不拿 A 的顶。"""
+        self.sign()
+        self.scan()                                                  # 看到 A
+        head_c = self.pr_commit(5, {"docs/a.md": "C\n"})
+        self.update_pr(state="MERGED", mergedAt="2026-11-07T10:05:00Z", headRefOid=head_c)
+        self.scan()
+        (b,) = self.bypasses()
+        self.assertEqual((b["head"], b["tier"], b["suggestion"]), (head_c, "未判定", "未判定"))
+
+    def test_one_bypass_per_pr_even_with_several_heads(self):
+        """#498 第 4 轮审查 P2-06：同一个 PR 被巡视看到过两个版本、最后合了：只记一条绕过，记合进去的那个版本。"""
+        self.sign()
+        self.scan()                                                  # 看到版本 A
+        head_b = self.pr_commit(5, {"docs/a.md": "B\n"})
+        self.update_pr(headRefOid=head_b)
+        self.scan()                                                  # 看到版本 B
+        self.assertEqual(len([r for r in self.ledger() if (r["repo"], r["pr"]) == ("o/app", "5")]), 2)
+        self.update_pr(state="MERGED", mergedAt="2026-11-07T10:05:00Z")
+        self.scan()
+        (b,) = self.bypasses()
+        self.assertEqual(b["head"], head_b)
+
+    def test_frozen_repo_outcome_read_error_is_reported(self):
+        """#498 第 3 轮审查：冻结项目补结局读不到时，除了 404（仓库删了）都要报出来，下一轮再补，不静默丢。"""
+        self.sign()
+        self.scan()
+        self.update_pr(state="MERGED", mergedAt="2026-11-07T02:15:00Z")
+        self.freeze_app(False, "2026-11-07T10:20:00+08:00")
+        (self.fake / "fail.json").write_text(json.dumps({"view": {"n": 1, "msg": 'Get "https://api.github.com/graphql": EOF'}}))
+        r = self.cli(OFFICER, "scan", env={"DT_NOW": "2026-11-07T10:30:00+08:00"})
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("EOF", r.stdout + r.stderr)
+        self.assertEqual(self.ledger()[0]["outcome"], "")
+        self.scan_at("2026-11-07T11:00:00+08:00")                   # 下一轮读到了：补上、记绕过
+        self.assertEqual(self.ledger()[0]["outcome"], mo.MERGED)
+        self.assertEqual(len(self.bypasses()), 1)
+
+    def test_cache_entry_missing_category_is_reread(self):
+        """#498 第 4 轮审查 P2-05：缓存里某一版的项目缺了 category（覆盖判断靠它）：不当空值，从 GitHub 重读。"""
+        self.sign()
+        self.scan()
+        shas = sh(self.remote, "log", "--format=%H", "main", "--", "projects.json").split()
+        self.dir.mkdir(exist_ok=True)
+        (self.dir / "roster-history.json").write_text(json.dumps({"projects": {s: [{"github": "o/app"}] for s in shas}}))
+        self.update_pr(state="MERGED", mergedAt="2026-11-07T10:05:00Z")
+        self.scan()
+        self.assertEqual(len(self.bypasses()), 1)                    # 用的是重读的真名册：app 当时活跃
+        cache = json.loads((self.dir / "roster-history.json").read_text())["projects"]
+        self.assertTrue(all(p.get("category") for s in shas for p in cache[s]))
+
+    def test_bad_entry_in_roster_history_cache_is_reread(self):
+        """#498 第 3 轮审查 P2-05：缓存是合法 JSON、但某一版的内容不是项目列表：那一版从 GitHub 重读，照常记账。"""
+        self.sign()
+        self.scan()
+        shas = sh(self.remote, "log", "--format=%H", "main", "--", "projects.json").split()
+        self.dir.mkdir(exist_ok=True)
+        (self.dir / "roster-history.json").write_text(json.dumps({"projects": {s: "错误的数据" for s in shas}}))
+        self.update_pr(state="MERGED", mergedAt="2026-11-07T10:05:00Z")
+        self.scan()
+        (b,) = self.bypasses()
+        cache = json.loads((self.dir / "roster-history.json").read_text())["projects"]
+        self.assertTrue(all(isinstance(cache[s], list) for s in shas))
 
     # ---------- 撤回 ----------
 
