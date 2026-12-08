@@ -295,15 +295,17 @@ def _mark_owner(repo, pr, head, decision, f=None, rules=None):
 
 # ---------- 执行 ----------
 
-def gh_read(args, what):
+def gh_read(args, what, missing=None):
     """只读的 gh 调用：网络瞬断时按 DT_GH_RETRY_WAITS 等几秒再试（默认 3 秒、5 秒各一次），别的错误不重试；
-    最后还是失败就按原因类别变成 Stop。合并、留言这类写操作不走这里。"""
+    最后还是失败就按原因类别变成 Stop。missing：GitHub 回 404 时改抛这个（不当成「找不到 PR」）。合并、留言这类写操作不走这里。"""
     waits = [float(x) for x in os.environ.get("DT_GH_RETRY_WAITS", "3,5").split(",") if x.strip()]
     for tried, wait in enumerate([*waits, None]):
         try:
             return mo.gh_json(args, what)
         except mo.GhError as e:
             text = str(e).split("：", 1)[-1]              # 去掉 gh_json 加的「做什么：」前缀，只留原文
+            if missing is not None and re.search(r"HTTP 404", text):
+                raise missing
             if wait is None or not NET_ERR.search(text):
                 raise gh_stop(text, tried)
             time.sleep(wait)
@@ -321,7 +323,7 @@ def git(cwd, *args, timeout=120):
 
 def roster_growth(repo, f, rules):
     """#489 审查 P1-01：名册是合并执行器覆盖范围和执行配置的来源。覆盖有任何增减（新增、冻结转活跃、冻结、删除、改仓库）、
-    改了覆盖中项目的执行配置（github、category、path、main，见 mo.EXEC_FIELDS）、重复登记多了或少了的名册 PR 不按策略合并，
+    改了覆盖中项目的执行配置（github、category、path、main，见 mo.EXEC_FIELDS）、重复登记出现或消失的名册 PR 不按策略合并，
     由常浩回一次「合并」；只改说明、删排除名单里本来不覆盖的项目，照常（判定在 mo.roster_changes）。
     名册仓库按名册目录的 git 远端认，基线和新版的名册从 GitHub 接口读（mo.roster_on_github），不检出、不运行；
     认不出、读不到都按例外办。返回例外理由列表。"""
@@ -767,22 +769,32 @@ def unproven_checks(p, names):
     return out
 
 
+class _NoProtection(Exception):
+    pass
+
+
 def required_checks(repo, branch):
-    """main 分支保护要求的检查名（#492）。读不到要求（没开分支保护、没要求任何检查）就停：不知道哪几项是必须跑的，
-    就没有「测试真的跑过」的证据。别的读取错误按 gh 报错归类。"""
+    """合进 branch 必须通过的检查名（#492）：经典分支保护的 required_status_checks，加上对这个分支生效的规则集
+    （rules/branches，含组织级）里 required_status_checks 规则的检查，两边合在一起。一项都没有就停：不知道哪几项是必须跑的，
+    就没有「测试真的跑过」的证据。规则集要求特定工作流（workflows 规则）的，执行器核对不了，也停。读取走 gh_read（网络瞬断重试）。"""
+    names = set()
     try:
-        d = mo.gh_json(["api", f"repos/{repo}/branches/{branch}/protection/required_status_checks"], "读分支保护要求的检查")
-    except mo.GhError as e:
-        text = str(e).split("：", 1)[-1]
-        if re.search(r"HTTP 404|Not Found|not protected", text, re.I):
-            raise Stop(f"{branch} 没开分支保护（或没要求必须通过的检查），不知道哪几项检查必须真的跑过",
-                       "在电脑上交给 Claude 会话给这个仓库的 main 开分支保护、要求 CI 检查")
-        raise gh_stop(text)
-    names = sorted({c.get("context") for c in (d.get("checks") or []) if c.get("context")} | set(d.get("contexts") or []))
+        d = gh_read(["api", f"repos/{repo}/branches/{branch}/protection/required_status_checks"], "读分支保护要求的检查",
+                    missing=_NoProtection())
+        names |= {c.get("context") for c in (d.get("checks") or []) if c.get("context")} | set(d.get("contexts") or [])
+    except _NoProtection:
+        pass                                               # 没开经典分支保护：看规则集
+    rules = gh_read(["api", f"repos/{repo}/rules/branches/{branch}"], "读规则集")
+    for r in rules if isinstance(rules, list) else []:
+        if r.get("type") == "required_status_checks":
+            names |= {c.get("context") for c in ((r.get("parameters") or {}).get("required_status_checks") or []) if c.get("context")}
+        elif r.get("type") == "workflows":
+            raise Stop(f"{branch} 的规则集要求特定工作流通过，合并执行器核对不了这种要求",
+                       "在电脑上交给 Claude 会话：改成要求检查名（分支保护或规则集的 required_status_checks），或请常浩回「合并」")
     if not names:
-        raise Stop(f"{branch} 的分支保护没要求任何检查，不知道哪几项检查必须真的跑过",
-                   "在电脑上交给 Claude 会话给 main 的分支保护加上必须通过的 CI 检查")
-    return names
+        raise Stop(f"{branch} 没开分支保护、规则集也没要求必须通过的检查，不知道哪几项检查必须真的跑过",
+                   "在电脑上交给 Claude 会话给这个仓库的 main 开分支保护、要求 CI 检查")
+    return sorted(names)
 
 
 def require_protected_checks(p, repo, branch):
@@ -1129,16 +1141,20 @@ def auto_scan(rules, open_now, settled):
     said = reconcile_unsettled()                           # 1. 上次结果不明的：只读核对，不重发
     done = MP.bypassed()                                   # 2. 已合并却没经合并执行器的：留一条记录
     since = MP.active(rules)[2]["signed_at"]               # 只算这次签了以后合的：签之前（或关着的时候）合的本来就不归策略管
-    entered = {} if snap[1] else MP.coverage_since(mo.covered_in(rules, snap[0]), since)    # 也只算项目这次进入覆盖以后合的（#491）
+    timeline, read = None, False                           # 覆盖时间线（#491）：有要记的才读，一轮只读一次；读不到是 None
     for r in settled:
         key = (r["repo"], r["pr"])
-        joined = entered.get(r["repo"].lower(), since)
         if (r["outcome"] == mo.MERGED and covered(r["repo"]) and not r.get("owner") and key not in done
-                and MP.merged_since(r["outcome_at"], since) and MP.merged_since(r["outcome_at"], joined)
+                and MP.merged_since(r["outcome_at"], since)
                 and not MP.find_merged(*key, statuses=("merged", "merged_unknown"))):      # 来源不明的另有记录，不重复算绕过
+            if not read:
+                timeline, read = MP.coverage_timeline(rules, since), True
+            if timeline is not None and not MP.covered_at(timeline, r["repo"], r["outcome_at"]):
+                continue                                   # 合的时候这个项目不在覆盖里（还没准入、冻结中）：不归策略管
             MP.append({"event": "bypass", "repo": r["repo"], "pr": r["pr"], "title": r["title"], "head": r["outcome_head"],
                        "tier": r["tier"], "suggestion": r["suggestion"], "merged_at": r["outcome_at"], "policy_signed_at": since,
-                       "covered_since": joined, "note": "PR 已合并，账本里没有合并执行器的记录（会话或网页上直接合的）"})
+                       "note": "PR 已合并，账本里没有合并执行器的记录（会话或网页上直接合的）"
+                               + ("" if timeline is not None else "；名册历史读不到，没核对合并那一刻在不在覆盖里")})
             done.add(key)
     now_open = {(f["repo"], str(f["pr"])): f for f in open_now}
     hand, todo = {}, []                                    # todo：这一轮要试的 (仓库, 号, 版本, 交出登记)
@@ -1399,6 +1415,10 @@ def cmd_revert(ref, reason):
             if again:
                 rev = _adopt_revert(repo, pr, hit, path, main, orig, again)
         if not rev:
+            gap = mo.coverage_gap(rules, repo)              # 真开撤回 PR 之前再读一次 GitHub 名册（#498 审查 P2-03）：
+            if gap:                                         # 入口核过以后名册 PR 可能刚合进去、项目刚冻结
+                print(f"{name}#{pr} 没撤回：{gap}")
+                return 3
             reason = (reason or "").strip() or "常浩要求撤回"
             body = (f"撤回按策略合并的 {repo}#{pr}（合并提交 `{hit.get('merge_commit')}`，记录 {hit['id']}）。\n\n"
                     f"原因：{reason}\n\n由合并执行器开出（merge_act.py revert，#257）。")

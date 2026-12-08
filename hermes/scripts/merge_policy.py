@@ -34,8 +34,7 @@
                         revert_quiet    再跑撤回时查过本机进程表，上次开撤回 PR 的请求进程已经不在
                                         （后两种的时间是重新开之前静默期的起点）
                       另有 bypass（PR 已合并但没经合并执行器）单行记录。
-  coverage.json       各覆盖仓库这一次进入覆盖的时间（#491）：合并官巡视时维护，退出覆盖就删，再进来按那一轮的时间重记；
-                      第一次建文件时按策略签署时间记。绕过只算合并时间不早于签署时间和这个时间的。
+  roster-history.json 名册各版本的项目列表缓存（按 GitHub 上名册文件的提交号存，版本不会变，读过就不再读，#491）。
   handoffs.json       交出登记：会话调 merge_act.py auto 时记下「仓库、PR、完整 HEAD、谁、什么时候」。绑定版本：之后 PR 有新提交，登记作废
                       （合并官确认 PR 关了、合了或换了版本才作废；只是没列出来的不算）。
   auto.lock           合并锁：按策略合并、合并官巡视一次只跑一个（上限判断和写账本在同一把锁里），一轮可能占几分钟。
@@ -358,18 +357,52 @@ def merged_since(merged_at, since):
         return False
 
 
-def coverage_since(covered, signed_at):
-    """各覆盖仓库这一次进入覆盖的时间（#491，调用方持 locked()）：项目冻结（退出覆盖）期间手动合的 PR，转回活跃后补结局时
-    不能记成绕过。covered 是这一轮覆盖的完整仓库名（名册可信时才传）；文件第一次建时按签署时间记（之前都按签署时间算，
-    行为不变），之后新进来的按这一轮的时间记，退出覆盖的删掉。返回 {完整仓库名小写: 时间}。"""
-    path = home() / "coverage.json"
-    first = not path.exists()
-    old = _read_json(path, lambda: {"since": {}}).get("since") or {}
-    stamp = mo.now()
-    since = {r.lower(): old.get(r.lower()) or (signed_at if first else stamp) for r in covered}
-    if first or since != old:
-        _write(path, json.dumps({"since": since}, ensure_ascii=False, indent=2) + "\n")
-    return since
+def coverage_timeline(rules, signed_at):
+    """合并执行器的覆盖范围随时间怎么变（#491）：[(名册这一版进 main 的时间, 这一版覆盖的仓库小写集合)]，按时间从早到晚。
+    按 GitHub 上 main 里名册文件的提交历史算（提交时间用提交者时间，squash 合并就是合进 main 的时间），往前翻到签署时间之前
+    那一版为止；各版内容按提交号缓存在 roster-history.json。覆盖按现在的规则（act.owner、act.exclude）算：规则改了要重签，
+    签署时间之前的不归策略管。名册仓库认不出、读不到、读不全返回 None（调用方说明「核对不了」，不当成在覆盖里或不在）。
+    调用方持 locked()。"""
+    src, rel, why = mo.roster_source()
+    if why:
+        return None
+    path = home() / "roster-history.json"
+    cache = _read_json(path, lambda: {"projects": {}}).get("projects") or {}
+    try:
+        commits = []
+        for page in range(1, 11):
+            got = mo.gh_json(["api", "--hostname", "github.com",
+                              f"repos/{src}/commits?path={rel}&sha=main&per_page=100&page={page}"], "读名册的提交历史")
+            if not isinstance(got, list):
+                return None
+            commits += [(c["commit"]["committer"]["date"], c["sha"]) for c in got]
+            if len(got) < 100 or (commits and merged_since(signed_at, commits[-1][0])):
+                break                                      # 翻完了，或已经翻到签署之前的那一版
+        else:
+            return None                                    # 翻了 10 页还没到签署之前：读不全，不猜
+        fresh = False
+        timeline = []
+        for at, sha in reversed(commits):
+            if sha not in cache:
+                cache[sha] = json.loads(mo.roster_on_github(src, rel, sha))["projects"]
+                fresh = True
+            timeline.append((at, {r.lower() for r in mo.covered_in(rules, cache[sha])}))
+    except (mo.GhError, ValueError, KeyError, TypeError):
+        return None
+    if fresh:
+        _write(path, json.dumps({"projects": cache}, ensure_ascii=False) + "\n")
+    return timeline
+
+
+def covered_at(timeline, repo, stamp):
+    """这个仓库在 stamp 那一刻在不在覆盖里：取 stamp 时已经生效的最后一版名册；比最早一版还早算不在。"""
+    now = None
+    for at, covered in timeline:
+        if merged_since(stamp, at):
+            now = covered
+        else:
+            break
+    return bool(now) and repo.lower() in now
 
 
 def bypassed():
