@@ -1,6 +1,7 @@
 """按策略合并（#257，ADR-016）自测：策略记录的签署与失效、auto 交出与合并、例外、巡视合并、上限、结果不明的只读核对、
 绕过记录、撤回。夹具同 test_merge_act（真 git 临时仓库、假 gh、假 lark-cli），不联网、不碰真实仓库和记录。"""
 import _isolation  # noqa: F401  统一测试隔离（#212），必须是第一句：在导入任何被测脚本之前
+import copy
 import json
 import os
 import signal
@@ -1708,17 +1709,16 @@ class Policy(unittest.TestCase):
     def test_repo_rules_have_auto_section(self):
         self.assertEqual(self.rules["auto"]["tiers"], ["L0", "L1", "L2"])
         self.assertNotIn("L3", self.rules["auto"]["tiers"])
-        # #489：按规则覆盖名册里常浩账号的活跃项目；没有 CI 的 postpane 排除，并写明原因
+        # #489：按规则覆盖名册里常浩账号的活跃项目；12-08 postpane 开 CI 后排除名单为空
         self.assertEqual(self.rules["act"]["owner"], "Natsukashii1997")
-        self.assertIn("#73", self.rules["act"]["exclude"]["postpane"])
+        self.assertEqual(self.rules["act"]["exclude"], {})
         with unittest.mock.patch.object(mo, "trusted_roster", REAL_ROSTER):
             covered = {r.split("/")[-1] for r in mo.covered_repos(self.rules)}
         projects = REAL_ROSTER()[0]
         eligible = {p["github"].split("/")[-1] for p in projects if p.get("category") == "活跃" and p.get("github")
                     and p["github"].split("/")[0] == "Natsukashii1997"}
-        self.assertEqual(covered, eligible - {"postpane"})                  # 符合条件的活跃项目一个不漏，只少排除的 postpane
-        self.assertTrue({"agent-autoloop", "personal-ai-os", "digital-twin", "digiworld"} <= covered, covered)
-        self.assertNotIn("postpane", covered)
+        self.assertEqual(covered, eligible)                                 # 符合条件的活跃项目一个不漏
+        self.assertTrue({"agent-autoloop", "personal-ai-os", "digital-twin", "digiworld", "postpane"} <= covered, covered)
 
     def test_sign_then_active_then_off(self):
         self.assertEqual(MP.active(self.rules)[:2], (False, "自动合并没开（还没签）"))
@@ -1832,11 +1832,20 @@ class Policy(unittest.TestCase):
         self.assertIn(f"开自动合并 {self.sha[:12]}", text)
         self.assertIn("覆盖名册里 Natsukashii1997 的全部活跃项目，新项目进名册就算（进名册的 PR 要常浩回一次合并；现在是", text)        # #489
         self.assertIn("personal-ai-os", text)
-        self.assertIn("；不含 postpane）", text)
+        self.assertNotIn("；不含", text)                                   # 排除名单为空时不写「不含」
         self.assertIn("每个 PR 仍发卡片", text)
         MP.do_sign("om_1", self.rules)
         with unittest.mock.patch.object(mo, "trusted_roster", REAL_ROSTER):
             self.assertIn("自动合并开着：L0、L1、L2", MP.describe(MP.status(self.rules)))
+
+    def test_status_names_excluded_repos(self):
+        """排除名单不空时，状态文字写出排除了谁、不算进覆盖（#495 审查 P3-01：真实规则名单清空后，用夹具规则守住这段文字）。"""
+        rules = copy.deepcopy(self.rules)
+        rules["act"]["exclude"] = {"digiworld": "测试：排除", "agent-autoloop": "测试：排除"}
+        with unittest.mock.patch.object(mo, "trusted_roster", REAL_ROSTER):
+            text = MP.describe(MP.status(rules))
+        self.assertIn("；不含 agent-autoloop、digiworld）", text)
+        self.assertIn("personal-ai-os", text)
 
     def test_revert_attempts_fold_first_time_and_quiet_mark(self):
         """撤回的几次尝试折成一条：first_at 留第一次的时间（找候选、比创建时间用），quiet_at 是最近一次尝试结束的记录，
