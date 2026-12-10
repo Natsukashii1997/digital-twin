@@ -6,6 +6,12 @@
 
 证据目录：`~/Library/Application Support/DigitalTwin/evidence/<批次目录>/`（备份含密钥，权限 700/600，不进仓库）。
 
+## 2026-12-10：安装冒烟进 CI（#414，PR #465 `2b09ac7`）
+
+- 每次提交都按「装好之后」的样子把脚本拷到仓库外跑一遍，34 条，约 2 秒。覆盖哪些、没覆盖哪些见 `docs/安装冒烟-覆盖清单.md`。
+- 以后新装一个脚本到 `~/.hermes/scripts/`，要同步加进 `scripts/install_smoke.py` 的 `INSTALLED`，清单是写死的。
+- 跑全量测试不要用 `nohup … &` 起：进程会忽略 SIGINT，`test_synwatch_*` 两条必挂。
+
 ## 2026-12-10：本文件归档，旧记录搬进 docs/history（#416，PR #504 `8cc383f`）
 
 - 594 KB 减到 53 KB；历史文件和归档前逐字节一致。审查链 `r1a25f57136401` 第 2 轮通过。
