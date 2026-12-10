@@ -45,7 +45,7 @@
   "direction_docs": [],
   "append_only_docs": ["(^|/)DECIDED\\.md$"],
   "auto": {
-    "note": "按策略合并（#257，ADR-016，常浩 2026-11-20 定）。tiers：能按策略合并的风险档；例外（L3、direction_docs、append_only_docs 里删改了原有行的、ask_labels）不合，发卡片问常浩；「按动作兜底」（会碰先问清单的改动，ADR-016 修订 2 第 3 条）是开 PR 的会话判断、不交出，不是这里的机械判定。ready：handoff＝会话调 merge_act.py auto 交出过这个版本才合，any＝不是草稿、检查全过就合。daily_cap：每天最多合几个，超了停下告诉常浩。notify：daily＝合成功的只进日报，each＝每合一个私聊说一句。revert_auto_merge：撤回 PR 开出后按同一套检查自动合并。这一节和 sensitive、repo_sensitive、merge_sensitive、merge_repo_sensitive、l0_paths、rule_docs、direction_docs、append_only_docs、l1_max_files、ask_labels、act.repos 一起是授权范围：改了任何一项，策略记录的哈希对不上，要常浩重签（merge_policy.py status 给口令）",
+    "note": "按策略合并（#257，ADR-016，常浩 2026-11-20 定）。tiers：能按策略合并的风险档；例外（L3、direction_docs、append_only_docs 里删改了原有行的、ask_labels）不合，发卡片问常浩；「按动作兜底」（会碰先问清单的改动，ADR-016 修订 2 第 3 条）是开 PR 的会话判断、不交出，不是这里的机械判定。ready：handoff＝会话调 merge_act.py auto 交出过这个版本才合，any＝不是草稿、检查全过就合。daily_cap：每天最多合几个，超了停下告诉常浩。notify：daily＝合成功的只进日报，each＝每合一个私聊说一句。revert_auto_merge：撤回 PR 开出后按同一套检查自动合并。这一节和 sensitive、repo_sensitive、merge_sensitive、merge_repo_sensitive、l0_paths、rule_docs、direction_docs、append_only_docs、l1_max_files、ask_labels、act 的 owner 和排除名单里的仓库名（#489，不含说明和排除原因）一起是授权范围：改了任何一项，策略记录的哈希对不上，要常浩重签（merge_policy.py status 给口令）",
     "tiers": ["L0", "L1", "L2"],
     "ready": "handoff",
     "daily_cap": 30,
@@ -53,15 +53,8 @@
     "revert_auto_merge": true
   },
   "act": {
-    "note": "合并执行器覆盖的仓库（飞书卡片合并 #67 和按策略合并 #257 共用）。只收 ci: true 的仓库，以 GitHub 检查全部通过为合并条件（#71）；主账号不执行 PR 里的代码，没有 CI 的仓库不走合并执行器（#190 不变量 2）。postpane 按项目约定停用了 GitHub Actions，没有 CI，不覆盖（#73）。不影响判定，改这里不用加版本号；但它是授权范围的一部分，改了要常浩重签策略",
-    "repos": {
-      "digital-twin": {"ci": true},
-      "agent-kit": {"ci": true},
-      "my-skills": {"ci": true},
-      "github-tidings": {"ci": true},
-      "trainee-hub": {"ci": true},
-      "niuma-home": {"ci": true},
-      "digiworld": {"ci": true}
-    }
+    "note": "合并执行器的覆盖范围（飞书卡片合并 #67 和按策略合并 #257 共用）。常浩 2026-12-07 定：所有项目默认都走合并执行器，老项目和新建的都算（#489）。按规则覆盖，不列名单：项目名册 projects.json 里登记了 GitHub 的活跃项目，属于 owner 账号、不在 exclude 里的都覆盖，新项目进名册就覆盖。名册只认 GitHub 上最新的已提交版本（每次从 GitHub 接口读，读不到就停）；覆盖有增减、改了覆盖中项目的 github/category/path/main、或重复登记多了少了的名册 PR 不按策略合并，新项目准入要常浩回一次「合并」（#489 审查 P1-01）。合并条件是这个版本的 GitHub 检查非空、没有失败或还在跑的（#71），其中 main 分支保护和规则集要求的检查必须真的 SUCCESS，跳过、中立不算，一项都没要求的仓库不合（#492）；主账号不执行 PR 里的代码，没有 CI 的仓库合不了（#190 不变量 2）。不影响判定，改这里不用加版本号；但 owner 和 exclude 是授权范围的一部分，改了要常浩重签策略",
+    "owner": "Natsukashii1997",
+    "exclude": {}
   }
 }

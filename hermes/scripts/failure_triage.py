@@ -139,6 +139,7 @@ MERGE_EVENTS = {
     "merged_unknown": {"id": "id", "head_now": "sha_or_none", "merge_commit": "sha_or_none"},   # GitHub 可能没给，空是正常的
     "not_merged": {"id": "id", "state_now": "state", "head_now": "sha_or_none", "why": "text"},
     "bypass": {"repo": "repo", "pr": "pr"},
+    "bypass_unknown": {"repo": "repo", "pr": "pr"}, "bypass_cleared": {"repo": "repo", "pr": "pr"},   # 待核实、核实不算（#491）
     "revert_intent": _REVERT, "revert_opened": _REVERT, "revert_checked": _REVERT, "revert_unsure": _REVERT, "revert_quiet": _REVERT,
 }
 

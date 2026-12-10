@@ -16,7 +16,7 @@
 
 scan 每一轮（定时任务这样跑）：
   1. 判定新的「PR × 版本」，给已关闭的 PR 补结局；
-  2. 策略没生效（merge_policy.active 为否）：act.repos 里开着的 PR 版本各发一张卡片，等常浩点（#67）；
+  2. 策略没生效（merge_policy.active 为否）：覆盖范围里（coverage_gap，#489）开着的 PR 版本各发一张卡片，等常浩点（#67）；
      策略生效：只给例外（问常浩）发卡片，其余交给 merge_act.auto_scan 按策略合并（交出过、机械检查全过才合）。
      发没发过按卡片记录算：判定之后才变成例外（加了 needs-info）、或策略后来关了的，下一轮补发；
   3. 策略生效时，发现覆盖仓库的 PR 已经合并、账本里却没有合并执行器的记录，记一条 bypass（没经合并执行器）；
@@ -33,6 +33,7 @@ DT_MERGE_DIR 策略记录和合并账本目录（merge_policy.py）；DT_GH 换 
 DT_NO_CARDS 只判定和记录，不发卡片、不按策略合并（自测用）。
 """
 import argparse
+import base64
 import csv
 import datetime as dt
 import json
@@ -41,6 +42,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import urllib.parse
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
@@ -319,6 +321,176 @@ def active_repos():
     return [p["github"] for p in projects if p.get("category") == "活跃" and p.get("github")]
 
 
+def _active(projects):
+    return [p["github"] for p in projects if p.get("category") == "活跃" and p.get("github")]
+
+
+def _git_out(d, *args, timeout=30):
+    r = subprocess.run(["git", "-C", d, *args], capture_output=True, text=True, timeout=timeout)
+    return r.stdout if r.returncode == 0 else None
+
+
+def github_repo(url):
+    """严格解析 GitHub 仓库地址，返回 owner/repo，认不出返回空串（#490 第 3 轮审查）：主机名必须正好是 github.com；
+    只认 https://[用户[:令牌]@]github.com/o/r[.git]、ssh://git@github.com/o/r[.git]、git@github.com:o/r[.git] 三种，带端口、
+    多一层路径、notgithub.com 这类都不认。"""
+    url, name = (url or "").strip(), r"[\w.-]+"
+    m = re.fullmatch(rf"git@github\.com:({name})/({name})", url)
+    if m:
+        owner, repo = m[1], m[2]
+    else:
+        try:
+            u = urllib.parse.urlsplit(url)
+            port = u.port
+        except ValueError:
+            return ""
+        parts = u.path.strip("/").split("/")
+        if u.scheme not in ("https", "ssh") or u.hostname != "github.com" or port is not None or u.query or u.fragment \
+                or len(parts) != 2 or not all(re.fullmatch(name, x) for x in parts):
+            return ""
+        owner, repo = parts
+    repo = repo[:-4] if repo.endswith(".git") else repo
+    return f"{owner}/{repo}" if owner and repo and repo not in (".", "..") else ""
+
+
+def roster_source():
+    """（名册所在仓库的完整名, 名册在仓库里的相对路径, 认不出的原因）。按名册目录的 git 远端认（#490 第 2、3 轮审查 P1-01），
+    不读名册里能被 PR 改掉的字段；origin 有几个地址、不是 github.com 上的仓库都按认不出办，调用方一律按不可信停。"""
+    d = str(ROSTER.parent)
+    try:
+        urls, prefix = _git_out(d, "config", "--get-all", "remote.origin.url"), _git_out(d, "rev-parse", "--show-prefix")
+    except (OSError, subprocess.SubprocessError) as e:
+        return "", "", f"读不了项目名册所在的仓库（{type(e).__name__}）"
+    urls = (urls or "").split()
+    repo = github_repo(urls[0]) if len(urls) == 1 else ""
+    if not repo or prefix is None:
+        return "", "", "认不出项目名册所在的 GitHub 仓库（名册目录的 origin 不是唯一一个 github.com 上的仓库地址）"
+    return repo, prefix.strip() + ROSTER.name, ""
+
+
+def roster_on_github(repo, rel, ref):
+    """从 GitHub 接口读名册在 ref（分支名或提交号）上的原文（#490 第 3 轮审查 P1-01）。走 gh api，不经本机 git 的 fetch 配置、
+    地址改写和远端跟踪分支，读到的就是 GitHub 上那个仓库那一版的内容。读不到抛 GhError。"""
+    got = gh_json(["api", "--hostname", "github.com", f"repos/{repo}/contents/{rel}?ref={ref}"], f"读 GitHub 上的项目名册（{ref}）")
+    if not isinstance(got, dict) or got.get("encoding") != "base64" or not isinstance(got.get("content"), str):
+        raise GhError("读 GitHub 上的项目名册：返回的不是文件内容")
+    try:
+        return base64.b64decode(re.sub(r"\s", "", got["content"]), validate=True).decode("utf-8")   # 非法字符不忽略（第 4 轮审查 P3）
+    except (ValueError, UnicodeDecodeError):
+        raise GhError("读 GitHub 上的项目名册：内容解不开")
+
+
+def trusted_roster():
+    """（项目列表, 不可信的原因）。覆盖范围只认 GitHub 上 main 最新的名册（#489 审查 P1-01，第 2、3 轮）：每次从 GitHub 接口读，
+    读不到就不可信；本机名册和读到的逐字节一致才用。本机没提交、没推送、没拉齐，或 GitHub 上已经冻结、删掉某个项目而
+    本机还是旧的，都不按它覆盖。"""
+    repo, rel, why = roster_source()
+    if why:
+        return [], why
+    try:
+        local = ROSTER.read_text(encoding="utf-8")
+        latest = roster_on_github(repo, rel, "main")
+    except OSError as e:
+        return [], f"读不了本机的项目名册（{type(e).__name__}）"
+    except GhError as e:
+        return [], f"取不到 GitHub 上最新的项目名册（{str(e).split('：', 1)[-1]}），先不按名册合并"
+    if latest != local:
+        return [], "本机项目名册和 GitHub 上最新的不一致（有没提交、没推送或没拉齐的改动），先拉齐名册"
+    try:
+        return json.loads(local)["projects"], ""
+    except (ValueError, KeyError, TypeError):
+        return [], "项目名册不是合法的 JSON"
+
+
+EXEC_FIELDS = ("github", "category", "path", "main")   # 合并执行器从名册读的字段（覆盖判断、本机目录、目标分支）；执行器新读一个字段要加进来
+
+
+def _exec_view(projects):
+    """（按完整仓库名小写 → 执行配置, 重复登记的仓库）。按 github 认项目（#490 第 4 轮审查），id 可以随便改，不当身份用。"""
+    view, dup = {}, set()
+    for p in projects:
+        g = (p.get("github") or "").lower()
+        if g:
+            if g in view:
+                dup.add(g)
+            view[g] = {k: p.get(k) for k in EXEC_FIELDS}
+    return view, dup
+
+
+def roster_changes(rules, before, after):
+    """名册改动里要常浩确认的（#489 审查 P1-01，#490 第 3、4 轮）：覆盖范围有任何变化（新增、冻结转活跃、冻结、删除、改仓库），
+    或覆盖中项目的执行配置（EXEC_FIELDS：github、category、path、main）变了。项目按完整仓库名对照，不按可改的 id；
+    同一个仓库在名册里登记两次、或原来登记两次的少了一条（有歧义的短名会重新能解析，#493）也要确认。
+    排除名单里本来不覆盖的项目、只改说明的，照常。返回理由列表。"""
+    b_cov, a_cov = {r.lower() for r in covered_in(rules, before)}, {r.lower() for r in covered_in(rules, after)}
+    (b_view, b_dup), (a_view, a_dup) = _exec_view(before), _exec_view(after)
+    out = []
+    if a_cov - b_cov:
+        out.append(f"合并执行器会多覆盖 {'、'.join(sorted(a_cov - b_cov))}：新项目准入要常浩确认")
+    if b_cov - a_cov:
+        out.append(f"合并执行器会不再覆盖 {'、'.join(sorted(b_cov - a_cov))}：退出覆盖要常浩确认")
+    moved = sorted(g for g in b_cov & a_cov if b_view.get(g) != a_view.get(g))
+    if moved:
+        out.append(f"改了覆盖中项目 {'、'.join(moved)} 的执行配置（{'、'.join(EXEC_FIELDS)}）：要常浩确认")
+    dup = sorted(a_dup - b_dup)
+    if dup:
+        out.append(f"名册里 {'、'.join(dup)} 登记了不止一次：要常浩确认")
+    gone = sorted(b_dup - a_dup)
+    if gone:
+        out.append(f"名册里 {'、'.join(gone)} 不再重复登记（原来登记了不止一次）：要常浩确认")
+    return out
+
+
+def resolve_repo(projects, ref):
+    """（名册条目, 认不出的原因）：完整名精确对；短名只在名册里唯一时才认，同短名几个仓库一律不认（#490 审查 P2-01）。"""
+    want = (ref or "").lower()
+    hits = [p for p in projects if p.get("github") and
+            (p["github"].lower() == want if "/" in want else p["github"].split("/")[-1].lower() == want)]
+    if len(hits) > 1:
+        return None, f"名册里有 {len(hits)} 个仓库都叫 {want}（{'、'.join(p['github'] for p in hits)}），要写完整仓库名"
+    return (hits[0], "") if hits else (None, f"名册里没有 {ref}")
+
+
+def roster_gap(rules, projects, repo):
+    """按给定的名册判覆盖（#489）：活跃、登记了 GitHub、属于 act.owner 账号、不在 act.exclude 里的项目覆盖；覆盖就返回空串。
+    repo 写完整名就按完整名精确对；写短名只在名册里唯一时才认，同短名有几个仓库的一律不认（审查 P2-01）。"""
+    act = rules.get("act") or {}
+    owner = (act.get("owner") or "").lower()
+    want = (repo or "").lower()
+    name = want.split("/")[-1]
+    head = "这个仓库不在合并执行器覆盖范围里："
+    for skip, why in (act.get("exclude") or {}).items():
+        if skip.lower() == name:
+            return head + why
+    active = _active(projects)
+    hits = [f for f in active if (f.lower() == want if "/" in want else f.split("/")[-1].lower() == name)]
+    if len(hits) > 1:
+        return head + f"名册里有 {len(hits)} 个活跃项目都叫 {name}（{'、'.join(hits)}），要写完整仓库名"
+    if not hits:
+        return head + "项目名册（projects.json）里没有这个活跃项目"
+    if not owner or hits[0].split("/")[0].lower() != owner:
+        return head + f"不属于 {act.get('owner') or '（规则没写 act.owner）'} 账号"
+    return ""
+
+
+def covered_in(rules, projects):
+    return [r for r in _active(projects) if not roster_gap(rules, projects, r)]
+
+
+def coverage_gap(rules, repo, snap=None):
+    """合并执行器为什么不覆盖这个仓库（#489）；覆盖就返回空串。覆盖范围按规则定、不按名单，名册只认可信版本（trusted_roster）；
+    snap 给同一轮里事先取好的 trusted_roster() 结果，免得每个仓库都 fetch 一次。新项目进名册就覆盖，不用改规则、不用重签；
+    但让覆盖变大的名册改动本身不按策略合并（merge_act.roster_growth）。没有 CI 的仓库照样合不了。"""
+    projects, why = snap or trusted_roster()
+    return f"这个仓库不在合并执行器覆盖范围里：{why}" if why else roster_gap(rules, projects, repo)
+
+
+def covered_repos(rules):
+    """合并执行器现在覆盖的仓库（完整名），给状态和日报看；名册不可信时为空。"""
+    projects, why = trusted_roster()
+    return [] if why else covered_in(rules, projects)
+
+
 def new_row(f, rules, source, at):
     tier, sug, why = evaluate(f, rules)
     return {"evaluated_at": at, "source": source, "repo": f["repo"], "pr": str(f["pr"]), "title": f["title"],
@@ -396,6 +568,18 @@ def scan(verbose, act):
                     continue
             if settle(r, end):
                 settled.append(r)
+    live = set(active_repos())
+    for r in rows:                                     # 看到过开着、项目后来冻结或移出名册的 PR：只读补结局（#498 审查 P1-01），
+        if r["outcome"] or r["repo"] in live:          # 合的时候在覆盖里的照样要记绕过；读不到下一轮再试
+            continue
+        try:
+            end = gh_json(["pr", "view", r["pr"], "--repo", r["repo"], "--json", END_FIELDS], f"{r['repo']}#{r['pr']} 取结局")
+        except GhError as e:
+            if not re.search(r"HTTP 404", str(e)):       # 仓库删了（404）才不报；权限、网络等照样报出来（#498 第 3 轮审查）
+                errors.append(str(e))
+            continue
+        if settle(r, end):
+            settled.append(r)
     append_facts(facts)
     write_rows(rows)
     said = []

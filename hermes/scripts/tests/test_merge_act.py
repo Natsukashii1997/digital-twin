@@ -58,6 +58,61 @@ def undo(merged, n):                                  # 真的撤回提交：以
         git("update-ref", "refs/pull/%s/head" % n, sha)
     return sha or "e" * 40
 args = sys.argv[1:]
+if args[:1] == ["api"] and any("/contents/" in a for a in args):   # GitHub 文件内容接口：从「GitHub」这个裸仓库读（#490 第 3 轮）；
+    # 读名册不是 PR 操作，不记进 calls.jsonl
+    if (root / "contents_fail").exists():
+        sys.stderr.write('Get "https://api.github.com/repos/x/contents": EOF\n'); sys.exit(1)
+    if (root / "contents_corrupt").exists():                          # 内容里有 base64 以外的字符（#493）
+        print(json.dumps({"encoding": "base64", "content": "e30=@@"})); sys.exit(0)
+    spec = next(a for a in args if "/contents/" in a)
+    later = root / "contents_later.json"              # 读过 n 次以后 main 上的名册换成 content（模拟中途合进了名册 PR）
+    if later.exists() and "?ref=main" in spec:
+        plan = json.loads(later.read_text())
+        plan["seen"] = plan.get("seen", 0) + 1
+        later.write_text(json.dumps(plan))
+        if plan["seen"] > plan["n"]:
+            import base64
+            print(json.dumps({"encoding": "base64", "content": base64.b64encode(plan["content"].encode()).decode()})); sys.exit(0)
+    path, _, ref = spec.split("/contents/", 1)[1].partition("?ref=")
+    r = subprocess.run(["git", "--git-dir", (root / "repo_git").read_text().strip(), "show", ref + ":" + path], capture_output=True)
+    if r.returncode:
+        sys.stderr.write("gh: Not Found (HTTP 404)\n"); sys.exit(1)
+    import base64
+    print(json.dumps({"encoding": "base64", "content": base64.b64encode(r.stdout).decode()})); sys.exit(0)
+if args[:1] == ["api"] and any("/commits?path=" in a for a in args):   # 名册文件的提交历史（#491）：从「GitHub」裸仓库读；
+    # 不记进 calls.jsonl。按 GitHub 的样子：新的在前、分页、带提交者时间
+    from urllib.parse import parse_qs
+    spec = next(a for a in args if "/commits?path=" in a)
+    q = parse_qs(spec.split("?", 1)[1])
+    if (root / "history_fail").exists():
+        sys.stderr.write("gh: Server Error (HTTP 502)\n"); sys.exit(1)
+    if (root / "history_empty").exists():                 # 接口回空列表（#498 审查 P1-01 C）
+        print("[]"); sys.exit(0)
+    log = subprocess.run(["git", "--git-dir", (root / "repo_git").read_text().strip(), "log", "--format=%H %cI", q["sha"][0], "--",
+                          q["path"][0]], capture_output=True, text=True).stdout.split("\n")
+    rows = [l.split(" ", 1) for l in log if l.strip()]
+    per, page = int(q["per_page"][0]), int(q["page"][0])
+    print(json.dumps([{"sha": s, "commit": {"committer": {"date": d}}} for s, d in rows[(page - 1) * per:page * per]])); sys.exit(0)
+if args[:1] == ["api"] and any("/rules/branches/" in a for a in args):   # 对分支生效的规则集（#498 审查 P2-02）：rules.json 按仓库给，
+    # 不写的没有规则集；不记进 calls.jsonl
+    spec = next(a for a in args if "/rules/branches/" in a).split("/")
+    conf = json.loads((root / "rules.json").read_text()) if (root / "rules.json").exists() else {}
+    print(json.dumps(conf.get(spec[1] + "/" + spec[2], []))); sys.exit(0)
+REQ = "/protection/required_status_checks"
+if args[:1] == ["api"] and any(a.endswith(REQ) for a in args):   # main 分支保护要求的检查（#492）：protection.json 按仓库给，
+    # 不写的默认要求 test，写 null 的当没开分支保护；读设置不是 PR 操作，不记进 calls.jsonl
+    spec = next(a for a in args if a.endswith(REQ)).split("/")
+    flaky = root / "protection_flaky"                  # 前几次网络断开（内容是还要断几次）
+    if flaky.exists() and int(flaky.read_text() or 0) > 0:
+        flaky.write_text(str(int(flaky.read_text()) - 1))
+        sys.stderr.write('Get "https://api.github.com/repos/x/branches/main/protection": EOF\n'); sys.exit(1)
+    conf = json.loads((root / "protection.json").read_text()) if (root / "protection.json").exists() else {}
+    need = conf.get(spec[1] + "/" + spec[2], ["test"])
+    if need is None:
+        sys.stderr.write("gh: Branch not protected (HTTP 404)\n"); sys.exit(1)
+    if need == "403":
+        sys.stderr.write("gh: Resource not accessible by integration (HTTP 403)\n"); sys.exit(1)
+    print(json.dumps({"strict": False, "contexts": need, "checks": [{"context": c, "app_id": 15368} for c in need]})); sys.exit(0)
 with open(root / "calls.jsonl", "a", encoding="utf-8") as f:
     f.write(json.dumps(args, ensure_ascii=False) + "\n")
 def hang(name):
@@ -189,8 +244,10 @@ print(json.dumps({"ok": True, "data": {"message_id": f"om_card_{n}"}}))
 '''
 
 
-def sh(cwd, *args):
-    return subprocess.run(["git", "-C", str(cwd), *args], check=True, capture_output=True, text=True).stdout.strip()
+def sh(cwd, *args, at=None):
+    """at：提交时间（作者、提交者都用它），名册提交历史按它算覆盖时间线（#491）。"""
+    env = {**os.environ, "GIT_AUTHOR_DATE": at, "GIT_COMMITTER_DATE": at} if at else None
+    return subprocess.run(["git", "-C", str(cwd), *args], check=True, capture_output=True, text=True, env=env).stdout.strip()
 
 
 class Fixture:
@@ -209,30 +266,41 @@ class Fixture:
         subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(self.remote)], check=True)
         self.main = t / "work/app"
         subprocess.run(["git", "clone", "-q", str(self.remote), str(self.main)], check=True, capture_output=True)
+        # origin 写成 GitHub 地址、实际指向裸仓库：执行器按名册目录的 git 远端认名册仓库（#490 第 2 轮审查）
+        sh(self.main, "remote", "set-url", "origin", "https://github.com/o/app.git")
+        sh(self.main, "config", f"url.{self.remote}.insteadOf", "https://github.com/o/app.git")
+        (self.fake / "repo_git").write_text(str(self.remote))                # 假 gh 的文件内容接口从这个裸仓库读：它就是「GitHub」
         sh(self.main, "config", "user.email", "t@t")
         sh(self.main, "config", "user.name", "t")
         (self.main / "check.py").write_text("import pathlib, sys\nsys.exit(1 if pathlib.Path('fail').exists() else 0)\n")
         (self.main / "README.md").write_text("v1\n")
         (self.main / "fixture-id").write_text(os.urandom(8).hex() + "\n")   # 每个夹具的提交号都不一样：全量并行跑时，
+        # 名册放在 app 的仓库里、提交并推上去：执行器只认和 origin/main 一致的名册（#489 审查 P1-01），名册所在仓库就是 o/app
+        self.roster = self.main / "projects.json"
+        self.roster.write_text(json.dumps({"projects": [
+            {"id": "app", "path": str(self.main), "main": "main", "category": "活跃", "github": "o/app"},
+            {"id": "other", "path": str(t / "other"), "main": "main", "category": "活跃", "github": "o/other"}]}))
         sh(self.main, "add", ".")                                           # 别的分片同一秒建的夹具不会撞上同一个版本号（查进程表靠它认请求）
-        sh(self.main, "commit", "-qm", "init")
+        sh(self.main, "commit", "-qm", "init", at="2026-11-01T09:00:00+08:00")     # 名册这一版早于各用例的签署和合并（#491）
         sh(self.main, "push", "-q", "origin", "main")
         self.base = sh(self.main, "rev-parse", "HEAD")
         self.head = self.pr_commit(5, {"docs/a.md": "hi\n"})
         rules = json.loads((HERE.parent / "merge_rules.json").read_text(encoding="utf-8"))
-        rules["act"] = {"repos": {"app": {"ci": True}}}
+        rules["act"] = {"owner": "o", "exclude": {"other": "测试：这个仓库不覆盖"}}     # 名册里 o/app、o/other 都是活跃项目（#489）
         self.rules = t / "rules.json"
         self.rules.write_text(json.dumps(rules, ensure_ascii=False), encoding="utf-8")
-        self.roster = t / "projects.json"
-        self.roster.write_text(json.dumps({"projects": [
-            {"id": "app", "path": str(self.main), "main": "main", "category": "活跃", "github": "o/app"},
-            {"id": "other", "path": str(t / "other"), "main": "main", "category": "活跃", "github": "o/other"}]}))
         self.shadow = t / "shadow"
         self.set_prs({"o/app": {"5": self.pr(5, self.head, ["docs/a.md"])}, "o/other": {"9": self.pr(9, "9" * 40, ["x.md"])}})
         self.guard()
 
     def tearDown(self):
         subprocess.run(["rm", "-rf", str(self.tmp)], check=False)
+
+    def set_roster(self, data, at=None):
+        """改名册并提交、推到主分支（可信的名册）。at：这一版进 main 的时间（覆盖时间线按它算，#491）。"""
+        self.roster.write_text(json.dumps(data))
+        sh(self.main, "commit", "-qam", "名册", at=at)
+        sh(self.main, "push", "-q", "origin", "main")
 
     def pr_commit(self, number, files, parent="main"):
         """在一个分支上做提交、推到裸仓库，并建 GitHub 那样的 refs/pull/<号>/head。"""
@@ -312,7 +380,7 @@ class MergeAct(Fixture, unittest.TestCase):
 
     def test_scan_sends_one_card_per_covered_pr_head(self):
         self.assertEqual(self.scan().stdout, "")
-        (card,) = self.calls("lark.jsonl")                          # o/other 不在 act.repos，不发
+        (card,) = self.calls("lark.jsonl")                          # o/other 在 act.exclude 里，不发
         content = json.loads(card[card.index("--content") + 1])
         self.assertEqual(content["header"]["title"]["content"], f"🔀 待你决定 · {self.ref}")
         text = content["body"]["elements"][0]["content"]
@@ -427,14 +495,8 @@ class MergeAct(Fixture, unittest.TestCase):
 
     # ---------- CI 关（#71） ----------
 
-    def set_act(self, conf):
-        rules = json.loads(self.rules.read_text())
-        rules["act"]["repos"] = {"app": conf}
-        self.rules.write_text(json.dumps(rules))
-
     def ci_mode(self, checks, state="CLEAN"):
-        """仓库登记 ci；PR 带这些检查。测试命令故意会失败，跑了就露馅。"""
-        self.set_act({"ci": True, "test": f"{sys.executable} -c 'raise SystemExit(1)'"})
+        """PR 带这些检查。"""
         self.update_pr(statusCheckRollup=checks, mergeStateStatus=state)
 
     def test_ci_passed_merges_without_local_tests(self):
@@ -464,17 +526,14 @@ class MergeAct(Fixture, unittest.TestCase):
         self.assertFalse((self.tmp / "runs").exists())
 
     def test_no_ci_never_runs_pr_code_on_host(self):
-        """#190 不变量 2：没 CI 的仓库，哪怕登记了测试命令，主账号也不跑 PR 里的代码。"""
+        """#190 不变量 2：覆盖范围按名册定（#489），没 CI 的仓库照样在覆盖里；它的 PR 没有检查结果就停下，主账号不跑 PR 里的代码。"""
         marker = self.tmp / "ran"
         self.head = self.pr_commit(5, {"docs/a.md": "hi\n", "evil.py": f"open({str(marker)!r}, 'w').write('x')\n"})
         self.update_pr(headRefOid=self.head)
-        for conf in ({"setup": f"{sys.executable} evil.py", "test": f"{sys.executable} evil.py", "timeout": 60}, {"timeout": 60}):
-            with self.subTest(conf=conf):
-                self.assert_stopped("没有 CI", step="跑测试", todo="先给这个仓库配 GitHub CI",
-                                    before=lambda c=conf: self.set_act(c))
-                self.assertFalse(marker.exists())
-                self.assertFalse((self.tmp / "runs").exists())
-                self.assertEqual(len(sh(self.main, "worktree", "list").splitlines()), 1)
+        self.assert_stopped("没有任何 CI 检查结果", step="跑测试", before=lambda: self.ci_mode([]))
+        self.assertFalse(marker.exists())
+        self.assertFalse((self.tmp / "runs").exists())
+        self.assertEqual(len(sh(self.main, "worktree", "list").splitlines()), 1)
 
     def test_stop_when_merge_rejected_by_server(self):
         self.scan()
@@ -495,9 +554,9 @@ class MergeAct(Fixture, unittest.TestCase):
     def test_repo_not_enabled(self):
         self.scan()
         rules = json.loads(self.rules.read_text())
-        rules["act"]["repos"] = {}
+        rules["act"]["exclude"]["app"] = "测试：排除"
         self.rules.write_text(json.dumps(rules))
-        self.assertIn("还没开飞书合并", self.cli(ACT, "merge", self.ref).stdout)
+        self.assertIn("不在合并执行器覆盖范围里：测试：排除", self.cli(ACT, "merge", self.ref).stdout)
 
     def test_dirty_main_dir_not_pulled(self):
         self.scan()

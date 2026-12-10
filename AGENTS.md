@@ -8,21 +8,21 @@
 
 这里只管三样：
 
-1. **猛鬼兽（Hermes 机器人）的主动推送**：个人项目日报、AI 前沿群学习报告、AI HOT 热点榜、GitHub 周报卡片、未闭环账本的午间单和晚间单、每周一的追问基线和待决提案、skill 月度体检；常浩在飞书私聊问它的事照常答。
+1. **猛鬼兽（Hermes 机器人）的主动推送**：个人项目日报、AI 前沿群学习报告、AI HOT 热点榜、GitHub 周报卡片、未闭环账本的午间单和晚间单、每周一的追问基线、待决提案和自动化体检、skill 月度体检；常浩在飞书私聊问它的事照常答。
 2. **亚古兽的工作侧**：记忆日报、企微侧边栏汇报和多维表同步（装在 `~/.hermes/profiles/agumon/`）。
 3. **共享件**，PAIOS 也在用：
-   - 合并执行器 `hermes/scripts/merge_act.py`（装在 `~/.hermes/scripts/`）：PAIOS 合并 7 个仓库时调它的 `auto`、`revert`。
+   - 合并执行器 `hermes/scripts/merge_act.py`（装在 `~/.hermes/scripts/`）：PAIOS 合并时调它的 `auto`、`revert`；覆盖名册里常浩账号的全部活跃项目，只排除 `merge_rules.json` 的 `act.exclude`；名册只认 GitHub 上最新的已提交版本，覆盖有增减或改了执行配置的名册 PR 要常浩回「合并」（#489）。
    - 项目名册 `projects.json`：PAIOS 的工作台、核对脚本按它认项目、拦派单。
    - 飞书发信配置 `~/Library/Application Support/DigitalTwin/owner_chat_id`、`lark_cli`：PAIOS 的早报靠它发到私聊。
    - 每日巡检 `ops/health_check.py`、工程自检 `ops/self_check.py`。
 
-**不归这里**：派新任务、执行、任务账（归 PAIOS）；执行底座、门卫、工人账号、受信发布、秘书代批、托管、Multica 夜跑、总纲 v2.3 和八块协议设计（12-06 冻结，见 [归档/执行底座-2026-12-06.md](docs/归档/执行底座-2026-12-06.md)；冻结部分还有服务在跑，停用另列单子逐步问常浩）。
+**不归这里**：派新任务、执行、任务账（归 PAIOS）；执行底座、门卫、工人账号、受信发布、秘书代批、托管、Multica 夜跑、总纲 v2.3 和八块协议设计（12-06 冻结，见 [归档/执行底座-2026-12-06.md](docs/归档/执行底座-2026-12-06.md)；冻结部分在跑的服务 12-07 已停，账号和数据保留）。
 
 **12-06 方向下还没定、没做的**（定了做了再改这里）：现有的飞书派单（车间 `workshop`、日报「按推荐」派单、群学习报告派单）先照旧跑，去留另定；个人项目日报和 PAIOS 夜班早报两份照发，要合并得先出新样子走改动确认；飞书上留不留「拍板、问进度」的窄入口、未闭环账本怎么和 PAIOS 的任务视图接，都还没定。
 
 ## 进入顺序
 
-[PRD.md](PRD.md)（需求与决定；12-06 新定位写在开头，和正文冲突以开头为准）→ 本文件 → [CURRENT.md](CURRENT.md)（当前状态与唯一的下一步，新记录写在最上面）。
+[PRD.md](PRD.md)（需求与决定；12-06 新定位写在开头，和正文冲突以开头为准）→ 本文件 → [CURRENT.md](CURRENT.md)（当前状态与唯一的下一步，新记录写在最上面；只写结论、PR 号和接着做什么，过程和证据写进 PR 或证据目录；超过 200 行就把最旧的日期节搬进 `docs/history/`，带「主线：」清单的节不搬，账本要读；更早的记录在 [docs/history/](docs/history/)）。
 
 ## 去哪找
 
@@ -65,7 +65,7 @@
 | `relay` | ORCA ChatGPT 送审 | ChatGPT 网页，仅支持 ChatGPT 网页（送审就是要另一家独立审） | 网页桥 | 送审包 | 回执、DigitalTwin/relay/；返工时交给 ORCA 终端里的 Claude |
 | `issue-watch` | 跟进 GitHub Issue · 只分析（中台第一条自动规则，常浩 2026-11-27 定；没装，**2026-12-06 随执行底座冻结**） | Codex（gpt-6-luna），仅支持 Codex（issue 正文是别人能写的资料，靠 Codex read-only 沙箱挡写文件和联网） | 本机 CLI（中台派给 dt-worker 的 codex exec） | dt-sandbox 开着的 issue、dt-worker 的只读镜像 | 中台卡片（发常浩私聊）；不改文件、不回 issue |
 
-不调用 AI：合并官（merge_officer、merge_act、merge_policy、merge-buttons 插件）、未闭环账本、它的午晚单和追问登记（openloop、openloop_slip、openloop_job、openloop_ask、openloop_ask_job，全部是确定规则）、托管单（away_sheet：只排版和收发，每件事的文字由托管的那个 Claude 会话写，卡片页脚写明托管方；插件 away-sheet-mute 只按消息号丢消息）、Tidings 周报推送（只转发 github-tidings 的卡片）、AI HOT 热点榜推送（概括按句截取、话题标签按关键词，不经模型）、三个自检脚本、skill 月度体检推送、晨报取数（挂起）。冻结部分（执行底座、门卫、秘书、托管）里不调 AI 的组件见归档文档。
+不调用 AI：合并官（merge_officer、merge_act、merge_policy、merge-buttons 插件）、未闭环账本、它的午晚单和追问登记（openloop、openloop_slip、openloop_job、openloop_ask、openloop_ask_job，全部是确定规则）、托管单（away_sheet：只排版和收发，每件事的文字由托管的那个 Claude 会话写，卡片页脚写明托管方；插件 away-sheet-mute 只按消息号丢消息）、Tidings 周报推送（只转发 github-tidings 的卡片）、AI HOT 热点榜推送（概括按句截取、话题标签按关键词，不经模型）、三个自检脚本、skill 月度体检推送、自动化体检推送、晨报取数（挂起）。冻结部分（执行底座、门卫、秘书、托管）里不调 AI 的组件见归档文档。
 
 - **不可用就报错，不换家**：派单开跑前 run_worker 按配置查执行方（`claude auth status`、`codex login status`）；不能用就写 `refused: executor_unavailable` 回执、退出码 4，派单返回「没开跑」和原因，不改用另一家。额度用尽没法提前查，开跑时车间报错写进回执。AI 接入配置读不了时，没点名的派单直接拒绝开单，不猜默认值。
 - **已登记的例外**：Hermes 主模型（现为 Claude）失败或额度不够时自动回退到 deepseek-flash（PRD F10.2；常浩 2026-11-07 定保留）。回复里注明，每日巡检报前一天的回退次数，自检命令显示近 7 天的回退次数。
