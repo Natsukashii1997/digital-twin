@@ -6,6 +6,13 @@
 
 证据目录：`~/Library/Application Support/DigitalTwin/evidence/<批次目录>/`（备份含密钥，权限 700/600，不进仓库）。
 
+## 2026-12-10：自动化体检每周一 11:00 自动跑（#501，PR #502 `2fe4308`）
+
+- 新增 `hermes/scripts/automation_checkup.py`，装在 `~/.hermes/scripts/`，和 main 逐字节一致；Hermes 无模型定时任务 `e8e4ec5c8589`，每周一 11:00，发到和 skill 月度体检同一个飞书私聊，下次 2026-12-14。依据：agent-kit 批阅单第 11 项，常浩 2026-11-27 回「1～11 都按推荐」。
+- 真实验收：17:16 让网关到点自己派了一次（来源 builtin），`last_status ok`，launchd 状态、Hermes、crontab 都查到了，没有遗留进程；飞书私聊回读内容完整。失败退出码只在测试里验过，没有真的造一次失败去看通知。
+- 撤回：`hermes cron remove e8e4ec5c8589`，删 `~/.hermes/scripts/automation_checkup.py`，revert #502。任务表改前备份在证据目录 `2026-12-10-501-weekly-checkup/`。
+- 转出去的：底层体检两处读取失败没记成盲区（my-skills#208）；体检报出的双端功能进度卡连续失败（#503，没修）。
+
 ## 2026-12-07：冻结的执行底座已停用（常浩「按顺序停」，#487）
 
 - 按常浩批的顺序停：① 巡检去掉过滤代理、门卫规则、工人接单三项检查，账本没有要查的派单就不连中台（#487 已合并 `27cbf5c`，新的 `health_check.py`、`openloop.py` 12-07 已装，和 main 逐字节一致；12-08 09:45 的巡检日志里已没有这三项）；② 猛鬼兽的派单技能 autoloop 已卸、网关已重连，两张过期派单已收掉；③④ 9 个系统服务（gate.publisher、gate.intake、gate.readonly、gate.gatekeeper、gate.hub、worker-up、pf-dt-worker、probe.dt-gate、probe.dt-secretary）常浩亲手输密码后全部停下，plist 挪到 `/Library/Application Support/DigitalTwin/retired-2026-12-07/`；⑤ 过滤代理 egress 已停，plist 挪到证据目录 `retire-2026-12-07/launchagents/`。
