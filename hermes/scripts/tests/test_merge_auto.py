@@ -900,6 +900,70 @@ class Auto(Fixture, unittest.TestCase):
         self.assertIn("顺带只读核对：app#8", r.stdout)
         self.assertEqual(self.statuses()["m-20261106100000-a8"], "merged_unknown")
 
+    def test_slow_process_check_still_rotates(self):
+        """#509 第 3 轮审查 B：打头那条查进程就用完了时间（没读 GitHub）：下次照样换下一条打头。"""
+        self.sign()
+        self.unsettled_pr(7, "m-20261106090000-a7", "2026-11-06T09:00:00+08:00")
+        self.unsettled_pr(8, "m-20261106100000-a8", "2026-11-06T10:00:00+08:00", state="MERGED", mergeCommit={"oid": "c" * 40})
+        pgrep = self.fake / "slow-pgrep"
+        pgrep.write_text("#!/bin/sh\ncase \"$2\" in *pulls/7/*) sleep 5;; esac\nexit 1\n")
+        pgrep.chmod(0o755)
+        env = {"DT_SETTLE_OTHERS_BUDGET": "2", "DT_PGREP": str(pgrep)}
+        self.auto(env=env)
+        self.assertEqual(self.statuses()["m-20261106100000-a8"], "pending")
+        self.auto("app#5", env=env)
+        self.assertEqual(self.statuses()["m-20261106100000-a8"], "merged_unknown")
+
+    def test_new_records_wait_for_the_next_round(self):
+        """#509 第 4 轮审查 P2-01：每次都有新的结果不明进来，旧的也要在有限次数内轮到打头（一圈开始时定名单，新的等下一圈）。"""
+        self.sign()
+        self.unsettled_pr(8, "m-20261106080000-a8", "2026-11-06T08:00:00+08:00")       # 第一次轮到它时还开着
+        (self.fake / "view_hang_8").write_text("1.2")
+        budget = {"DT_SETTLE_OTHERS_BUDGET": "2"}
+        for n in range(10, 15):
+            self.unsettled_pr(n, f"m-2026110609{n}00-a{n}", f"2026-11-06T09:{n}:00+08:00",
+                              state="MERGED", mergeCommit={"oid": "c" * 40})
+            (self.fake / f"view_hang_{n}").write_text("1.5")
+            self.auto(env=budget)
+            if n == 10:
+                self.update_pr(8, state="MERGED", mergeCommit={"oid": "d" * 40})          # 之后才合上
+            if self.statuses()["m-20261106080000-a8"] == "merged_unknown":
+                break
+        self.assertEqual(self.statuses()["m-20261106080000-a8"], "merged_unknown", f"第 {n - 9} 次交出了还没轮到")
+
+    def test_tiny_budget_does_not_use_up_a_turn(self):
+        """#509 第 4 轮审查 P2-02：预算不够读一次（0、0.05 秒）就不核对，也不占一次打头的机会。"""
+        self.sign()
+        self.unsettled_pr(7, "m-20261106090000-a7", "2026-11-06T09:00:00+08:00")
+        self.unsettled_pr(8, "m-20261106100000-a8", "2026-11-06T10:00:00+08:00", state="MERGED", mergeCommit={"oid": "c" * 40})
+        (self.fake / "view_hang_7").write_text("3")
+        for b in ("2", "0.05", "2"):
+            self.auto(env={"DT_SETTLE_OTHERS_BUDGET": b})
+        self.assertEqual(self.statuses()["m-20261106100000-a8"], "merged_unknown")
+
+    def test_settle_drops_handoff_before_writing_result(self):
+        """#509 第 4 轮审查 P1-01：记「没合上」和作废交出登记是两个文件。作废登记那一步出错时，记录必须还是结果不明
+        （挡着合并），不能留下「账本说结清了、登记却还有效」：PR 以原版本重新打开后，巡视会对它再发一次合并请求。"""
+        import merge_act
+        self.sign()
+        self.unsettled_pr(7, "m-7", "2026-11-06T09:00:00+08:00", state="CLOSED")
+        self.dir.mkdir(exist_ok=True)
+        (self.dir / "handoffs.json").write_text(json.dumps({"handoffs": [
+            {"repo": "o/app", "pr": "7", "head": "7" * 40, "by": "会话", "at": "2026-11-06T09:00:00+08:00"}]}))
+        env = {k: v for k, v in self.env().items() if k.startswith(("DT_", "FAKE_"))}
+
+        def broken(*_):
+            raise OSError("写不进 handoffs.json")
+        with unittest.mock.patch.dict(os.environ, env), unittest.mock.patch.object(mo, "GH", env["DT_GH"]), \
+                unittest.mock.patch.object(MP, "drop_handoff", broken):
+            with self.assertRaises(OSError):
+                merge_act.reconcile_unsettled(remind=False, budget=5)
+        self.assertEqual(self.statuses()["m-7"], "pending")                        # 没记「没合上」：仍挡着合并
+        self.assertEqual([h["pr"] for h in self.handoffs()], ["7"])
+        self.update_pr(7, state="OPEN")                                            # 原版本重新打开
+        self.scan()
+        self.assertEqual([c for c in self.merges_called() if "pulls/7/merge" in " ".join(c)], [])
+
     def test_odd_merge_commit_is_not_settled(self):
         """#509 第 2 轮审查 P3-01：GitHub 回来的 mergeCommit 不是对象（空字符串、空列表、false、0）就不结算；null 照常。"""
         self.sign()

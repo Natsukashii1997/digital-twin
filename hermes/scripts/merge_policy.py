@@ -487,8 +487,8 @@ def note_once(key, day):
 
 
 def settle_cursor():
-    """会话交出时顺带核对别的 PR 的结果不明，上次核对到哪一条（记录号）。下次从它后面接着核对，到末尾再回开头，
-    排在前面、一直挂着又读得慢的记录不会让后面的永远轮不到（#509 审查 P2-02）。调用方持合并锁。"""
+    """会话交出时顺带核对别的 PR 的结果不明，轮流打头的进度：{"head": 上次打头的记录号, "upto": 这一圈到哪条为止}
+    （merge_act.reconcile_unsettled，#509 审查）。调用方持合并锁。"""
     return _handoff_doc().get("settle_cursor")
 
 
