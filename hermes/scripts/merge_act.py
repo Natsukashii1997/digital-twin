@@ -9,7 +9,7 @@
    每轮巡视再试（auto_scan）。例外不合，仍发卡片问常浩：L3（v4 起只剩凭据、密钥相关路径）、删改已定内容登记表原有的行、ask_labels、改动文件没看全、
    来自 fork 的 PR（merge_officer.exception_reasons；v3 按全局规则「先问清单」缩小，ADR-016 修订 2；v4 按路径的例外全部放开，修订 3）。
    合并官判「退回」的不拦，理由写进账本。每次合并在 merge_policy 的账本先记「要合」、再记结果；合并走 REST 合并接口，
-   只有接口回执说这次合上了才记成按策略合并（_merge_verdict，和托管合并同一套证据标准）；结果不明的不重发，巡视时只读核对。
+   只有接口回执说这次合上了才记成按策略合并（_merge_verdict，和托管合并同一套证据标准）；结果不明的不重发，巡视和每次交出时只读核对（#509）。
    合并请求由独立的看门进程起、自带硬期限（发起它的进程死了也到点收场）。结果不明、PR 还开着且版本没变的，没有
    「GitHub 那头不会再处理这次请求」的凭据，所以一直挂着不结算、不放开重新交出：PR 换了版本（旧请求绑的是旧版本）
    或关掉了，且本机没有这次请求的进程，才记没合上（reconcile_unsettled，#260-P1-01）。脚本不停任何进程（#260-P2-14）。
@@ -1084,7 +1084,7 @@ def _age(stamp):
 
 def reconcile_unsettled(repo=None, pr=None, remind=True):
     """上次结果不明的合并（只记了要合、或记了 unsure）：只读核对，从不重发，也不停任何进程（调用方持 MP.locked()）。
-    和策略现在开没开无关。repo、pr：只核对这一个 PR；remind=False 时不发每天一次的提醒（会话当场核对用）。
+    和策略现在开没开无关。合并官巡视和每次会话交出（cmd_auto，#509）都调它核对全部。repo、pr：只核对这一个 PR；remind=False 时不发每天一次的提醒（会话当场核对用）。
     核对只能看到 PR 现在的状态，证明不了是谁合的。同步合并接口也没有「这次请求在 GitHub 那头已经结束」的凭据可取：
     本机进程没了、过了多久，都不等于 GitHub 不会再处理它（#260-P1-01）。所以只在下面两种有远端依据的情况下结算：
       PR 已合并 → merged_unknown（已合并、来源不明）：不算按策略合并，不能用撤回口令；
@@ -1258,9 +1258,11 @@ def cmd_auto(ref, by):
         return 3
     with MP.locked():
         pending = MP.unsettled(repo, pr)
-        if pending:                                        # 上次结果不明：先当场只读核对（PR 换了版本就能结清），不用等巡视
-            for line in reconcile_unsettled(repo, pr, remind=False):
-                print(line)
+        # 先当场只读核对全部结果不明的记录，不只这一个 PR（#509）：合并官巡视停着时（定时任务暂停），交出是唯一还会结清它们的
+        # 地方；不结清的话，已经合并了的也一直挂着、天天占一个上限名额（merged_count）。规则同巡视：只读、不重发、不停进程。
+        for line in reconcile_unsettled(remind=False):
+            print(line)
+        if pending:                                        # 这个 PR 上次结果不明：核对出已合并（来源不明）就没有可合的
             now = {m["id"]: m["status"] for m in MP.merges()}
             if now.get(pending[-1]["id"]) == "merged_unknown":
                 return 1                                   # 核对出来已经合并了（来源不明）：没有可合的

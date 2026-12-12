@@ -799,7 +799,8 @@ class Auto(Fixture, unittest.TestCase):
         self.assertEqual(got["m-7"], "merged_unknown")
         self.assertEqual([m["id"] for m in self.mp(MP.unsettled)], [])
         self.assertEqual(self.state(), "MERGED")                                   # app#5 照常合并
-        self.assertEqual(self.mp(MP.merged_count, day), 1)                         # 只剩 app#5 这一个：PR 7 不再占名额
+        self.assertEqual(self.mp(MP.merged_count, day), 2)                         # 结清当天：app#5，加 PR 7 的「来源不明」（#260-P2-12）
+        self.assertEqual(self.mp(MP.merged_count, "2026-11-08"), 0)                # 第二天起 PR 7 不再占名额
         self.assertEqual(len(self.merges_called()), 1)                             # 只读核对，没对 PR 7 发请求
 
     def test_unsure_is_reconciled_even_when_policy_off(self):
