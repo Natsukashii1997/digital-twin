@@ -273,7 +273,10 @@ def append(rec):
             line = "\n" + line
         data = memoryview(line.encode("utf-8"))
         while data:
-            data = data[os.write(fd, data):]
+            n = os.write(fd, data)
+            if n <= 0:                                     # 一个字节都写不进去：报错，别占着合并锁空转（第 6 轮审查 P3-02）
+                raise OSError("合并账本写不进去")
+            data = data[n:]
         os.fsync(fd)
     finally:
         os.close(fd)
@@ -283,18 +286,20 @@ def lines(path=None):
     """账本原样的每一行（坏行跳过并计数）。返回 (记录列表, 坏行数)。path：读别处的账本（日报取数、测试）。"""
     out, bad = [], 0
     try:
-        text = (path or ledger_path()).read_text(encoding="utf-8")
+        raw = (path or ledger_path()).read_bytes()
     except FileNotFoundError:
         return out, bad
-    for line in text.split("\n"):                       # 只认 \n（#509 第 5 轮审查）：splitlines 会把 JSON 字符串里原样保留的
-        if not line.strip():                               # U+2028 等也当成换行，标题里带它的「要合」就被拆成两行坏行
+    # 先按字节 \n 切行、再逐行解码（#509 第 5、6 轮审查）：splitlines 会把 JSON 字符串里原样保留的 U+2028 等也当成换行，
+    # 标题里带它的「要合」就被拆成两行坏行；整本先解码的话，最后一行断在半个汉字上就整本读不出来。解不了码的行算坏行。
+    for chunk in raw.split(b"\n"):
+        if not chunk.strip():
             continue
         try:
-            r = json.loads(line)
+            r = json.loads(chunk.decode("utf-8"))
             if not isinstance(r, dict) or not r.get("event"):
                 raise ValueError
             out.append(r)
-        except ValueError:
+        except ValueError:                                 # UnicodeDecodeError 也是 ValueError
             bad += 1
     return out, bad
 

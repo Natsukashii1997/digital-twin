@@ -969,13 +969,33 @@ class Auto(Fixture, unittest.TestCase):
         请求在账本里「消失」，挡不住巡视重发、也不占名额。"""
         self.sign()
         self.dir.mkdir(exist_ok=True)
-        (self.dir / "auto-merges.jsonl").write_text('{"schema": "dt-merge-auto/1", "event": "not_mer', encoding="utf-8")
+        (self.dir / "auto-merges.jsonl").write_bytes('{"schema": "dt-merge-auto/1", "why": "只读'.encode() + "核".encode()[:2])  # 断在半个汉字
         self.gh_fails(merge={"n": 1, "msg": "x"})                                  # 合并请求结果不明
         self.assertIn("结果不明", self.auto().stdout)
         self.assertEqual([m["pr"] for m in self.mp(MP.unsettled)], ["5"])          # 「要合」读得出来：挡着、占名额
         self.assertEqual(self.mp(MP.lines)[1], 1)                                  # 只坏那半行
         self.scan()
         self.assertEqual(len(self.merges_called()), 1)                             # 巡视不重发
+
+    def test_undecodable_line_is_bad_not_rewritten(self):
+        """#509 第 6 轮审查 P2-01：解不了码的那一行算坏行（不拿替换符凑成一条「有效」记录），别的行照常读。"""
+        self.dir.mkdir(exist_ok=True)
+        good = json.dumps({"schema": "dt-merge-auto/1", "event": "intent", "id": "m-1", "repo": "o/app", "pr": "5",
+                           "head": "a" * 40, "at": "2026-11-07T09:00:00+08:00"}, ensure_ascii=False).encode()
+        broken = good.replace(b'"m-1"', b'"m-2"').replace(b'"o/app"', b'"o/\xe6\xa0pp"')       # 字符串里夹着坏字节
+        (self.dir / "auto-merges.jsonl").write_bytes(broken + b"\n" + good + b"\n")
+        recs, bad = self.mp(MP.lines)
+        self.assertEqual(([r["id"] for r in recs], bad), (["m-1"], 1))
+
+    def test_odd_cursor_and_head_values(self):
+        """#509 第 6 轮审查 P3-01、P3-03：游标里有编码不了的字符就当没有，交出照常；版本号末尾多个换行不算「换了版本」。"""
+        self.sign()
+        self.unsettled_pr(7, "m-7", "2026-11-06T09:00:00+08:00", headRefOid="7" * 40 + "\n")
+        self.dir.mkdir(exist_ok=True)
+        (self.dir / "handoffs.json").write_text(json.dumps({"handoffs": [], "settle_cursor": {"head": "m-7", "upto": "m-8\ud800"}}))
+        r = self.auto()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.statuses()["m-7"], "pending")                         # 版本读不全：不结算
 
     def test_line_separator_in_title_is_not_a_line_break(self):
         """#509 第 5 轮审查 P1-01：PR 标题里有 U+2028（JSON 里原样保留）：读账本只认 \\n，「要合」不会被拆成坏行。"""

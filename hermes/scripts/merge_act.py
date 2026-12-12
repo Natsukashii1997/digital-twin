@@ -1087,6 +1087,7 @@ def auto_try(repo, pr, by, rules, want=None, register=True):
 SETTLE_HOLD = 600      # 秒。结果不明的请求发出后过了这么久还没结清，开始每天提醒常浩；重新开撤回 PR 前的静默期也是它
 OTHERS_BUDGET = 30.0   # 秒，见 others_budget()
 MIN_TURN = 1.0         # 秒。顺带核对的预算不到这么多就不核对、也不轮换打头（#509 第 4 轮审查 P2-02）
+CURSOR_ID = re.compile(r"m-[0-9A-Za-z-]{1,64}\Z")   # 游标里的记录号只认这个样子（第 6 轮审查 P3-01：编码不了的字符写不回去）
 
 
 def others_budget():
@@ -1140,7 +1141,7 @@ def reconcile_unsettled(repo=None, pr=None, remind=True, skip=None, budget=None)
         todo = sorted(todo, key=lambda m: str(m["id"]))     # 记录号带着时间，按它排：游标那条结清了也找得到它原来的位置
         cur = MP.settle_cursor()
         cur = cur if isinstance(cur, dict) else {}
-        head, upto = (v if isinstance(v, str) and v.startswith("m-") else "" for v in (cur.get("head"), cur.get("upto")))
+        head, upto = (v if isinstance(v, str) and CURSOR_ID.match(v) else "" for v in (cur.get("head"), cur.get("upto")))
         if todo and upto > str(todo[-1]["id"]):           # 上界比现有的都大（坏了，第 5 轮审查 P2-01）：这一圈作废，重新开
             head, upto = "", ""
         rest = [m for m in todo if head < str(m["id"]) <= upto and not mine(m)]   # 这一圈还没打过头的
@@ -1188,7 +1189,7 @@ def reconcile_unsettled(repo=None, pr=None, remind=True, skip=None, budget=None)
             once("open", m, f"只读核对：{ref} 还开着、版本没变。那次合并请求 GitHub 到底处理没有，查不到凭据，所以一直按结果不明挂着，"
                             "不重发、不放开。要合：给这个 PR 推一个新提交（旧请求绑的是旧版本，合不了新版本），再由会话重新交出；"
                             "不要了就关掉 PR。")
-        elif not (state == "CLOSED" or (state == "OPEN" and SHA40.match(str(now_head or "")))):
+        elif not (state == "CLOSED" or (state == "OPEN" and isinstance(now_head, str) and SHA40.fullmatch(now_head))):
             continue                                       # 状态或版本没读全：没有依据，不结算，下一轮再核对
         else:
             # 先作废交出登记、再记「没合上」（第 4 轮审查 P1-01）：两个文件分开写，反过来的话中间出错会留下「账本说结清了、
