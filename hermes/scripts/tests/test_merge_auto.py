@@ -778,6 +778,30 @@ class Auto(Fixture, unittest.TestCase):
         self.scan()
         self.assertNotIn("bypass", self.events())                    # 也不重复记成「没经合并执行器」
 
+    def test_handoff_settles_other_unsettled_when_officer_not_running(self):
+        """#509：巡视停着（定时任务暂停）时，结果不明的记录只有交出同一个 PR 才会核对，别的 PR 已经合并了也一直挂着、
+        天天占一个上限名额（trainee-hub#90 从 12-02 挂到 12-12）。任何一次交出都要先只读核对全部结果不明的记录。"""
+        self.sign()
+        data = json.loads((self.fake / "prs.json").read_text())
+        data["o/app"]["7"] = self.pr(7, "7" * 40, ["docs/b.md"], state="MERGED", mergeCommit={"oid": "c" * 40})
+        self.set_prs(data)
+        self.dir.mkdir(exist_ok=True)
+        with unittest.mock.patch.dict(os.environ, {"DT_MERGE_DIR": str(self.dir), "DT_NOW": "2026-11-06T09:15:08+08:00"}):
+            MP.append({"event": "intent", "id": "m-7", "repo": "o/app", "pr": "7", "head": "7" * 40, "title": "PR 7"})
+            MP.append({"event": "started", "id": "m-7", "pid": 1, "limit": 60})     # 请求起了，发起它的进程随后没了
+        day = "2026-11-07"                                                         # 夹具交出用的日子（DT_NOW）
+        self.assertEqual(self.mp(MP.merged_count, day), 1)                         # 改之前：没结清，天天占一个名额
+        r = self.auto()                                                            # 交出的是别的 PR（app#5），不跑巡视
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("只读核对：app#7", r.stdout)
+        self.assertIn("来源不明", r.stdout)
+        got = {m["id"]: m["status"] for m in self.mp(MP.merges)}
+        self.assertEqual(got["m-7"], "merged_unknown")
+        self.assertEqual([m["id"] for m in self.mp(MP.unsettled)], [])
+        self.assertEqual(self.state(), "MERGED")                                   # app#5 照常合并
+        self.assertEqual(self.mp(MP.merged_count, day), 1)                         # 只剩 app#5 这一个：PR 7 不再占名额
+        self.assertEqual(len(self.merges_called()), 1)                             # 只读核对，没对 PR 7 发请求
+
     def test_unsure_is_reconciled_even_when_policy_off(self):
         """结果不明之后常浩关了自动合并：只读核对照做（不然这条一直挂着，日报天天报结果不明）；不合新的。"""
         self.sign()
