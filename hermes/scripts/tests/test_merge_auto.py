@@ -802,6 +802,42 @@ class Auto(Fixture, unittest.TestCase):
         self.assertEqual(self.mp(MP.merged_count, day), 2)                         # 结清当天：app#5，加 PR 7 的「来源不明」（#260-P2-12）
         self.assertEqual(self.mp(MP.merged_count, "2026-11-08"), 0)                # 第二天起 PR 7 不再占名额
         self.assertEqual(len(self.merges_called()), 1)                             # 只读核对，没对 PR 7 发请求
+        again = self.auto("app#7")                                                 # 之后再交出 PR 7：已结清为来源不明，没有可合的
+        self.assertEqual(again.returncode, 1, again.stdout + again.stderr)
+        self.assertIn("已合并、来源不明", again.stdout)
+        self.assertEqual([h["pr"] for h in self.handoffs()], [])                   # 不重新登记交出
+        self.assertEqual(len(self.merges_called()), 1)
+
+    def merged_unsettled_7(self):
+        """PR 7 已在 GitHub 上合并，账本里却只有它的「要合」「请求已起」（发起进程没拿到回执就没了）。"""
+        self.sign()
+        data = json.loads((self.fake / "prs.json").read_text())
+        data["o/app"]["7"] = self.pr(7, "7" * 40, ["docs/b.md"], state="MERGED", mergeCommit={"oid": "c" * 40})
+        self.set_prs(data)
+        self.dir.mkdir(exist_ok=True)
+        with unittest.mock.patch.dict(os.environ, {"DT_MERGE_DIR": str(self.dir), "DT_NOW": "2026-11-06T09:15:08+08:00"}):
+            MP.append({"event": "intent", "id": "m-7", "repo": "o/app", "pr": "7", "head": "7" * 40, "title": "PR 7"})
+            MP.append({"event": "started", "id": "m-7", "pid": 1, "limit": 60})
+
+    def test_handoff_checks_others_once_within_budget(self):
+        """#509 审查 P2-02：顺带核对别的 PR 时每条只读一次、不等不重试，超了预算就不核对；读不到的保持结果不明，
+        交出的这个 PR 照常处理。"""
+        self.merged_unsettled_7()
+        self.gh_fails(view={"n": 1, "msg": EOF_NET})                             # 第一次 pr view（读 PR 7）断网
+        r = self.auto(env={"DT_GH_RETRY_WAITS": "0"})                              # 正常读取会马上重试一次（重试就能读到）
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("app#7", r.stdout)
+        self.assertEqual({m["id"]: m["status"] for m in self.mp(MP.merges)}["m-7"], "pending")   # 只读一次：没读到，不结算
+        self.assertEqual(self.state(), "MERGED")                                   # app#5 照常合并
+        views7 = lambda: sum(1 for c in self.calls() if c[:3] == ["pr", "view", "7"])  # noqa: E731
+        before = views7()
+        r = self.auto("app#5", env={"DT_SETTLE_OTHERS_BUDGET": "0"})              # 预算为 0：完全不去读别的 PR
+        self.assertNotIn("app#7", r.stdout)
+        self.assertEqual(views7(), before)
+        self.assertEqual({m["id"]: m["status"] for m in self.mp(MP.merges)}["m-7"], "pending")
+        r = self.auto("app#5")                                                     # 默认预算：结清
+        self.assertIn("只读核对：app#7", r.stdout)
+        self.assertEqual({m["id"]: m["status"] for m in self.mp(MP.merges)}["m-7"], "merged_unknown")
 
     def test_unsure_is_reconciled_even_when_policy_off(self):
         """结果不明之后常浩关了自动合并：只读核对照做（不然这条一直挂着，日报天天报结果不明）；不合新的。"""

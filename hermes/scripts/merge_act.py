@@ -295,10 +295,11 @@ def _mark_owner(repo, pr, head, decision, f=None, rules=None):
 
 # ---------- 执行 ----------
 
-def gh_read(args, what, missing=None):
+def gh_read(args, what, missing=None, retry=True):
     """只读的 gh 调用：网络瞬断时按 DT_GH_RETRY_WAITS 等几秒再试（默认 3 秒、5 秒各一次），别的错误不重试；
-    最后还是失败就按原因类别变成 Stop。missing：GitHub 回 404 时改抛这个（不当成「找不到 PR」）。合并、留言这类写操作不走这里。"""
-    waits = [float(x) for x in os.environ.get("DT_GH_RETRY_WAITS", "3,5").split(",") if x.strip()]
+    最后还是失败就按原因类别变成 Stop。missing：GitHub 回 404 时改抛这个（不当成「找不到 PR」）。合并、留言这类写操作不走这里。
+    retry=False：只读一次，不等不重试（交出时顺带核对别的 PR 用，#509）。"""
+    waits = [float(x) for x in os.environ.get("DT_GH_RETRY_WAITS", "3,5").split(",") if x.strip()] if retry else []
     for tried, wait in enumerate([*waits, None]):
         try:
             return mo.gh_json(args, what)
@@ -1076,15 +1077,20 @@ def auto_try(repo, pr, by, rules, want=None, register=True):
 
 
 SETTLE_HOLD = 600      # 秒。结果不明的请求发出后过了这么久还没结清，开始每天提醒常浩；重新开撤回 PR 前的静默期也是它
+# 秒。会话交出时顺带核对别的 PR 的结果不明，总共最多花这么久（#509 审查 P2-02）：在合并锁里，又是 PAIOS 等着的调用（默认 300 秒），
+# 不能让几条读不到的旧记录拖住这次交出。超了的留到下一次交出或巡视再核对。
+OTHERS_BUDGET = float(os.environ.get("DT_SETTLE_OTHERS_BUDGET", "30"))
 
 
 def _age(stamp):
     return (dt.datetime.fromisoformat(mo.now()) - dt.datetime.fromisoformat(stamp)).total_seconds()
 
 
-def reconcile_unsettled(repo=None, pr=None, remind=True):
+def reconcile_unsettled(repo=None, pr=None, remind=True, skip=None, budget=None):
     """上次结果不明的合并（只记了要合、或记了 unsure）：只读核对，从不重发，也不停任何进程（调用方持 MP.locked()）。
-    和策略现在开没开无关。合并官巡视和每次会话交出（cmd_auto，#509）都调它核对全部。repo、pr：只核对这一个 PR；remind=False 时不发每天一次的提醒（会话当场核对用）。
+    和策略现在开没开无关。合并官巡视和每次会话交出（cmd_auto，#509）都调它核对全部。
+    skip：(仓库, 号)，这一个不核对（调用方刚单独核对过）；budget：秒，总共最多花这么久，并且每条只读一次、不重试
+    （交出时顺带核对别的 PR 用）；没核对到的保持原状，下次再核对。repo、pr：只核对这一个 PR；remind=False 时不发每天一次的提醒（会话当场核对用）。
     核对只能看到 PR 现在的状态，证明不了是谁合的。同步合并接口也没有「这次请求在 GitHub 那头已经结束」的凭据可取：
     本机进程没了、过了多久，都不等于 GitHub 不会再处理它（#260-P1-01）。所以只在下面两种有远端依据的情况下结算：
       PR 已合并 → merged_unknown（已合并、来源不明）：不算按策略合并，不能用撤回口令；
@@ -1101,14 +1107,21 @@ def reconcile_unsettled(repo=None, pr=None, remind=True):
         if remind and _age(m["at"]) >= SETTLE_HOLD and MP.note_once(f"{kind}:{m['id']}", day):
             said.append(text)
 
+    start = time.monotonic()
     for m in MP.unsettled(repo, pr):
+        if skip and (m["repo"], str(m["pr"])) == skip:
+            continue
+        if budget is not None and time.monotonic() - start >= budget:
+            break                                          # 这次的预算用完了：剩下的保持结果不明，下次再核对
         ref = f"{m['repo'].split('/')[-1]}#{m['pr']}@{str(m['head'])[:7]}"
         alive = live_requests(f"pulls/{m['pr']}/merge", f"repos/{m['repo']}/pulls/{m['pr']}/merge", f"sha={m['head']}")
         try:                                               # 先查进程、后读 PR：读到的状态一定不早于这次进程检查
             after = gh_read(["pr", "view", str(m["pr"]), "--repo", m["repo"], "--json", "state,mergeCommit,headRefOid"],
-                            "只读核对")
+                            "只读核对", retry=budget is None)
         except Stop:
             continue                                       # 这一轮读不到，下一轮再核对
+        if not isinstance(after, dict) or not isinstance(after.get("mergeCommit") or {}, dict):
+            continue                                       # 读回来的样子不对（#509 审查 P3-02）：没有依据，不结算，下一轮再核对
         state, now_head = after.get("state"), after.get("headRefOid")
         if state == "MERGED":
             MP.append({"event": "merged_unknown", "id": m["id"], "head_now": now_head,
@@ -1258,14 +1271,18 @@ def cmd_auto(ref, by):
         return 3
     with MP.locked():
         pending = MP.unsettled(repo, pr)
-        # 先当场只读核对全部结果不明的记录，不只这一个 PR（#509）：合并官巡视停着时（定时任务暂停），交出是唯一还会结清它们的
-        # 地方；不结清的话，已经合并了的也一直挂着、天天占一个上限名额（merged_count）。规则同巡视：只读、不重发、不停进程。
-        for line in reconcile_unsettled(remind=False):
+        # 先当场只读核对结果不明的记录（#509）：这个 PR 自己的照旧完整核对；再顺带核对别的 PR 的（限时、每条只读一次）。
+        # 合并官巡视停着时（定时任务暂停），交出是唯一还会结清它们的地方；不结清的话，已经合并了的也一直挂着、
+        # 天天占一个上限名额（merged_count）。规则同巡视：只读、不重发、不停进程。
+        if pending:
+            for line in reconcile_unsettled(repo, pr, remind=False):
+                print(line)
+        for line in reconcile_unsettled(remind=False, skip=(repo, pr), budget=OTHERS_BUDGET):
             print(line)
-        if pending:                                        # 这个 PR 上次结果不明：核对出已合并（来源不明）就没有可合的
-            now = {m["id"]: m["status"] for m in MP.merges()}
-            if now.get(pending[-1]["id"]) == "merged_unknown":
-                return 1                                   # 核对出来已经合并了（来源不明）：没有可合的
+        known = MP.find_merged(repo, pr, statuses=("merged_unknown",))
+        if known:                                          # 核对出来已经合并了（来源不明）：没有可合的，不登记交出（#509 审查 P2-01）
+            print(f"{name}#{pr} 没合并：账本里它已核对为「已合并、来源不明」（记录 {known['id']}），没有可合的。")
+            return 1                                       # 最后一行总是这个 PR 自己的结论（审查 P3-01）
         settled = [m for m in MP.merges() if (m["repo"], str(m["pr"])) == (repo, str(pr)) and m["status"] == "not_merged"]
         if not want and settled:
             # 这个 PR 有过「结果不明、后来结清为没合上」的按策略合并：从此交出它都要写明版本号（#260-P1-01，第 5、6 轮）。
