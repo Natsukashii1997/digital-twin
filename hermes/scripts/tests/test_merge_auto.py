@@ -964,6 +964,57 @@ class Auto(Fixture, unittest.TestCase):
         self.scan()
         self.assertEqual([c for c in self.merges_called() if "pulls/7/merge" in " ".join(c)], [])
 
+    def test_torn_tail_does_not_swallow_the_next_intent(self):
+        """#509 第 5 轮审查 P1-01：账本最后一行没写完（进程中途没了）时，下一条「要合」不能被拖成坏行：那样这次合并
+        请求在账本里「消失」，挡不住巡视重发、也不占名额。"""
+        self.sign()
+        self.dir.mkdir(exist_ok=True)
+        (self.dir / "auto-merges.jsonl").write_text('{"schema": "dt-merge-auto/1", "event": "not_mer', encoding="utf-8")
+        self.gh_fails(merge={"n": 1, "msg": "x"})                                  # 合并请求结果不明
+        self.assertIn("结果不明", self.auto().stdout)
+        self.assertEqual([m["pr"] for m in self.mp(MP.unsettled)], ["5"])          # 「要合」读得出来：挡着、占名额
+        self.assertEqual(self.mp(MP.lines)[1], 1)                                  # 只坏那半行
+        self.scan()
+        self.assertEqual(len(self.merges_called()), 1)                             # 巡视不重发
+
+    def test_line_separator_in_title_is_not_a_line_break(self):
+        """#509 第 5 轮审查 P1-01：PR 标题里有 U+2028（JSON 里原样保留）：读账本只认 \\n，「要合」不会被拆成坏行。"""
+        self.sign()
+        self.update_pr(title="标题\u2028第二行")
+        self.gh_fails(merge={"n": 1, "msg": "x"})
+        self.auto()
+        self.assertEqual(([m["pr"] for m in self.mp(MP.unsettled)], self.mp(MP.lines)[1]), (["5"], 0))
+        self.scan()
+        self.assertEqual(len(self.merges_called()), 1)
+
+    def test_broken_cursor_starts_a_new_round(self):
+        """#509 第 5 轮审查 P2-01：游标的上界坏了（比现有记录号都大）又一直有新记录进来时，这一圈作废、重新开，
+        旧记录照样轮到打头。"""
+        self.sign()
+        self.unsettled_pr(7, "m-20261106090000-a7", "2026-11-06T09:00:00+08:00", state="MERGED", mergeCommit={"oid": "c" * 40})
+        self.dir.mkdir(exist_ok=True)
+        (self.dir / "handoffs.json").write_text(json.dumps(
+            {"handoffs": [], "settle_cursor": {"head": "m-20261106095000-x", "upto": "z"}}))
+        for n in range(10, 13):                                                    # 每次都有一条新的、读得慢、结不了的
+            self.unsettled_pr(n, f"m-2026110610{n}00-a{n}", f"2026-11-06T10:{n}:00+08:00")
+            (self.fake / f"view_hang_{n}").write_text("2.5")
+            self.auto(env={"DT_SETTLE_OTHERS_BUDGET": "2"})
+            if self.statuses()["m-20261106090000-a7"] == "merged_unknown":
+                break
+        self.assertEqual(self.statuses()["m-20261106090000-a7"], "merged_unknown")
+        cur = json.loads((self.dir / "handoffs.json").read_text())["settle_cursor"]
+        self.assertNotEqual(cur["upto"], "z")                                      # 坏上界不再写回去
+
+    def test_auto_failure_names_the_pr(self):
+        """#509 第 5 轮审查 P3-01：交出失败的输出说清是哪个 PR（顺带核对了别的 PR 时，末尾不能只剩别的 PR 号）。"""
+        self.sign()
+        self.unsettled_pr(7, "m-7", "2026-11-06T09:00:00+08:00", state="MERGED", mergeCommit={"oid": "c" * 40})
+        self.gh_fails(view={"n": 4, "skip": 1, "msg": EOF_NET})                    # 读完 PR 7 之后，读 app#5 一直断网
+        r = self.auto()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("顺带只读核对：app#7", r.stdout)
+        self.assertTrue(r.stdout.rstrip().splitlines()[-1].startswith("app#5 没合并"), r.stdout)
+
     def test_odd_merge_commit_is_not_settled(self):
         """#509 第 2 轮审查 P3-01：GitHub 回来的 mergeCommit 不是对象（空字符串、空列表、false、0）就不结算；null 照常。"""
         self.sign()

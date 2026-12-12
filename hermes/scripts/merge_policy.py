@@ -261,14 +261,22 @@ def ledger_path():
 
 
 def append(rec):
-    """追加一行。O_APPEND 一次写完；调用方在合并锁里（bypass 记录除外，它只是旁注）。"""
+    """追加一行。O_APPEND 一次写完；调用方在合并锁里（bypass 记录除外，它只是旁注）。
+    上一行没写完（文件末尾不是换行，进程中途没了、磁盘满了）时先补一个换行再写（#509 第 5 轮审查 P1-01）：残缺的那行
+    只坏它自己，不会把这一行（比如合并请求之前的「要合」）也拖成坏行，让这次请求在账本里「消失」、挡不住重发。"""
     home().mkdir(parents=True, exist_ok=True, mode=0o700)
     line = json.dumps({"schema": "dt-merge-auto/1", "at": mo.now(), **rec}, ensure_ascii=False, sort_keys=True) + "\n"
-    fd = os.open(str(ledger_path()), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        f.write(line)
-        f.flush()
-        os.fsync(f.fileno())
+    fd = os.open(str(ledger_path()), os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o600)
+    try:
+        size = os.fstat(fd).st_size
+        if size and os.pread(fd, 1, size - 1) != b"\n":
+            line = "\n" + line
+        data = memoryview(line.encode("utf-8"))
+        while data:
+            data = data[os.write(fd, data):]
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
 def lines(path=None):
@@ -278,7 +286,9 @@ def lines(path=None):
         text = (path or ledger_path()).read_text(encoding="utf-8")
     except FileNotFoundError:
         return out, bad
-    for line in text.splitlines():
+    for line in text.split("\n"):                       # 只认 \n（#509 第 5 轮审查）：splitlines 会把 JSON 字符串里原样保留的
+        if not line.strip():                               # U+2028 等也当成换行，标题里带它的「要合」就被拆成两行坏行
+            continue
         try:
             r = json.loads(line)
             if not isinstance(r, dict) or not r.get("event"):

@@ -1140,7 +1140,9 @@ def reconcile_unsettled(repo=None, pr=None, remind=True, skip=None, budget=None)
         todo = sorted(todo, key=lambda m: str(m["id"]))     # 记录号带着时间，按它排：游标那条结清了也找得到它原来的位置
         cur = MP.settle_cursor()
         cur = cur if isinstance(cur, dict) else {}
-        head, upto = str(cur.get("head") or ""), str(cur.get("upto") or "")
+        head, upto = (v if isinstance(v, str) and v.startswith("m-") else "" for v in (cur.get("head"), cur.get("upto")))
+        if todo and upto > str(todo[-1]["id"]):           # 上界比现有的都大（坏了，第 5 轮审查 P2-01）：这一圈作废，重新开
+            head, upto = "", ""
         rest = [m for m in todo if head < str(m["id"]) <= upto and not mine(m)]   # 这一圈还没打过头的
         if not rest and todo:                              # 这一圈轮完了：按现在的全部记录开新的一圈
             upto = str(todo[-1]["id"])
@@ -1718,12 +1720,13 @@ def main(argv=None):
     except Stop as e:
         if a.cmd in ("auto", "revert"):                  # 这两个不是从卡片来的，不套「再点一次」的说法
             todo = e.todo.replace("{again}", "再跑一次同一条命令")      # 怎么办也要说（原来这两条命令只说了卡在哪、为什么）
-            print(f"{'没合并' if a.cmd == 'auto' else '没撤回'}：在『{e.step}』这一步{e.why}。{e.state}。" + (f"{todo}。" if todo else ""))
+            print((f"{a.ref.strip()} 没合并" if a.cmd == "auto" else "没撤回")      # 交出：说清是哪个 PR（第 5 轮审查 P3-01）
+                  + f"：在『{e.step}』这一步{e.why}。{e.state}。" + (f"{todo}。" if todo else ""))
             return 1
         print(fail_text(a.cmd, e))
         return 1
     except MP.Rejected as e:
-        print(f"没办成：{e}")
+        print((f"{a.ref.strip()} " if a.cmd == "auto" else "") + f"没办成：{e}")
         return 1
     except (mo.GhError, OSError, ValueError, KeyError, subprocess.SubprocessError) as e:
         stop = Stop(f"本机出错（{type(e).__name__}：{clip(e)}）", "在电脑上交给 Claude 会话看")
