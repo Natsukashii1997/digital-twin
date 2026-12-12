@@ -9,7 +9,7 @@
    每轮巡视再试（auto_scan）。例外不合，仍发卡片问常浩：L3（v4 起只剩凭据、密钥相关路径）、删改已定内容登记表原有的行、ask_labels、改动文件没看全、
    来自 fork 的 PR（merge_officer.exception_reasons；v3 按全局规则「先问清单」缩小，ADR-016 修订 2；v4 按路径的例外全部放开，修订 3）。
    合并官判「退回」的不拦，理由写进账本。每次合并在 merge_policy 的账本先记「要合」、再记结果；合并走 REST 合并接口，
-   只有接口回执说这次合上了才记成按策略合并（_merge_verdict，和托管合并同一套证据标准）；结果不明的不重发，巡视时只读核对。
+   只有接口回执说这次合上了才记成按策略合并（_merge_verdict，和托管合并同一套证据标准）；结果不明的不重发，巡视和每次交出时只读核对（#509）。
    合并请求由独立的看门进程起、自带硬期限（发起它的进程死了也到点收场）。结果不明、PR 还开着且版本没变的，没有
    「GitHub 那头不会再处理这次请求」的凭据，所以一直挂着不结算、不放开重新交出：PR 换了版本（旧请求绑的是旧版本）
    或关掉了，且本机没有这次请求的进程，才记没合上（reconcile_unsettled，#260-P1-01）。脚本不停任何进程（#260-P2-14）。
@@ -63,6 +63,7 @@ import fcntl
 import hashlib
 import io
 import json
+import math
 import os
 import re
 import shutil
@@ -295,13 +296,14 @@ def _mark_owner(repo, pr, head, decision, f=None, rules=None):
 
 # ---------- 执行 ----------
 
-def gh_read(args, what, missing=None):
+def gh_read(args, what, missing=None, retry=True, timeout=None):
     """只读的 gh 调用：网络瞬断时按 DT_GH_RETRY_WAITS 等几秒再试（默认 3 秒、5 秒各一次），别的错误不重试；
-    最后还是失败就按原因类别变成 Stop。missing：GitHub 回 404 时改抛这个（不当成「找不到 PR」）。合并、留言这类写操作不走这里。"""
-    waits = [float(x) for x in os.environ.get("DT_GH_RETRY_WAITS", "3,5").split(",") if x.strip()]
+    最后还是失败就按原因类别变成 Stop。missing：GitHub 回 404 时改抛这个（不当成「找不到 PR」）。合并、留言这类写操作不走这里。
+    retry=False：只读一次，不等不重试；timeout：这一次最多等几秒（交出时顺带核对别的 PR 用，#509）。"""
+    waits = [float(x) for x in os.environ.get("DT_GH_RETRY_WAITS", "3,5").split(",") if x.strip()] if retry else []
     for tried, wait in enumerate([*waits, None]):
         try:
-            return mo.gh_json(args, what)
+            return mo.gh_json(args, what) if timeout is None else mo.gh_json(args, what, timeout=timeout)
         except mo.GhError as e:
             text = str(e).split("：", 1)[-1]              # 去掉 gh_json 加的「做什么：」前缀，只留原文
             if missing is not None and re.search(r"HTTP 404", text):
@@ -554,21 +556,28 @@ def _gh_finish(proc):
     return res
 
 
-def live_requests(grep, *needles):
+def live_requests(grep, *needles, deadline=None):
     """本机进程表里还活着、完整命令行同时含 needles 的进程号（看门进程和它起的 gh 的命令行里都带着请求的地址和参数）。
     grep：不含正则特殊字符的片段，交给 pgrep -f 粗筛；筛出来的逐个用 ps 读完整命令行再核对（一次只读一个进程，
-    命令行里有换行也不会认错行）。只用来看，不停任何进程（#260-P2-14）。
+    命令行里有换行也不会认错行）。只用来看，不停任何进程（#260-P2-14）。deadline：time.monotonic() 的截止时间，
+    每一步最多等到它（#509），到了还没查完按「查不了」返回 None。
     查不了返回 None，调用方按「证明不了请求的进程已经不在」处理，不能当成没有：pgrep 跑不了；或者 pgrep 筛出了一个
     进程、ps 却读不出它的命令行，而它又不是「确实已经没了」（#260-P1-01：ps 失败不等于没有这个进程）。"""
+    def wait():
+        left = 30 if deadline is None else min(30, deadline - time.monotonic())
+        if left <= 0:
+            raise subprocess.TimeoutExpired(PGREP, 0)
+        return left
+
     try:
-        r = subprocess.run([PGREP, "-f", grep], capture_output=True, text=True, timeout=30)
+        r = subprocess.run([PGREP, "-f", grep], capture_output=True, text=True, timeout=wait())
         if r.returncode not in (0, 1):                # 1 是一个都没筛到
             return None
         out = []
         for pid in map(int, r.stdout.split()):
             if pid == os.getpid():
                 continue
-            c = subprocess.run([PS, "-ww", "-o", "command=", "-p", str(pid)], capture_output=True, text=True, timeout=30)
+            c = subprocess.run([PS, "-ww", "-o", "command=", "-p", str(pid)], capture_output=True, text=True, timeout=wait())
             if c.returncode != 0 or not c.stdout.strip():
                 try:
                     os.kill(pid, 0)                   # 信号 0 只探测，不影响进程
@@ -860,6 +869,9 @@ def cmd_merge(ref):
     if gap:
         raise Stop(gap, "在电脑上交给 Claude 会话处理")
     path, main = project_of(card["repo"])
+    broken = MP.ledger_problem()
+    if broken:                                              # 账本不完整：可能漏了这个 PR 结果不明的合并（#509 第 7 轮审查）
+        raise Stop(f"合并账本不完整（{broken}），可能漏了上一次结果不明的合并", "在电脑上交给 Claude 会话核对账本")
     if MP.unsettled(card["repo"], card["pr"]):
         raise Stop("这个 PR 上一次按策略合并结果不明，还没核对清楚",
                    "先到 GitHub 上看它合上没有：已经合上就不用再点；还开着的话，请开 PR 的会话推一个新提交，等新卡片再决定")
@@ -968,6 +980,10 @@ def auto_try(repo, pr, by, rules, want=None, register=True):
     gap = mo.coverage_gap(rules, repo)
     if gap:
         return _res("uncovered", f"{ref} 没合并：{gap}。仍等常浩说合并。")
+    broken = MP.ledger_problem()
+    if broken:                                              # 账本不完整：可能漏了结果不明的合并，不发新的请求（#509 第 7 轮审查）
+        return _res("frozen", f"{ref} 没合并：合并账本不完整（{broken}），可能漏了上一次结果不明的合并，先不发新的合并请求。"
+                              "只读核对照做；请在电脑上交给 Claude 会话核对账本（merge_policy.py status）。")
     if MP.unsettled(repo, pr):
         return _res("frozen", f"{ref} 没合并：上一次按策略合并结果不明，还没核对清楚。合并官巡视时只读核对，不会重发，这期间不要另外合并。"
                               "PR 一直开着、版本没变的不会自己放开：要合就给它推一个新提交，再重新交出。")
@@ -1076,15 +1092,36 @@ def auto_try(repo, pr, by, rules, want=None, register=True):
 
 
 SETTLE_HOLD = 600      # 秒。结果不明的请求发出后过了这么久还没结清，开始每天提醒常浩；重新开撤回 PR 前的静默期也是它
+OTHERS_BUDGET = 30.0   # 秒，见 others_budget()
+MIN_TURN = 1.0         # 秒。顺带核对的预算不到这么多就不核对、也不轮换打头（#509 第 4 轮审查 P2-02）
+CURSOR_ID = MP.CURSOR_ID
+
+
+def others_budget():
+    """会话交出时顺带核对别的 PR 的结果不明，总共最多花几秒（#509 审查 P2-02）：在合并锁里，又是 PAIOS 等着的调用（默认 300 秒），
+    不能让几条读不到的旧记录拖住这次交出。超了的留到下一次交出或巡视再核对。DT_SETTLE_OTHERS_BUDGET 可改；写的不是
+    有限的非负数就按默认（用到时才读：写错了也不影响巡视和这个 PR 自己的核对，审查 P3-02）。"""
+    try:
+        v = float(os.environ.get("DT_SETTLE_OTHERS_BUDGET", OTHERS_BUDGET))
+    except ValueError:
+        return OTHERS_BUDGET
+    return v if math.isfinite(v) and v >= 0 else OTHERS_BUDGET
 
 
 def _age(stamp):
     return (dt.datetime.fromisoformat(mo.now()) - dt.datetime.fromisoformat(stamp)).total_seconds()
 
 
-def reconcile_unsettled(repo=None, pr=None, remind=True):
+def reconcile_unsettled(repo=None, pr=None, remind=True, skip=None, budget=None):
     """上次结果不明的合并（只记了要合、或记了 unsure）：只读核对，从不重发，也不停任何进程（调用方持 MP.locked()）。
-    和策略现在开没开无关。repo、pr：只核对这一个 PR；remind=False 时不发每天一次的提醒（会话当场核对用）。
+    和策略现在开没开无关。合并官巡视和每次会话交出（cmd_auto，#509）都调它核对全部。
+    skip：(仓库, 号)，这一个不核对（调用方刚单独核对过）。budget：秒（交出时顺带核对别的 PR 用）：查进程、读 GitHub 每一步
+    都只等到截止时间，每条只读一次、不重试，不发每天的提醒；不到 MIN_TURN 就什么都不做。轮流打头、一圈一圈地轮
+    （MP.settle_cursor 记 {这次打头的, 这一圈到哪条为止}，记录号按时间排）：一圈开始时定下名单（当时全部结果不明的记录），
+    名单里每条按顺序各打头一次、拿满整个预算，之后进来的新记录等下一圈（#509 第 3、4 轮审查 P2-01）；打头的在查进程之前
+    就记下；时间剩下的再接着核对后面的；没核对到的保持原状，下次再核对；结论只说一句短话（不带操作指示，审查 P3-02）。
+    巡视不传 budget：照旧从头核对全部、照常重试、不碰游标。
+    结清时先作废交出登记、再记结果（第 4 轮审查 P1-01）：中间出错的话记录还是结果不明，不会留下「已结清、登记却还有效」。repo、pr：只核对这一个 PR；remind=False 时不发每天一次的提醒（会话当场核对用）。
     核对只能看到 PR 现在的状态，证明不了是谁合的。同步合并接口也没有「这次请求在 GitHub 那头已经结束」的凭据可取：
     本机进程没了、过了多久，都不等于 GitHub 不会再处理它（#260-P1-01）。所以只在下面两种有远端依据的情况下结算：
       PR 已合并 → merged_unknown（已合并、来源不明）：不算按策略合并，不能用撤回口令；
@@ -1098,23 +1135,56 @@ def reconcile_unsettled(repo=None, pr=None, remind=True):
     said, day = [], mo.now()[:10]
 
     def once(kind, m, text):
-        if remind and _age(m["at"]) >= SETTLE_HOLD and MP.note_once(f"{kind}:{m['id']}", day):
+        if remind and budget is None and _age(m["at"]) >= SETTLE_HOLD and MP.note_once(f"{kind}:{m['id']}", day):
             said.append(text)
 
-    for m in MP.unsettled(repo, pr):
+    todo = MP.unsettled(repo, pr)
+    deadline = None
+    if budget is not None:
+        if budget < MIN_TURN:
+            return said                                    # 时间不够读一次：不核对，也不占一次打头的机会
+        deadline = time.monotonic() + budget
+        mine = lambda m: bool(skip) and (m["repo"], str(m["pr"])) == skip   # noqa: E731
+        todo = sorted(todo, key=lambda m: str(m["id"]))     # 记录号带着时间，按它排：游标那条结清了也找得到它原来的位置
+        cur = MP.settle_cursor()
+        cur = cur if isinstance(cur, dict) else {}
+        head, upto = (v if isinstance(v, str) and CURSOR_ID.match(v) else "" for v in (cur.get("head"), cur.get("upto")))
+        if todo and upto > str(todo[-1]["id"]):           # 上界比现有的都大（坏了，第 5 轮审查 P2-01）：这一圈作废，重新开
+            head, upto = "", ""
+        rest = [m for m in todo if head < str(m["id"]) <= upto and not mine(m)]   # 这一圈还没打过头的
+        if not rest and todo:                              # 这一圈轮完了：按现在的全部记录开新的一圈
+            upto = str(todo[-1]["id"])
+            rest = [m for m in todo if not mine(m)]
+        todo = [m for m in todo if not mine(m)]
+        if rest:
+            i = todo.index(rest[0])
+            todo = todo[i:] + todo[:i]                     # 打头的先核对，剩下的时间再接着核对后面的
+            MP.set_settle_cursor({"head": rest[0]["id"], "upto": upto})   # 先记下这次谁打头：查进程用完了时间也算轮过
+    left = lambda: None if deadline is None else deadline - time.monotonic()  # noqa: E731
+    for m in todo:
+        if deadline is not None and left() <= 0:
+            break                                          # 这次的时间用完了：剩下的保持结果不明，下次再核对
         ref = f"{m['repo'].split('/')[-1]}#{m['pr']}@{str(m['head'])[:7]}"
-        alive = live_requests(f"pulls/{m['pr']}/merge", f"repos/{m['repo']}/pulls/{m['pr']}/merge", f"sha={m['head']}")
+        alive = live_requests(f"pulls/{m['pr']}/merge", f"repos/{m['repo']}/pulls/{m['pr']}/merge", f"sha={m['head']}",
+                              deadline=deadline)
+        if deadline is not None and left() < 0.1:
+            break                                          # 查进程就用完了时间：这条这次不读 GitHub
         try:                                               # 先查进程、后读 PR：读到的状态一定不早于这次进程检查
             after = gh_read(["pr", "view", str(m["pr"]), "--repo", m["repo"], "--json", "state,mergeCommit,headRefOid"],
-                            "只读核对")
+                            "只读核对", retry=deadline is None,
+                            timeout=None if deadline is None else min(mo.TIMEOUT, left()))
         except Stop:
             continue                                       # 这一轮读不到，下一轮再核对
+        commit = after.get("mergeCommit") if isinstance(after, dict) else None
+        if not isinstance(after, dict) or not (commit is None or isinstance(commit, dict)):
+            continue                                       # 读回来的样子不对（#509 审查 P3）：没有依据，不结算，下一轮再核对
         state, now_head = after.get("state"), after.get("headRefOid")
         if state == "MERGED":
+            MP.drop_handoff(m["repo"], m["pr"])            # 先作废交出登记、再记结果（第 4 轮审查 P1-01）
             MP.append({"event": "merged_unknown", "id": m["id"], "head_now": now_head,
                        "merge_commit": (after.get("mergeCommit") or {}).get("oid")})
-            MP.drop_handoff(m["repo"], m["pr"])
-            said.append(f"只读核对：{ref} 现在已合并，但证明不了是这次按策略合的（合并请求发出后没拿到确定结果，别处也可能合了它）。"
+            said.append(f"顺带只读核对：{ref} 已合并，记成「已合并、来源不明」（记录 {m['id']}）。" if deadline is not None else
+                        f"只读核对：{ref} 现在已合并，但证明不了是这次按策略合的（合并请求发出后没拿到确定结果，别处也可能合了它）。"
                         "记成「已合并、来源不明」：不算按策略合并，不能用撤回口令，要撤回在电脑上处理。")
         elif alive is None:
             once("ps", m, f"只读核对：{ref} 没合并，但本机进程表查不了，证明不了那次合并请求的进程已经不在。先一直按结果不明挂着，"
@@ -1126,12 +1196,20 @@ def reconcile_unsettled(repo=None, pr=None, remind=True):
             once("open", m, f"只读核对：{ref} 还开着、版本没变。那次合并请求 GitHub 到底处理没有，查不到凭据，所以一直按结果不明挂着，"
                             "不重发、不放开。要合：给这个 PR 推一个新提交（旧请求绑的是旧版本，合不了新版本），再由会话重新交出；"
                             "不要了就关掉 PR。")
-        elif not (state == "CLOSED" or (state == "OPEN" and SHA40.match(str(now_head or "")))):
+        elif not (state == "CLOSED" or (state == "OPEN" and isinstance(now_head, str) and SHA40.fullmatch(now_head))):
             continue                                       # 状态或版本没读全：没有依据，不结算，下一轮再核对
+        elif any((h["repo"], str(h["pr"])) == (m["repo"], str(m["pr"])) and h["head"] != m["head"] for h in MP.handoffs()):
+            continue                                       # 交出登记的版本和账本里这次请求的版本对不上（第 8 轮审查 P1-02）：
+            #                                                结果不明期间这个 PR 不会再登记新版本，对不上说明有一边坏了，不结算
         else:
+            # 先作废交出登记、再记「没合上」（第 4 轮审查 P1-01）：两个文件分开写，反过来的话中间出错会留下「账本说结清了、
+            # 交出登记却还有效」，PR 以原版本重新打开时巡视会对它再发一次合并请求。现在中间出错，记录仍是结果不明，挡着合并。
+            MP.drop_handoff(m["repo"], m["pr"])
             MP.append({"event": "not_merged", "id": m["id"], "state_now": state, "head_now": now_head,
                        "why": f"只读核对：PR 现在是 {state}，版本 {str(now_head)[:7]}（那次请求绑的是 {str(m['head'])[:7]}）；本机已没有这次合并请求的进程"})
-            MP.drop_handoff(m["repo"], m["pr"])
+            if deadline is not None:
+                said.append(f"顺带只读核对：{ref} 没合上（PR 现在是 {state}），记成没合上（记录 {m['id']}）。")
+                continue
             said.append(f"只读核对：{ref} 没合上（PR 现在是 {state}，版本 {str(now_head)[:7]}）。不会自动重试：还要合的话，请开 PR 的会话看过现在的版本后，写明版本号重新交出（merge_act.py auto 仓库#号@版本前缀）。")
     return said
 
@@ -1192,6 +1270,10 @@ def auto_scan(rules, open_now, settled):
     snap = mo.trusted_roster()                             # 这一轮只取一次名册
     covered = lambda repo: not mo.coverage_gap(rules, repo, snap)  # noqa: E731
     said = reconcile_unsettled()                           # 1. 上次结果不明的：只读核对，不重发
+    broken = MP.ledger_problem()                           # 账本不完整时 auto_try 一律不发请求：这里每天说一次为什么（第 8 轮审查 P2-02）
+    if broken and MP.note_once("ledger", day):
+        said.append(f"合并账本不完整（{broken}），按策略合并和卡片合并都暂停发新的合并请求，只读核对照做。"
+                    "请在电脑上交给 Claude 会话核对账本（merge_policy.py status）。")
     since = MP.active(rules)[2]["signed_at"]               # 只算这次签了以后合的：签之前（或关着的时候）合的本来就不归策略管
     record_bypasses(rules, settled, since)                 # 2. 已合并却没经合并执行器的：留一条记录
     now_open = {(f["repo"], str(f["pr"])): f for f in open_now}
@@ -1258,12 +1340,18 @@ def cmd_auto(ref, by):
         return 3
     with MP.locked():
         pending = MP.unsettled(repo, pr)
-        if pending:                                        # 上次结果不明：先当场只读核对（PR 换了版本就能结清），不用等巡视
+        # 先当场只读核对结果不明的记录（#509）：这个 PR 自己的照旧完整核对；再顺带核对别的 PR 的（限时、每条只读一次）。
+        # 合并官巡视停着时（定时任务暂停），交出是唯一还会结清它们的地方；不结清的话，已经合并了的也一直挂着、
+        # 天天占一个上限名额（merged_count）。规则同巡视：只读、不重发、不停进程。
+        if pending:
             for line in reconcile_unsettled(repo, pr, remind=False):
                 print(line)
-            now = {m["id"]: m["status"] for m in MP.merges()}
-            if now.get(pending[-1]["id"]) == "merged_unknown":
-                return 1                                   # 核对出来已经合并了（来源不明）：没有可合的
+        for line in reconcile_unsettled(remind=False, skip=(repo, pr), budget=others_budget()):
+            print(line)
+        known = MP.find_merged(repo, pr, statuses=("merged_unknown",))
+        if known:                                          # 核对出来已经合并了（来源不明）：没有可合的，不登记交出（#509 审查 P2-01）
+            print(f"{name}#{pr} 没合并：账本里它已核对为「已合并、来源不明」（记录 {known['id']}），没有可合的。")
+            return 1                                       # 最后一行总是这个 PR 自己的结论（审查 P3-01）
         settled = [m for m in MP.merges() if (m["repo"], str(m["pr"])) == (repo, str(pr)) and m["status"] == "not_merged"]
         if not want and settled:
             # 这个 PR 有过「结果不明、后来结清为没合上」的按策略合并：从此交出它都要写明版本号（#260-P1-01，第 5、6 轮）。
@@ -1647,19 +1735,23 @@ def main(argv=None):
     except Stop as e:
         if a.cmd in ("auto", "revert"):                  # 这两个不是从卡片来的，不套「再点一次」的说法
             todo = e.todo.replace("{again}", "再跑一次同一条命令")      # 怎么办也要说（原来这两条命令只说了卡在哪、为什么）
-            print(f"{'没合并' if a.cmd == 'auto' else '没撤回'}：在『{e.step}』这一步{e.why}。{e.state}。" + (f"{todo}。" if todo else ""))
+            print((f"{a.ref.strip()} 没合并" if a.cmd == "auto" else "没撤回")      # 交出：说清是哪个 PR（第 5 轮审查 P3-01）
+                  + f"：在『{e.step}』这一步{e.why}。{e.state}。" + (f"{todo}。" if todo else ""))
             return 1
         print(fail_text(a.cmd, e))
         return 1
     except MP.Rejected as e:
-        print(f"没办成：{e}")
+        print((f"{a.ref.strip()} " if a.cmd == "auto" else "") + f"没办成：{e}")
         return 1
-    except (mo.GhError, OSError, ValueError, KeyError, subprocess.SubprocessError) as e:
+    except (mo.GhError, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as e:
         stop = Stop(f"本机出错（{type(e).__name__}：{clip(e)}）", "在电脑上交给 Claude 会话看")
         if stop.step in ("执行合并", "合并后回读"):
             stop.verdict, stop.state = UNSURE, "合并命令可能已经发出"
             stop.todo = "先在 GitHub 看一眼 PR 状态，再交给 Claude 会话看"
-        print(fail_text(a.cmd, stop))
+        if a.cmd == "auto":                                 # 交出：说清是哪个 PR 没合并（第 4 轮审查 P3-01）
+            print(f"{a.ref.strip()} " + fail_text("merge", stop))
+        else:
+            print(fail_text(a.cmd, stop))
         return 1
 
 

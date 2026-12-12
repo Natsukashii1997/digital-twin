@@ -18,6 +18,7 @@ sys.path.insert(0, str(HERE))
 import merge_officer as mo  # noqa: E402
 import merge_policy as MP  # noqa: E402
 from test_merge_act import ACT, OFFICER, Fixture, sh  # noqa: E402
+MP_CLI = HERE.parent / "merge_policy.py"
 
 EOF_NET = 'Post "https://api.github.com/graphql": EOF'
 
@@ -777,6 +778,381 @@ class Auto(Fixture, unittest.TestCase):
         self.assertIn("账本里没有按策略合并过 app#5", r.stdout)
         self.scan()
         self.assertNotIn("bypass", self.events())                    # 也不重复记成「没经合并执行器」
+
+    def test_handoff_settles_other_unsettled_when_officer_not_running(self):
+        """#509：巡视停着（定时任务暂停）时，结果不明的记录只有交出同一个 PR 才会核对，别的 PR 已经合并了也一直挂着、
+        天天占一个上限名额（trainee-hub#90 从 12-02 挂到 12-12）。任何一次交出都要先只读核对全部结果不明的记录。"""
+        self.sign()
+        data = json.loads((self.fake / "prs.json").read_text())
+        data["o/app"]["7"] = self.pr(7, "7" * 40, ["docs/b.md"], state="MERGED", mergeCommit={"oid": "c" * 40})
+        self.set_prs(data)
+        self.dir.mkdir(exist_ok=True)
+        with unittest.mock.patch.dict(os.environ, {"DT_MERGE_DIR": str(self.dir), "DT_NOW": "2026-11-06T09:15:08+08:00"}):
+            MP.append({"event": "intent", "id": "m-7", "repo": "o/app", "pr": "7", "head": "7" * 40, "title": "PR 7"})
+            MP.append({"event": "started", "id": "m-7", "pid": 1, "limit": 60})     # 请求起了，发起它的进程随后没了
+        day = "2026-11-07"                                                         # 夹具交出用的日子（DT_NOW）
+        self.assertEqual(self.mp(MP.merged_count, day), 1)                         # 改之前：没结清，天天占一个名额
+        r = self.auto()                                                            # 交出的是别的 PR（app#5），不跑巡视
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("顺带只读核对：app#7", r.stdout)
+        self.assertIn("来源不明", r.stdout)
+        got = {m["id"]: m["status"] for m in self.mp(MP.merges)}
+        self.assertEqual(got["m-7"], "merged_unknown")
+        self.assertEqual([m["id"] for m in self.mp(MP.unsettled)], [])
+        self.assertEqual(self.state(), "MERGED")                                   # app#5 照常合并
+        self.assertEqual(self.mp(MP.merged_count, day), 2)                         # 结清当天：app#5，加 PR 7 的「来源不明」（#260-P2-12）
+        self.assertEqual(self.mp(MP.merged_count, "2026-11-08"), 0)                # 第二天起 PR 7 不再占名额
+        self.assertEqual(len(self.merges_called()), 1)                             # 只读核对，没对 PR 7 发请求
+        again = self.auto("app#7")                                                 # 之后再交出 PR 7：已结清为来源不明，没有可合的
+        self.assertEqual(again.returncode, 1, again.stdout + again.stderr)
+        self.assertIn("已合并、来源不明", again.stdout)
+        self.assertEqual([h["pr"] for h in self.handoffs()], [])                   # 不重新登记交出
+        self.assertEqual(len(self.merges_called()), 1)
+
+    def merged_unsettled_7(self):
+        """PR 7 已在 GitHub 上合并，账本里却只有它的「要合」「请求已起」（发起进程没拿到回执就没了）。"""
+        self.sign()
+        data = json.loads((self.fake / "prs.json").read_text())
+        data["o/app"]["7"] = self.pr(7, "7" * 40, ["docs/b.md"], state="MERGED", mergeCommit={"oid": "c" * 40})
+        self.set_prs(data)
+        self.dir.mkdir(exist_ok=True)
+        with unittest.mock.patch.dict(os.environ, {"DT_MERGE_DIR": str(self.dir), "DT_NOW": "2026-11-06T09:15:08+08:00"}):
+            MP.append({"event": "intent", "id": "m-7", "repo": "o/app", "pr": "7", "head": "7" * 40, "title": "PR 7"})
+            MP.append({"event": "started", "id": "m-7", "pid": 1, "limit": 60})
+
+    def test_handoff_checks_others_once_within_budget(self):
+        """#509 审查 P2-02：顺带核对别的 PR 时每条只读一次、不等不重试，超了预算就不核对；读不到的保持结果不明，
+        交出的这个 PR 照常处理。"""
+        self.merged_unsettled_7()
+        self.gh_fails(view={"n": 1, "msg": EOF_NET})                             # 第一次 pr view（读 PR 7）断网
+        r = self.auto(env={"DT_GH_RETRY_WAITS": "0"})                              # 正常读取会马上重试一次（重试就能读到）
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("app#7", r.stdout)
+        self.assertEqual({m["id"]: m["status"] for m in self.mp(MP.merges)}["m-7"], "pending")   # 只读一次：没读到，不结算
+        self.assertEqual(self.state(), "MERGED")                                   # app#5 照常合并
+        views7 = lambda: sum(1 for c in self.calls() if c[:3] == ["pr", "view", "7"])  # noqa: E731
+        before = views7()
+        r = self.auto("app#5", env={"DT_SETTLE_OTHERS_BUDGET": "0"})              # 预算为 0：完全不去读别的 PR
+        self.assertNotIn("app#7", r.stdout)
+        self.assertEqual(views7(), before)
+        self.assertEqual({m["id"]: m["status"] for m in self.mp(MP.merges)}["m-7"], "pending")
+        r = self.auto("app#5")                                                     # 默认预算：结清
+        self.assertIn("顺带只读核对：app#7", r.stdout)
+        self.assertEqual({m["id"]: m["status"] for m in self.mp(MP.merges)}["m-7"], "merged_unknown")
+
+    def unsettled_pr(self, number, mid, at, **kw):
+        """账本里给 o/app#number 记一条只有「要合」的结果不明；kw 是 GitHub 上这个 PR 现在的样子。"""
+        data = json.loads((self.fake / "prs.json").read_text())
+        data["o/app"][str(number)] = self.pr(number, str(number) * 40, [f"docs/{number}.md"], **kw)
+        self.set_prs(data)
+        self.dir.mkdir(exist_ok=True)
+        with unittest.mock.patch.dict(os.environ, {"DT_MERGE_DIR": str(self.dir), "DT_NOW": at}):
+            MP.append({"event": "intent", "id": mid, "repo": "o/app", "pr": str(number), "head": str(number) * 40,
+                       "title": f"PR {number}"})
+
+    def statuses(self):
+        return {m["id"]: m["status"] for m in self.mp(MP.merges)}
+
+    def test_handoff_check_of_others_has_a_hard_deadline_and_rotates(self):
+        """#509 第 2 轮审查 P2-01、P2-02：顺带核对别的 PR 有截止时间，读 GitHub 这一步也只等到截止时间（不是检查一下预算
+        就再等满 60 秒）；排在前面、一直开着又读得慢的那条不会让后面已合并的永远轮不到（下次从它后面接着核对）。"""
+        self.sign()
+        self.unsettled_pr(7, "m-7", "2026-11-06T09:00:00+08:00")                  # 一直开着、版本没变：结不了，读起来还慢
+        self.unsettled_pr(8, "m-8", "2026-11-06T10:00:00+08:00", state="MERGED", mergeCommit={"oid": "c" * 40})
+        (self.fake / "view_hang_7").write_text("20")
+        t = time.monotonic()
+        r = self.auto(env={"DT_SETTLE_OTHERS_BUDGET": "2"})
+        self.assertLess(time.monotonic() - t, 15, "读 PR 7 只等到截止时间，不等满 20 秒")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)                     # 交出的 app#5 照常合并
+        self.assertEqual(self.statuses(), {"m-7": "pending", "m-8": "pending", **{
+            m["id"]: m["status"] for m in self.mp(MP.merges) if m["pr"] == "5"}})  # 时间耗在 PR 7 上，PR 8 这次没轮到
+        r = self.auto("app#5", env={"DT_SETTLE_OTHERS_BUDGET": "2"})              # 下一次交出：从 PR 7 后面接着来
+        self.assertIn("顺带只读核对：app#8", r.stdout)
+        self.assertEqual((self.statuses()["m-7"], self.statuses()["m-8"]), ("pending", "merged_unknown"))
+        self.assertTrue(r.stdout.rstrip().splitlines()[-1].startswith("app#5"), r.stdout)   # 最后一行是交出的这个 PR
+
+    def test_every_other_record_gets_a_full_budget_turn(self):
+        """#509 第 3 轮审查 P2-01：轮流打头。
+        A：排第一的一直开着、读得慢，第二条每次只剩一点时间：下一次换第二条打头、拿满预算，结清。
+        C：交出的就是游标那条附近的 PR（轮流交出 #7、#9）：位置按全部记录算，不因为跳过交出的这个而回到开头。"""
+        self.sign()
+        self.unsettled_pr(7, "m-20261106090000-a7", "2026-11-06T09:00:00+08:00")
+        self.unsettled_pr(8, "m-20261106100000-a8", "2026-11-06T10:00:00+08:00", state="MERGED", mergeCommit={"oid": "c" * 40})
+        (self.fake / "view_hang_7").write_text("1.6")
+        (self.fake / "view_hang_8").write_text("1.2")
+        budget = {"DT_SETTLE_OTHERS_BUDGET": "2"}
+        self.auto(env=budget)                                                      # #7 打头用掉 1.6 秒，#8 只剩 0.4 秒读不完
+        self.assertEqual(self.statuses()["m-20261106100000-a8"], "pending")
+        r = self.auto("app#5", env=budget)                                         # 换 #8 打头，拿满 2 秒
+        self.assertIn("顺带只读核对：app#8", r.stdout)
+        self.assertEqual(self.statuses()["m-20261106100000-a8"], "merged_unknown")
+
+    def test_rotation_survives_handing_off_the_cursor_pr(self):
+        self.sign()
+        self.unsettled_pr(7, "m-20261106090000-a7", "2026-11-06T09:00:00+08:00")
+        self.unsettled_pr(9, "m-20261106093000-a9", "2026-11-06T09:30:00+08:00")
+        self.unsettled_pr(8, "m-20261106100000-a8", "2026-11-06T10:00:00+08:00", state="MERGED", mergeCommit={"oid": "c" * 40})
+        (self.fake / "view_hang_7").write_text("2.5")
+        (self.fake / "view_hang_9").write_text("2.5")
+        budget = {"DT_SETTLE_OTHERS_BUDGET": "1.5"}
+        self.auto("app#7", env=budget)                                             # 跳过 #7，#9 打头，读不完
+        self.assertEqual(self.statuses()["m-20261106100000-a8"], "pending")
+        r = self.auto("app#9", env=budget)                                         # 从 #9 后面开始：#8 打头，结清
+        self.assertIn("顺带只读核对：app#8", r.stdout)
+        self.assertEqual(self.statuses()["m-20261106100000-a8"], "merged_unknown")
+
+    def test_slow_process_check_still_rotates(self):
+        """#509 第 3 轮审查 B：打头那条查进程就用完了时间（没读 GitHub）：下次照样换下一条打头。"""
+        self.sign()
+        self.unsettled_pr(7, "m-20261106090000-a7", "2026-11-06T09:00:00+08:00")
+        self.unsettled_pr(8, "m-20261106100000-a8", "2026-11-06T10:00:00+08:00", state="MERGED", mergeCommit={"oid": "c" * 40})
+        pgrep = self.fake / "slow-pgrep"
+        pgrep.write_text("#!/bin/sh\ncase \"$2\" in *pulls/7/*) sleep 5;; esac\nexit 1\n")
+        pgrep.chmod(0o755)
+        env = {"DT_SETTLE_OTHERS_BUDGET": "2", "DT_PGREP": str(pgrep)}
+        self.auto(env=env)
+        self.assertEqual(self.statuses()["m-20261106100000-a8"], "pending")
+        self.auto("app#5", env=env)
+        self.assertEqual(self.statuses()["m-20261106100000-a8"], "merged_unknown")
+
+    def test_new_records_wait_for_the_next_round(self):
+        """#509 第 4 轮审查 P2-01：每次都有新的结果不明进来，旧的也要在有限次数内轮到打头（一圈开始时定名单，新的等下一圈）。"""
+        self.sign()
+        self.unsettled_pr(8, "m-20261106080000-a8", "2026-11-06T08:00:00+08:00")       # 第一次轮到它时还开着
+        (self.fake / "view_hang_8").write_text("1.2")
+        budget = {"DT_SETTLE_OTHERS_BUDGET": "2"}
+        for n in range(10, 15):
+            self.unsettled_pr(n, f"m-2026110609{n}00-a{n}", f"2026-11-06T09:{n}:00+08:00",
+                              state="MERGED", mergeCommit={"oid": "c" * 40})
+            (self.fake / f"view_hang_{n}").write_text("1.5")
+            self.auto(env=budget)
+            if n == 10:
+                self.update_pr(8, state="MERGED", mergeCommit={"oid": "d" * 40})          # 之后才合上
+            if self.statuses()["m-20261106080000-a8"] == "merged_unknown":
+                break
+        self.assertEqual(self.statuses()["m-20261106080000-a8"], "merged_unknown", f"第 {n - 9} 次交出了还没轮到")
+
+    def test_tiny_budget_does_not_use_up_a_turn(self):
+        """#509 第 4 轮审查 P2-02：预算不够读一次（0、0.05 秒）就不核对，也不占一次打头的机会。"""
+        self.sign()
+        self.unsettled_pr(7, "m-20261106090000-a7", "2026-11-06T09:00:00+08:00")
+        self.unsettled_pr(8, "m-20261106100000-a8", "2026-11-06T10:00:00+08:00", state="MERGED", mergeCommit={"oid": "c" * 40})
+        (self.fake / "view_hang_7").write_text("3")
+        for b in ("2", "0.05", "2"):
+            self.auto(env={"DT_SETTLE_OTHERS_BUDGET": b})
+        self.assertEqual(self.statuses()["m-20261106100000-a8"], "merged_unknown")
+
+    def test_settle_drops_handoff_before_writing_result(self):
+        """#509 第 4 轮审查 P1-01：记「没合上」和作废交出登记是两个文件。作废登记那一步出错时，记录必须还是结果不明
+        （挡着合并），不能留下「账本说结清了、登记却还有效」：PR 以原版本重新打开后，巡视会对它再发一次合并请求。"""
+        import merge_act
+        self.sign()
+        self.unsettled_pr(7, "m-7", "2026-11-06T09:00:00+08:00", state="CLOSED")
+        self.dir.mkdir(exist_ok=True)
+        (self.dir / "handoffs.json").write_text(json.dumps({"handoffs": [
+            {"repo": "o/app", "pr": "7", "head": "7" * 40, "by": "会话", "at": "2026-11-06T09:00:00+08:00"}]}))
+        env = {k: v for k, v in self.env().items() if k.startswith(("DT_", "FAKE_"))}
+
+        def broken(*_):
+            raise OSError("写不进 handoffs.json")
+        with unittest.mock.patch.dict(os.environ, env), unittest.mock.patch.object(mo, "GH", env["DT_GH"]), \
+                unittest.mock.patch.object(MP, "drop_handoff", broken):
+            with self.assertRaises(OSError):
+                merge_act.reconcile_unsettled(remind=False, budget=5)
+        self.assertEqual(self.statuses()["m-7"], "pending")                        # 没记「没合上」：仍挡着合并
+        self.assertEqual([h["pr"] for h in self.handoffs()], ["7"])
+        self.update_pr(7, state="OPEN")                                            # 原版本重新打开
+        self.scan()
+        self.assertEqual([c for c in self.merges_called() if "pulls/7/merge" in " ".join(c)], [])
+
+    def test_torn_tail_does_not_swallow_the_next_intent(self):
+        """#509 第 5～7 轮审查：账本最后一行没写完（进程中途没了、断在半个汉字上）时，下一行不会被拖成坏行（先补换行）；
+        账本有读不出的行就不发新的合并请求（那一行可能正是某次已发出请求的「要合」），只读核对照做。"""
+        self.sign()
+        self.dir.mkdir(exist_ok=True)
+        (self.dir / "auto-merges.jsonl").write_bytes('{"schema": "dt-merge-auto/1", "why": "只读'.encode() + "核".encode()[:2])  # 断在半个汉字
+        r = self.auto()
+        self.assertIn("合并账本不完整（有 1 行读不出）", r.stdout)
+        self.assertEqual((self.merges_called(), self.state()), ([], "OPEN"))
+        self.scan()
+        self.assertEqual(self.merges_called(), [])                                 # 巡视也不发
+        with unittest.mock.patch.dict(os.environ, {"DT_MERGE_DIR": str(self.dir)}):
+            MP.append({"event": "bypass", "repo": "o/app", "pr": "1"})             # 再写一行：不会和残行粘在一起
+        self.assertEqual((len(self.mp(MP.lines)[0]), self.mp(MP.lines)[1]), (1, 1))
+
+    def test_orphan_result_blocks_new_requests(self):
+        """#509 第 7 轮审查：「要合」那行坏了（只坏一个字节）、它的请求起点还在：不能当成没这回事再发一次。"""
+        self.sign()
+        self.dir.mkdir(exist_ok=True)
+        intent = json.dumps({"schema": "dt-merge-auto/1", "event": "intent", "id": "m-x", "repo": "o/app", "pr": "5",
+                             "head": self.head, "title": "标题", "at": "2026-11-07T09:00:00+08:00"}, ensure_ascii=False).encode()
+        started = json.dumps({"schema": "dt-merge-auto/1", "event": "started", "id": "m-x", "pid": 1, "limit": 60,
+                              "at": "2026-11-07T09:00:00+08:00"}).encode()
+        (self.dir / "auto-merges.jsonl").write_bytes(intent.replace("标".encode(), b"\xe6\xa0") + b"\n" + started + b"\n")
+        r = self.auto()
+        self.assertIn("合并账本不完整", r.stdout)
+        self.assertIn("找不到它的「要合」", r.stdout)
+        self.scan()
+        self.assertEqual(self.merges_called(), [])
+
+    def test_card_merge_also_stops_on_broken_ledger(self):
+        """#509 第 7 轮审查 P1-01：飞书卡片合并（merge_act merge）这个发请求的入口也认账本完不完整。"""
+        self.scan()                                                                # 策略没开：发卡片
+        self.dir.mkdir(exist_ok=True)
+        (self.dir / "auto-merges.jsonl").write_bytes(b'{"event": "intent", "id": "m-x", "title": "\xff"}\n')
+        r = self.cli(ACT, "merge", self.ref)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("合并账本不完整", r.stdout)
+        self.assertEqual([c for c in self.calls() if c[:2] == ["pr", "merge"]], [])
+        self.assertEqual(self.state(), "OPEN")
+
+    def test_bad_cursor_is_dropped_everywhere(self):
+        """#509 第 7 轮审查 P3-01：游标坏了（编码不了的字符）时，没有别的待核对记录、预算不够、只改交出登记的路径也照常写得回去。"""
+        self.sign()
+        self.dir.mkdir(exist_ok=True)
+        for budget in ("30", "0.05"):
+            (self.dir / "handoffs.json").write_text(json.dumps({"handoffs": [], "settle_cursor": {"head": "m-1", "upto": "m-2\ud800"}}))
+            r = self.auto("app#5", env={"DT_SETTLE_OTHERS_BUDGET": budget})
+            self.assertNotIn("UnicodeEncodeError", r.stdout + r.stderr)
+            self.assertNotIn("settle_cursor", json.loads((self.dir / "handoffs.json").read_text()))
+
+    def ledger_rows(self, *rows):
+        self.dir.mkdir(exist_ok=True)
+        base = {"schema": "dt-merge-auto/1", "at": "2026-11-07T09:00:00+08:00"}
+        (self.dir / "auto-merges.jsonl").write_text("".join(json.dumps({**base, **r}, ensure_ascii=False) + "\n" for r in rows))
+
+    def test_ledger_identity_problems_block_new_requests(self):
+        """#509 第 8 轮审查 P1-01、P1-02、P2-01：记录号重复、同一次合并的结果前后矛盾、「要合」的网址和 PR 号对不上、
+        记录号不是字符串，都算账本不完整：交出、巡视、卡片都不发新的合并请求，也不整轮出错。"""
+        intent = {"event": "intent", "id": "m-a", "repo": "o/app", "pr": "5", "head": self.head, "title": "PR 5",
+                  "url": "https://github.com/o/app/pull/5"}
+        cases = {
+            "记录号重复": [intent, {"event": "started", "id": "m-a"}, {"event": "unsure", "id": "m-a"},
+                       {**intent, "pr": "6", "head": "6" * 40, "url": "https://github.com/o/app/pull/6"},
+                       {"event": "failed", "id": "m-a"}],
+            "结果前后矛盾": [intent, {"event": "started", "id": "m-a"}, {"event": "unsure", "id": "m-a"},
+                        {"event": "failed", "id": "m-a"}],
+            "对不上": [{**intent, "pr": "4"}, {"event": "started", "id": "m-a"}, {"event": "unsure", "id": "m-a"}],
+            "读不出": [{**intent, "id": ["m-a"]}, {"event": "started", "id": "m-a"}],
+        }
+        self.sign()
+        for want, rows in cases.items():
+            self.ledger_rows(*rows)
+            r = self.auto()
+            self.assertIn("合并账本不完整", r.stdout, want)
+            self.assertIn(want, r.stdout, want)
+            self.scan()
+            self.assertEqual(self.merges_called(), [], want)
+        self.assertEqual(self.state(), "OPEN")
+
+    def test_repo_case_in_url_does_not_block(self):
+        """#509 第 9 轮审查 P2-03：GitHub 给的网址里仓库名大小写和名册不同，执行器自己写的「要合」不能被自己判成账本不完整。"""
+        self.sign()
+        self.update_pr(url="https://github.com/O/App/pull/5")
+        self.gh_fails(merge={"n": 1, "msg": "x"})                                  # 结果不明：「要合」留在账本里
+        self.auto()
+        self.assertIsNone(self.mp(MP.ledger_problem))
+
+    def test_handoff_head_contradiction_is_not_settled(self):
+        """#509 第 8 轮审查 P1-02：账本里这次请求的版本坏成了另一个合法提交号，交出登记还是原版本：对不上就不结算成「没合上」
+        （不然会放开重新交出、对同一版本再发一次请求）。"""
+        self.sign()
+        self.ledger_rows({"event": "intent", "id": "m-a", "repo": "o/app", "pr": "5", "head": "c" * 40, "title": "PR 5"},
+                         {"event": "started", "id": "m-a"}, {"event": "unsure", "id": "m-a"})
+        (self.dir / "handoffs.json").write_text(json.dumps({"handoffs": [
+            {"repo": "o/app", "pr": "5", "head": self.head, "by": "会话", "at": "2026-11-07T09:00:00+08:00"}]}))
+        r = self.auto(f"app#5@{self.head[:7]}")
+        self.assertEqual(self.statuses()["m-a"], "unsure")
+        self.assertEqual(self.merges_called(), [], r.stdout)
+
+    def test_patrol_and_status_say_why_ledger_blocks(self):
+        """#509 第 8 轮审查 P2-02：账本不完整时巡视每天说一次为什么，status 也写出来。"""
+        self.sign()
+        self.ledger_rows({"event": "unsure", "id": "m-gone"})
+        out = self.scan().stdout
+        self.assertIn("合并账本不完整", out)
+        self.assertNotIn("合并账本不完整", self.scan().stdout)                       # 同一天不重复
+        st = self.cli(MP_CLI, "status").stdout
+        self.assertIn("合并账本不完整（有 1 条请求起点或结果找不到它的「要合」）", st)
+
+    def test_undecodable_line_is_bad_not_rewritten(self):
+        """#509 第 6 轮审查 P2-01：解不了码的那一行算坏行（不拿替换符凑成一条「有效」记录），别的行照常读。"""
+        self.dir.mkdir(exist_ok=True)
+        good = json.dumps({"schema": "dt-merge-auto/1", "event": "intent", "id": "m-1", "repo": "o/app", "pr": "5",
+                           "head": "a" * 40, "at": "2026-11-07T09:00:00+08:00"}, ensure_ascii=False).encode()
+        broken = good.replace(b'"m-1"', b'"m-2"').replace(b'"o/app"', b'"o/\xe6\xa0pp"')       # 字符串里夹着坏字节
+        (self.dir / "auto-merges.jsonl").write_bytes(broken + b"\n" + good + b"\n")
+        recs, bad = self.mp(MP.lines)
+        self.assertEqual(([r["id"] for r in recs], bad), (["m-1"], 1))
+
+    def test_odd_cursor_and_head_values(self):
+        """#509 第 6 轮审查 P3-01、P3-03：游标里有编码不了的字符就当没有，交出照常；版本号末尾多个换行不算「换了版本」。"""
+        self.sign()
+        self.unsettled_pr(7, "m-7", "2026-11-06T09:00:00+08:00", headRefOid="7" * 40 + "\n")
+        self.dir.mkdir(exist_ok=True)
+        (self.dir / "handoffs.json").write_text(json.dumps({"handoffs": [], "settle_cursor": {"head": "m-7", "upto": "m-8\ud800"}}))
+        r = self.auto()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.statuses()["m-7"], "pending")                         # 版本读不全：不结算
+
+    def test_line_separator_in_title_is_not_a_line_break(self):
+        """#509 第 5 轮审查 P1-01：PR 标题里有 U+2028（JSON 里原样保留）：读账本只认 \\n，「要合」不会被拆成坏行。"""
+        self.sign()
+        self.update_pr(title="标题\u2028第二行")
+        self.gh_fails(merge={"n": 1, "msg": "x"})
+        self.auto()
+        self.assertEqual(([m["pr"] for m in self.mp(MP.unsettled)], self.mp(MP.lines)[1]), (["5"], 0))
+        self.scan()
+        self.assertEqual(len(self.merges_called()), 1)
+
+    def test_broken_cursor_starts_a_new_round(self):
+        """#509 第 5 轮审查 P2-01：游标的上界坏了（比现有记录号都大）又一直有新记录进来时，这一圈作废、重新开，
+        旧记录照样轮到打头。"""
+        self.sign()
+        self.unsettled_pr(7, "m-20261106090000-a7", "2026-11-06T09:00:00+08:00", state="MERGED", mergeCommit={"oid": "c" * 40})
+        self.dir.mkdir(exist_ok=True)
+        (self.dir / "handoffs.json").write_text(json.dumps(
+            {"handoffs": [], "settle_cursor": {"head": "m-20261106095000-x", "upto": "z"}}))
+        for n in range(10, 13):                                                    # 每次都有一条新的、读得慢、结不了的
+            self.unsettled_pr(n, f"m-2026110610{n}00-a{n}", f"2026-11-06T10:{n}:00+08:00")
+            (self.fake / f"view_hang_{n}").write_text("2.5")
+            self.auto(env={"DT_SETTLE_OTHERS_BUDGET": "2"})
+            if self.statuses()["m-20261106090000-a7"] == "merged_unknown":
+                break
+        self.assertEqual(self.statuses()["m-20261106090000-a7"], "merged_unknown")
+        cur = json.loads((self.dir / "handoffs.json").read_text())["settle_cursor"]
+        self.assertNotEqual(cur["upto"], "z")                                      # 坏上界不再写回去
+
+    def test_auto_failure_names_the_pr(self):
+        """#509 第 5 轮审查 P3-01：交出失败的输出说清是哪个 PR（顺带核对了别的 PR 时，末尾不能只剩别的 PR 号）。"""
+        self.sign()
+        self.unsettled_pr(7, "m-7", "2026-11-06T09:00:00+08:00", state="MERGED", mergeCommit={"oid": "c" * 40})
+        self.gh_fails(view={"n": 4, "skip": 1, "msg": EOF_NET})                    # 读完 PR 7 之后，读 app#5 一直断网
+        r = self.auto()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("顺带只读核对：app#7", r.stdout)
+        self.assertTrue(r.stdout.rstrip().splitlines()[-1].startswith("app#5 没合并"), r.stdout)
+
+    def test_odd_merge_commit_is_not_settled(self):
+        """#509 第 2 轮审查 P3-01：GitHub 回来的 mergeCommit 不是对象（空字符串、空列表、false、0）就不结算；null 照常。"""
+        self.sign()
+        for i, odd in enumerate(["", [], False, 0]):
+            self.unsettled_pr(10 + i, f"m-odd-{i}", "2026-11-06T09:00:00+08:00", state="MERGED", mergeCommit=odd)
+        self.unsettled_pr(20, "m-null", "2026-11-06T09:00:00+08:00", state="MERGED", mergeCommit=None)
+        self.auto()
+        got = self.statuses()
+        self.assertEqual([got[f"m-odd-{i}"] for i in range(4)], ["pending"] * 4)
+        self.assertEqual(got["m-null"], "merged_unknown")
+
+    def test_bad_budget_setting_breaks_nothing(self):
+        """#509 第 2 轮审查 P3-02：预算写错（空、不是数、无穷大、负数）按默认 30 秒，巡视和交出都照常。"""
+        self.sign()
+        self.unsettled_pr(7, "m-7", "2026-11-06T09:00:00+08:00", state="MERGED", mergeCommit={"oid": "c" * 40})
+        for bad in ("", "abc", "inf", "nan", "-1"):
+            self.assertEqual(self.cli(OFFICER, "scan", env={"DT_SETTLE_OTHERS_BUDGET": bad}).returncode, 0, bad)
+        self.assertEqual(self.statuses()["m-7"], "merged_unknown")                 # 巡视照常核对
+        r = self.auto(env={"DT_SETTLE_OTHERS_BUDGET": "abc"})
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
     def test_unsure_is_reconciled_even_when_policy_off(self):
         """结果不明之后常浩关了自动合并：只读核对照做（不然这条一直挂着，日报天天报结果不明）；不合新的。"""

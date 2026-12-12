@@ -17,7 +17,7 @@
                         merged   合并接口回执说「这次合上了」并给了合并提交号，回读对得上（只有这种算按策略合并、能用撤回口令）
                         failed   确定没合：请求没发出去，或 GitHub 明确拒绝且回读 PR 还开着
                         unsure   请求发出去了、没拿到确定结果（超时、断网、回读失败、没归类的报错）
-                      只有 intent（进程中途没了）和 unsure 都算结果不明：不重发，合并官巡视时只读核对，核对后再记一行：
+                      只有 intent（进程中途没了）和 unsure 都算结果不明：不重发，合并官巡视和每次交出（#509）时只读核对，核对后再记一行：
                         merged_unknown  PR 已合并，但证明不了是这次合的（别处也可能合了它）：不算按策略合并，不能用撤回口令
                         not_merged      PR 没合并，而且已经关闭或换了版本（那次请求绑着旧版本，合不了它），本机也没有那次请求的
                                         进程：交出登记作废，要合得重新交出（state_now、head_now 记核对时 PR 的状态和版本；
@@ -57,6 +57,7 @@ import os
 import re
 import sys
 import time
+import urllib.parse
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -261,30 +262,50 @@ def ledger_path():
 
 
 def append(rec):
-    """追加一行。O_APPEND 一次写完；调用方在合并锁里（bypass 记录除外，它只是旁注）。"""
+    """追加一行。O_APPEND 一次写完；调用方在合并锁里（bypass 记录除外，它只是旁注）。
+    上一行没写完（文件末尾不是换行，进程中途没了、磁盘满了）时先补一个换行再写（#509 第 5 轮审查 P1-01）：残缺的那行
+    只坏它自己，不会把这一行（比如合并请求之前的「要合」）也拖成坏行，让这次请求在账本里「消失」、挡不住重发。"""
     home().mkdir(parents=True, exist_ok=True, mode=0o700)
     line = json.dumps({"schema": "dt-merge-auto/1", "at": mo.now(), **rec}, ensure_ascii=False, sort_keys=True) + "\n"
-    fd = os.open(str(ledger_path()), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        f.write(line)
-        f.flush()
-        os.fsync(f.fileno())
+    fd = os.open(str(ledger_path()), os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o600)
+    try:
+        size = os.fstat(fd).st_size
+        if size and os.pread(fd, 1, size - 1) != b"\n":
+            line = "\n" + line
+        data = memoryview(line.encode("utf-8"))
+        while data:
+            n = os.write(fd, data)
+            if n <= 0:                                     # 一个字节都写不进去：报错，别占着合并锁空转（第 6 轮审查 P3-02）
+                raise OSError("合并账本写不进去")
+            data = data[n:]
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
 def lines(path=None):
     """账本原样的每一行（坏行跳过并计数）。返回 (记录列表, 坏行数)。path：读别处的账本（日报取数、测试）。"""
     out, bad = [], 0
     try:
-        text = (path or ledger_path()).read_text(encoding="utf-8")
+        raw = (path or ledger_path()).read_bytes()
     except FileNotFoundError:
         return out, bad
-    for line in text.splitlines():
+    # 先按字节 \n 切行、再逐行解码（#509 第 5、6 轮审查）：splitlines 会把 JSON 字符串里原样保留的 U+2028 等也当成换行，
+    # 标题里带它的「要合」就被拆成两行坏行；整本先解码的话，最后一行断在半个汉字上就整本读不出来。解不了码的行算坏行。
+    for chunk in raw.split(b"\n"):
+        if not chunk.strip():
+            continue
         try:
-            r = json.loads(line)
-            if not isinstance(r, dict) or not r.get("event"):
+            r = json.loads(chunk.decode("utf-8"))
+            if not isinstance(r, dict) or not isinstance(r.get("event"), str) or not r["event"]:
+                raise ValueError
+            if r.get("id") is not None and not isinstance(r["id"], str):          # 字段类型不对也算坏行（#509 第 8 轮审查 P2-01）：
+                raise ValueError                                                  # 不然后面按记录号归并时整轮出错
+            if r["event"] == "intent" and not (isinstance(r.get("repo"), str) and isinstance(r.get("pr"), (str, int))
+                                               and not isinstance(r.get("pr"), bool) and isinstance(r.get("head"), str)):
                 raise ValueError
             out.append(r)
-        except ValueError:
+        except ValueError:                                 # UnicodeDecodeError 也是 ValueError
             bad += 1
     return out, bad
 
@@ -320,6 +341,46 @@ def merges(path=None):
             if c:
                 by[i]["revert"].update(head_pending=None, revert_head=c.get("revert_head"), head_unverified=c.get("head_unverified"))
     return sorted(by.values(), key=lambda r: r["at"])
+
+
+def ledger_problem(path=None):
+    """合并账本完不完整（#509 第 7 轮审查）：有读不出的行、缺记录号的「要合」、找不到「要合」的请求起点或结果，
+    都可能正好是某次已经发出的合并请求，账本里却看不到它结果不明。有就返回说明，没有返回 None。
+    调用方（merge_act.auto_try）据此不发新的合并请求，只读核对照做；要人在电脑上核对账本后处理。"""
+    recs, bad = lines(path)
+    ids = [r.get("id") for r in recs if r["event"] == "intent" and r.get("id")]
+    intents = set(ids)
+    no_id = sum(1 for r in recs if r["event"] == "intent" and not r.get("id"))
+    dup = len(ids) - len(intents)
+    odd = sum(1 for r in recs if r["event"] == "intent" and not intent_ok(r))
+    orphan = sum(1 for r in recs if r["event"] in ("started", *DONE) and r.get("id") not in intents)
+    results = {}
+    for r in recs:
+        if r["event"] in DONE and r.get("id") in intents:
+            results.setdefault(r["id"], []).append(r["event"])
+    clash = sum(1 for seq in results.values() if not (len(seq) == 1 or
+                                                      (len(seq) == 2 and seq[0] == "unsure" and seq[1] in ("merged_unknown", "not_merged"))))
+    why = [f"有 {bad} 行读不出" if bad else "", f"有 {no_id} 条「要合」缺记录号" if no_id else "",
+           f"有 {dup} 个记录号重复" if dup else "", f"有 {odd} 条「要合」的仓库、PR 号、版本或链接对不上" if odd else "",
+           f"有 {orphan} 条请求起点或结果找不到它的「要合」" if orphan else "",
+           f"有 {clash} 次合并的结果前后矛盾" if clash else ""]
+    return "，".join(w for w in why if w) or None
+
+
+SHA40 = re.compile(r"[0-9a-f]{40}\Z")
+
+
+def intent_ok(r):
+    """「要合」这一行本身说得通（#509 第 8 轮审查 P1-02）：仓库是「所有者/名字」，PR 号是不带前导零的正整数，版本是完整的
+    40 位提交号，带了网址的话网址指的就是这个仓库的这个 PR。改成另一个说得通的值的，这里查不出来（见 PR 正文的已知风险）。"""
+    repo, pr, head, url = r.get("repo"), str(r.get("pr")), r.get("head"), r.get("url")
+    if not (re.fullmatch(r"[^/\s]+/[^/\s]+", repo or "") and re.fullmatch(r"[1-9][0-9]*", pr) and SHA40.match(head or "")):
+        return False
+    if not isinstance(url, str) or not url.lower().startswith("http"):
+        return True                                        # 旧记录没写网址、测试替身的网址：不核对
+    # 仓库名不分大小写（GitHub 和名册写法可能不同，第 9 轮审查 P2-03）：不然执行器会写出一条下次自己判不合格的「要合」
+    parts = urllib.parse.urlsplit(url).path.strip("/").split("/")
+    return len(parts) == 4 and "/".join(parts[:2]).lower() == repo.lower() and parts[2] == "pull" and parts[3] == pr
 
 
 def unsettled(repo=None, pr=None):
@@ -440,10 +501,16 @@ def unknown_bypasses():
 
 # ---------- 交出登记 ----------
 
+CURSOR_ID = re.compile(r"m-[0-9A-Za-z-]{1,64}\Z")   # 游标里的记录号只认这个样子（#509 第 6、7 轮审查：编码不了的字符写不回去）
+
+
 def _handoff_doc():
     d = _read_json(home() / "handoffs.json", lambda: {"handoffs": []})
     if not isinstance(d.get("handoffs"), list):
         raise Rejected("handoffs.json 结构不对，要人工核对")
+    cur = d.pop("settle_cursor", None)                      # 游标只是轮转进度：只留两个合法字段，坏了就去掉（第 7、8 轮审查），
+    if isinstance(cur, dict) and all(isinstance(cur.get(k), str) and CURSOR_ID.match(cur[k]) for k in ("head", "upto")):
+        d["settle_cursor"] = {"head": cur["head"], "upto": cur["upto"]}   # 别让它把登记、提醒一起写不回去
     return d
 
 
@@ -486,6 +553,18 @@ def note_once(key, day):
     return True
 
 
+def settle_cursor():
+    """会话交出时顺带核对别的 PR 的结果不明，轮流打头的进度：{"head": 上次打头的记录号, "upto": 这一圈到哪条为止}
+    （merge_act.reconcile_unsettled，#509 审查）。调用方持合并锁。"""
+    return _handoff_doc().get("settle_cursor")
+
+
+def set_settle_cursor(mid):
+    d = _handoff_doc()
+    d["settle_cursor"] = mid
+    _save_handoffs(d)
+
+
 # ---------- 命令 ----------
 
 def status(rules=None):
@@ -502,7 +581,7 @@ def status(rules=None):
             "owner": (rules.get("act") or {}).get("owner"), "exclude": sorted((rules.get("act") or {}).get("exclude") or {}), "daily_cap": conf.get("daily_cap"),
             "merged_today": merged_count(day), "handoffs": waiting,
             "unsettled": [{k: m.get(k) for k in ("id", "repo", "pr", "head", "at", "status")} for m in unsettled()],
-            "ledger": str(ledger_path()), "bad_lines": lines()[1]}
+            "ledger": str(ledger_path()), "bad_lines": lines()[1], "ledger_problem": ledger_problem()}
 
 
 def describe(st):
@@ -522,7 +601,10 @@ def describe(st):
     for m in st["unsettled"]:
         out.append(f"结果不明，不再自动重试：{m['repo']}#{m['pr']}@{str(m['head'])[:7]}（{m['at'][:16]}）。到 GitHub 上看合上没有；"
                    "还开着的话不会自己放开，要合就推一个新提交再重新交出")
-    if st["bad_lines"]:
+    if st.get("ledger_problem"):                            # 账本不完整：按策略合并、卡片合并都不发新的请求（#509）
+        out.append(f"⚠️ 合并账本不完整（{st['ledger_problem']}），按策略合并和卡片合并都暂停发新的合并请求，只读核对照做。"
+                   f"请在电脑上交给 Claude 会话核对：{st['ledger']}")
+    elif st["bad_lines"]:
         out.append(f"账本有 {st['bad_lines']} 行读不出来：{st['ledger']}")
     return "\n".join(out)
 

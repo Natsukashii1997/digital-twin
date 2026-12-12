@@ -84,9 +84,9 @@ def now():
     return (t if t.tzinfo else t.replace(tzinfo=BJ)).isoformat(timespec="seconds")
 
 
-def gh_json(args, what):
+def gh_json(args, what, timeout=None):
     try:
-        r = subprocess.run([GH, *args], capture_output=True, text=True, timeout=TIMEOUT)
+        r = subprocess.run([GH, *args], capture_output=True, text=True, timeout=TIMEOUT if timeout is None else timeout)
     except (OSError, subprocess.SubprocessError) as e:
         raise GhError(f"{what}：gh 跑不起来（{type(e).__name__}）")
     if r.returncode != 0:
