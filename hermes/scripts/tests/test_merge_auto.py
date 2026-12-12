@@ -839,6 +839,58 @@ class Auto(Fixture, unittest.TestCase):
         self.assertIn("只读核对：app#7", r.stdout)
         self.assertEqual({m["id"]: m["status"] for m in self.mp(MP.merges)}["m-7"], "merged_unknown")
 
+    def unsettled_pr(self, number, mid, at, **kw):
+        """账本里给 o/app#number 记一条只有「要合」的结果不明；kw 是 GitHub 上这个 PR 现在的样子。"""
+        data = json.loads((self.fake / "prs.json").read_text())
+        data["o/app"][str(number)] = self.pr(number, str(number) * 40, [f"docs/{number}.md"], **kw)
+        self.set_prs(data)
+        self.dir.mkdir(exist_ok=True)
+        with unittest.mock.patch.dict(os.environ, {"DT_MERGE_DIR": str(self.dir), "DT_NOW": at}):
+            MP.append({"event": "intent", "id": mid, "repo": "o/app", "pr": str(number), "head": str(number) * 40,
+                       "title": f"PR {number}"})
+
+    def statuses(self):
+        return {m["id"]: m["status"] for m in self.mp(MP.merges)}
+
+    def test_handoff_check_of_others_has_a_hard_deadline_and_rotates(self):
+        """#509 第 2 轮审查 P2-01、P2-02：顺带核对别的 PR 有截止时间，读 GitHub 这一步也只等到截止时间（不是检查一下预算
+        就再等满 60 秒）；排在前面、一直开着又读得慢的那条不会让后面已合并的永远轮不到（下次从它后面接着核对）。"""
+        self.sign()
+        self.unsettled_pr(7, "m-7", "2026-11-06T09:00:00+08:00")                  # 一直开着、版本没变：结不了，读起来还慢
+        self.unsettled_pr(8, "m-8", "2026-11-06T10:00:00+08:00", state="MERGED", mergeCommit={"oid": "c" * 40})
+        (self.fake / "view_hang_7").write_text("20")
+        t = time.monotonic()
+        r = self.auto(env={"DT_SETTLE_OTHERS_BUDGET": "2"})
+        self.assertLess(time.monotonic() - t, 15, "读 PR 7 只等到截止时间，不等满 20 秒")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)                     # 交出的 app#5 照常合并
+        self.assertEqual(self.statuses(), {"m-7": "pending", "m-8": "pending", **{
+            m["id"]: m["status"] for m in self.mp(MP.merges) if m["pr"] == "5"}})  # 时间耗在 PR 7 上，PR 8 这次没轮到
+        r = self.auto("app#5", env={"DT_SETTLE_OTHERS_BUDGET": "2"})              # 下一次交出：从 PR 7 后面接着来
+        self.assertIn("只读核对：app#8", r.stdout)
+        self.assertEqual((self.statuses()["m-7"], self.statuses()["m-8"]), ("pending", "merged_unknown"))
+        self.assertTrue(r.stdout.rstrip().splitlines()[-1].startswith("app#5"), r.stdout)   # 最后一行是交出的这个 PR
+
+    def test_odd_merge_commit_is_not_settled(self):
+        """#509 第 2 轮审查 P3-01：GitHub 回来的 mergeCommit 不是对象（空字符串、空列表、false、0）就不结算；null 照常。"""
+        self.sign()
+        for i, odd in enumerate(["", [], False, 0]):
+            self.unsettled_pr(10 + i, f"m-odd-{i}", "2026-11-06T09:00:00+08:00", state="MERGED", mergeCommit=odd)
+        self.unsettled_pr(20, "m-null", "2026-11-06T09:00:00+08:00", state="MERGED", mergeCommit=None)
+        self.auto()
+        got = self.statuses()
+        self.assertEqual([got[f"m-odd-{i}"] for i in range(4)], ["pending"] * 4)
+        self.assertEqual(got["m-null"], "merged_unknown")
+
+    def test_bad_budget_setting_breaks_nothing(self):
+        """#509 第 2 轮审查 P3-02：预算写错（空、不是数、无穷大、负数）按默认 30 秒，巡视和交出都照常。"""
+        self.sign()
+        self.unsettled_pr(7, "m-7", "2026-11-06T09:00:00+08:00", state="MERGED", mergeCommit={"oid": "c" * 40})
+        for bad in ("", "abc", "inf", "nan", "-1"):
+            self.assertEqual(self.cli(OFFICER, "scan", env={"DT_SETTLE_OTHERS_BUDGET": bad}).returncode, 0, bad)
+        self.assertEqual(self.statuses()["m-7"], "merged_unknown")                 # 巡视照常核对
+        r = self.auto(env={"DT_SETTLE_OTHERS_BUDGET": "abc"})
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
     def test_unsure_is_reconciled_even_when_policy_off(self):
         """结果不明之后常浩关了自动合并：只读核对照做（不然这条一直挂着，日报天天报结果不明）；不合新的。"""
         self.sign()

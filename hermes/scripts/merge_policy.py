@@ -486,6 +486,18 @@ def note_once(key, day):
     return True
 
 
+def settle_cursor():
+    """会话交出时顺带核对别的 PR 的结果不明，上次核对到哪一条（记录号）。下次从它后面接着核对，到末尾再回开头，
+    排在前面、一直挂着又读得慢的记录不会让后面的永远轮不到（#509 审查 P2-02）。调用方持合并锁。"""
+    return _handoff_doc().get("settle_cursor")
+
+
+def set_settle_cursor(mid):
+    d = _handoff_doc()
+    d["settle_cursor"] = mid
+    _save_handoffs(d)
+
+
 # ---------- 命令 ----------
 
 def status(rules=None):

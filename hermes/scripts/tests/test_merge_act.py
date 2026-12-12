@@ -32,7 +32,8 @@ ACT = HERE.parent / "merge_act.py"
 #   pr revert 在 main 最新提交上做出撤回提交（以原合并提交为基的三方合并），推成 refs/pull/<新号>/head，headRefOid 是它；
 #   FAKE_DIR/revert_head 里写了提交号就用它当撤回 PR 的版本（模拟开出后、第一次读取前被人换了提交）。
 # 撤回 PR 的 createdAt 取环境里的 DT_NOW。
-# FAKE_DIR/merge_hang 里写秒数：合并接口先挂住这么久再处理（请求发出去、迟迟没回应）；revert_hang 同理，挂在开撤回 PR 上。
+# FAKE_DIR/merge_hang 里写秒数：合并接口先挂住这么久再处理（请求发出去、迟迟没回应）；revert_hang 同理，挂在开撤回 PR 上；
+# view_hang_<号> 同理，挂在读这个 PR 上（#509）。
 # pr revert（#257）：在 prs.json 里新开一个撤回 PR（号 = 原号 + 100，文件同原 PR、增删行数对调），打印它的网址；
 # FAKE_DIR/revert_fail 存在就失败。fail.json 的 view_revert 只让「号大于 100 的 PR」的 pr view 失败。
 FAKE_GH = r'''#!/usr/bin/env python3
@@ -122,6 +123,8 @@ if args[:3] == ["api", "-X", "PUT"]:
     hang("merge_hang")
 if args[:2] == ["pr", "revert"]:
     hang("revert_hang")
+if args[:2] == ["pr", "view"] and len(args) > 2:
+    hang(f"view_hang_{args[2]}")
 prs = json.loads((root / "prs.json").read_text(encoding="utf-8"))
 if args[:3] == ["api", "-X", "PUT"]:                 # REST 合并接口（按策略合并用，#260）：换成内部写法 pr apimerge <号> --repo <仓库> sha=…
     parts = args[3].split("/")

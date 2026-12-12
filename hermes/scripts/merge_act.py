@@ -63,6 +63,7 @@ import fcntl
 import hashlib
 import io
 import json
+import math
 import os
 import re
 import shutil
@@ -295,14 +296,14 @@ def _mark_owner(repo, pr, head, decision, f=None, rules=None):
 
 # ---------- 执行 ----------
 
-def gh_read(args, what, missing=None, retry=True):
+def gh_read(args, what, missing=None, retry=True, timeout=None):
     """只读的 gh 调用：网络瞬断时按 DT_GH_RETRY_WAITS 等几秒再试（默认 3 秒、5 秒各一次），别的错误不重试；
     最后还是失败就按原因类别变成 Stop。missing：GitHub 回 404 时改抛这个（不当成「找不到 PR」）。合并、留言这类写操作不走这里。
-    retry=False：只读一次，不等不重试（交出时顺带核对别的 PR 用，#509）。"""
+    retry=False：只读一次，不等不重试；timeout：这一次最多等几秒（交出时顺带核对别的 PR 用，#509）。"""
     waits = [float(x) for x in os.environ.get("DT_GH_RETRY_WAITS", "3,5").split(",") if x.strip()] if retry else []
     for tried, wait in enumerate([*waits, None]):
         try:
-            return mo.gh_json(args, what)
+            return mo.gh_json(args, what) if timeout is None else mo.gh_json(args, what, timeout=timeout)
         except mo.GhError as e:
             text = str(e).split("：", 1)[-1]              # 去掉 gh_json 加的「做什么：」前缀，只留原文
             if missing is not None and re.search(r"HTTP 404", text):
@@ -555,21 +556,28 @@ def _gh_finish(proc):
     return res
 
 
-def live_requests(grep, *needles):
+def live_requests(grep, *needles, deadline=None):
     """本机进程表里还活着、完整命令行同时含 needles 的进程号（看门进程和它起的 gh 的命令行里都带着请求的地址和参数）。
     grep：不含正则特殊字符的片段，交给 pgrep -f 粗筛；筛出来的逐个用 ps 读完整命令行再核对（一次只读一个进程，
-    命令行里有换行也不会认错行）。只用来看，不停任何进程（#260-P2-14）。
+    命令行里有换行也不会认错行）。只用来看，不停任何进程（#260-P2-14）。deadline：time.monotonic() 的截止时间，
+    每一步最多等到它（#509），到了还没查完按「查不了」返回 None。
     查不了返回 None，调用方按「证明不了请求的进程已经不在」处理，不能当成没有：pgrep 跑不了；或者 pgrep 筛出了一个
     进程、ps 却读不出它的命令行，而它又不是「确实已经没了」（#260-P1-01：ps 失败不等于没有这个进程）。"""
+    def wait():
+        left = 30 if deadline is None else min(30, deadline - time.monotonic())
+        if left <= 0:
+            raise subprocess.TimeoutExpired(PGREP, 0)
+        return left
+
     try:
-        r = subprocess.run([PGREP, "-f", grep], capture_output=True, text=True, timeout=30)
+        r = subprocess.run([PGREP, "-f", grep], capture_output=True, text=True, timeout=wait())
         if r.returncode not in (0, 1):                # 1 是一个都没筛到
             return None
         out = []
         for pid in map(int, r.stdout.split()):
             if pid == os.getpid():
                 continue
-            c = subprocess.run([PS, "-ww", "-o", "command=", "-p", str(pid)], capture_output=True, text=True, timeout=30)
+            c = subprocess.run([PS, "-ww", "-o", "command=", "-p", str(pid)], capture_output=True, text=True, timeout=wait())
             if c.returncode != 0 or not c.stdout.strip():
                 try:
                     os.kill(pid, 0)                   # 信号 0 只探测，不影响进程
@@ -1077,9 +1085,18 @@ def auto_try(repo, pr, by, rules, want=None, register=True):
 
 
 SETTLE_HOLD = 600      # 秒。结果不明的请求发出后过了这么久还没结清，开始每天提醒常浩；重新开撤回 PR 前的静默期也是它
-# 秒。会话交出时顺带核对别的 PR 的结果不明，总共最多花这么久（#509 审查 P2-02）：在合并锁里，又是 PAIOS 等着的调用（默认 300 秒），
-# 不能让几条读不到的旧记录拖住这次交出。超了的留到下一次交出或巡视再核对。
-OTHERS_BUDGET = float(os.environ.get("DT_SETTLE_OTHERS_BUDGET", "30"))
+OTHERS_BUDGET = 30.0   # 秒，见 others_budget()
+
+
+def others_budget():
+    """会话交出时顺带核对别的 PR 的结果不明，总共最多花几秒（#509 审查 P2-02）：在合并锁里，又是 PAIOS 等着的调用（默认 300 秒），
+    不能让几条读不到的旧记录拖住这次交出。超了的留到下一次交出或巡视再核对。DT_SETTLE_OTHERS_BUDGET 可改；写的不是
+    有限的非负数就按默认（用到时才读：写错了也不影响巡视和这个 PR 自己的核对，审查 P3-02）。"""
+    try:
+        v = float(os.environ.get("DT_SETTLE_OTHERS_BUDGET", OTHERS_BUDGET))
+    except ValueError:
+        return OTHERS_BUDGET
+    return v if math.isfinite(v) and v >= 0 else OTHERS_BUDGET
 
 
 def _age(stamp):
@@ -1089,8 +1106,9 @@ def _age(stamp):
 def reconcile_unsettled(repo=None, pr=None, remind=True, skip=None, budget=None):
     """上次结果不明的合并（只记了要合、或记了 unsure）：只读核对，从不重发，也不停任何进程（调用方持 MP.locked()）。
     和策略现在开没开无关。合并官巡视和每次会话交出（cmd_auto，#509）都调它核对全部。
-    skip：(仓库, 号)，这一个不核对（调用方刚单独核对过）；budget：秒，总共最多花这么久，并且每条只读一次、不重试
-    （交出时顺带核对别的 PR 用）；没核对到的保持原状，下次再核对。repo、pr：只核对这一个 PR；remind=False 时不发每天一次的提醒（会话当场核对用）。
+    skip：(仓库, 号)，这一个不核对（调用方刚单独核对过）。budget：秒（交出时顺带核对别的 PR 用）：查进程、读 GitHub 每一步
+    都只等到截止时间，每条只读一次、不重试；从上次核对到的那条后面接着核对（MP.settle_cursor），到末尾再回开头；
+    没核对到的保持原状，下次再核对。巡视不传 budget：照旧从头核对全部、照常重试。repo、pr：只核对这一个 PR；remind=False 时不发每天一次的提醒（会话当场核对用）。
     核对只能看到 PR 现在的状态，证明不了是谁合的。同步合并接口也没有「这次请求在 GitHub 那头已经结束」的凭据可取：
     本机进程没了、过了多久，都不等于 GitHub 不会再处理它（#260-P1-01）。所以只在下面两种有远端依据的情况下结算：
       PR 已合并 → merged_unknown（已合并、来源不明）：不算按策略合并，不能用撤回口令；
@@ -1107,21 +1125,35 @@ def reconcile_unsettled(repo=None, pr=None, remind=True, skip=None, budget=None)
         if remind and _age(m["at"]) >= SETTLE_HOLD and MP.note_once(f"{kind}:{m['id']}", day):
             said.append(text)
 
-    start = time.monotonic()
-    for m in MP.unsettled(repo, pr):
-        if skip and (m["repo"], str(m["pr"])) == skip:
-            continue
-        if budget is not None and time.monotonic() - start >= budget:
-            break                                          # 这次的预算用完了：剩下的保持结果不明，下次再核对
+    todo = [m for m in MP.unsettled(repo, pr) if not (skip and (m["repo"], str(m["pr"])) == skip)]
+    deadline = None
+    if budget is not None:
+        deadline = time.monotonic() + budget
+        ids = [m["id"] for m in todo]
+        cur = MP.settle_cursor()
+        if cur in ids:                                     # 从上次核对到的那条后面接着来，到末尾再回开头
+            i = ids.index(cur) + 1
+            todo = todo[i:] + todo[:i]
+    left = lambda: None if deadline is None else deadline - time.monotonic()  # noqa: E731
+    for m in todo:
+        if deadline is not None and left() <= 0:
+            break                                          # 这次的时间用完了：剩下的保持结果不明，下次再核对
         ref = f"{m['repo'].split('/')[-1]}#{m['pr']}@{str(m['head'])[:7]}"
-        alive = live_requests(f"pulls/{m['pr']}/merge", f"repos/{m['repo']}/pulls/{m['pr']}/merge", f"sha={m['head']}")
+        alive = live_requests(f"pulls/{m['pr']}/merge", f"repos/{m['repo']}/pulls/{m['pr']}/merge", f"sha={m['head']}",
+                              deadline=deadline)
+        if deadline is not None:
+            if left() <= 0:
+                break                                      # 查进程就用完了时间：这条没核对，下次从它开始
+            MP.set_settle_cursor(m["id"])                  # 这条算轮到过了：读不读得到，下次都从它后面接着来
         try:                                               # 先查进程、后读 PR：读到的状态一定不早于这次进程检查
             after = gh_read(["pr", "view", str(m["pr"]), "--repo", m["repo"], "--json", "state,mergeCommit,headRefOid"],
-                            "只读核对", retry=budget is None)
+                            "只读核对", retry=deadline is None,
+                            timeout=None if deadline is None else min(mo.TIMEOUT, max(left(), 0.1)))
         except Stop:
             continue                                       # 这一轮读不到，下一轮再核对
-        if not isinstance(after, dict) or not isinstance(after.get("mergeCommit") or {}, dict):
-            continue                                       # 读回来的样子不对（#509 审查 P3-02）：没有依据，不结算，下一轮再核对
+        commit = after.get("mergeCommit") if isinstance(after, dict) else None
+        if not isinstance(after, dict) or not (commit is None or isinstance(commit, dict)):
+            continue                                       # 读回来的样子不对（#509 审查 P3）：没有依据，不结算，下一轮再核对
         state, now_head = after.get("state"), after.get("headRefOid")
         if state == "MERGED":
             MP.append({"event": "merged_unknown", "id": m["id"], "head_now": now_head,
@@ -1277,7 +1309,7 @@ def cmd_auto(ref, by):
         if pending:
             for line in reconcile_unsettled(repo, pr, remind=False):
                 print(line)
-        for line in reconcile_unsettled(remind=False, skip=(repo, pr), budget=OTHERS_BUDGET):
+        for line in reconcile_unsettled(remind=False, skip=(repo, pr), budget=others_budget()):
             print(line)
         known = MP.find_merged(repo, pr, statuses=("merged_unknown",))
         if known:                                          # 核对出来已经合并了（来源不明）：没有可合的，不登记交出（#509 审查 P2-01）
