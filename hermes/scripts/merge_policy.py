@@ -337,6 +337,19 @@ def merges(path=None):
     return sorted(by.values(), key=lambda r: r["at"])
 
 
+def ledger_problem(path=None):
+    """合并账本完不完整（#509 第 7 轮审查）：有读不出的行、缺记录号的「要合」、找不到「要合」的请求起点或结果，
+    都可能正好是某次已经发出的合并请求，账本里却看不到它结果不明。有就返回说明，没有返回 None。
+    调用方（merge_act.auto_try）据此不发新的合并请求，只读核对照做；要人在电脑上核对账本后处理。"""
+    recs, bad = lines(path)
+    intents = {r.get("id") for r in recs if r["event"] == "intent" and r.get("id")}
+    no_id = sum(1 for r in recs if r["event"] == "intent" and not r.get("id"))
+    orphan = sum(1 for r in recs if r["event"] in ("started", *DONE) and r.get("id") not in intents)
+    why = [f"有 {bad} 行读不出" if bad else "", f"有 {no_id} 条「要合」缺记录号" if no_id else "",
+           f"有 {orphan} 条请求起点或结果找不到它的「要合」" if orphan else ""]
+    return "，".join(w for w in why if w) or None
+
+
 def unsettled(repo=None, pr=None):
     """结果不明的合并：记了要合却没有结果，或结果就是 unsure。这些 PR 不再自动重试。"""
     return [m for m in merges() if m["status"] in ("pending", "unsure")
@@ -455,10 +468,17 @@ def unknown_bypasses():
 
 # ---------- 交出登记 ----------
 
+CURSOR_ID = re.compile(r"m-[0-9A-Za-z-]{1,64}\Z")   # 游标里的记录号只认这个样子（#509 第 6、7 轮审查：编码不了的字符写不回去）
+
+
 def _handoff_doc():
     d = _read_json(home() / "handoffs.json", lambda: {"handoffs": []})
     if not isinstance(d.get("handoffs"), list):
         raise Rejected("handoffs.json 结构不对，要人工核对")
+    cur = d.get("settle_cursor")                            # 游标坏了就去掉（只是轮转进度），别让它把登记、提醒一起写不回去
+    if cur is not None and not (isinstance(cur, dict) and all(
+            isinstance(cur.get(k), str) and CURSOR_ID.match(cur[k]) for k in ("head", "upto"))):
+        d.pop("settle_cursor")
     return d
 
 

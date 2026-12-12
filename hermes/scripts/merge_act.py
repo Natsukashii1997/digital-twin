@@ -869,6 +869,9 @@ def cmd_merge(ref):
     if gap:
         raise Stop(gap, "在电脑上交给 Claude 会话处理")
     path, main = project_of(card["repo"])
+    broken = MP.ledger_problem()
+    if broken:                                              # 账本不完整：可能漏了这个 PR 结果不明的合并（#509 第 7 轮审查）
+        raise Stop(f"合并账本不完整（{broken}），可能漏了上一次结果不明的合并", "在电脑上交给 Claude 会话核对账本")
     if MP.unsettled(card["repo"], card["pr"]):
         raise Stop("这个 PR 上一次按策略合并结果不明，还没核对清楚",
                    "先到 GitHub 上看它合上没有：已经合上就不用再点；还开着的话，请开 PR 的会话推一个新提交，等新卡片再决定")
@@ -977,6 +980,10 @@ def auto_try(repo, pr, by, rules, want=None, register=True):
     gap = mo.coverage_gap(rules, repo)
     if gap:
         return _res("uncovered", f"{ref} 没合并：{gap}。仍等常浩说合并。")
+    broken = MP.ledger_problem()
+    if broken:                                              # 账本不完整：可能漏了结果不明的合并，不发新的请求（#509 第 7 轮审查）
+        return _res("frozen", f"{ref} 没合并：合并账本不完整（{broken}），可能漏了上一次结果不明的合并，先不发新的合并请求。"
+                              "只读核对照做；请在电脑上交给 Claude 会话核对账本（merge_policy.py status）。")
     if MP.unsettled(repo, pr):
         return _res("frozen", f"{ref} 没合并：上一次按策略合并结果不明，还没核对清楚。合并官巡视时只读核对，不会重发，这期间不要另外合并。"
                               "PR 一直开着、版本没变的不会自己放开：要合就给它推一个新提交，再重新交出。")
@@ -1087,7 +1094,7 @@ def auto_try(repo, pr, by, rules, want=None, register=True):
 SETTLE_HOLD = 600      # 秒。结果不明的请求发出后过了这么久还没结清，开始每天提醒常浩；重新开撤回 PR 前的静默期也是它
 OTHERS_BUDGET = 30.0   # 秒，见 others_budget()
 MIN_TURN = 1.0         # 秒。顺带核对的预算不到这么多就不核对、也不轮换打头（#509 第 4 轮审查 P2-02）
-CURSOR_ID = re.compile(r"m-[0-9A-Za-z-]{1,64}\Z")   # 游标里的记录号只认这个样子（第 6 轮审查 P3-01：编码不了的字符写不回去）
+CURSOR_ID = MP.CURSOR_ID
 
 
 def others_budget():

@@ -965,17 +965,55 @@ class Auto(Fixture, unittest.TestCase):
         self.assertEqual([c for c in self.merges_called() if "pulls/7/merge" in " ".join(c)], [])
 
     def test_torn_tail_does_not_swallow_the_next_intent(self):
-        """#509 第 5 轮审查 P1-01：账本最后一行没写完（进程中途没了）时，下一条「要合」不能被拖成坏行：那样这次合并
-        请求在账本里「消失」，挡不住巡视重发、也不占名额。"""
+        """#509 第 5～7 轮审查：账本最后一行没写完（进程中途没了、断在半个汉字上）时，下一行不会被拖成坏行（先补换行）；
+        账本有读不出的行就不发新的合并请求（那一行可能正是某次已发出请求的「要合」），只读核对照做。"""
         self.sign()
         self.dir.mkdir(exist_ok=True)
         (self.dir / "auto-merges.jsonl").write_bytes('{"schema": "dt-merge-auto/1", "why": "只读'.encode() + "核".encode()[:2])  # 断在半个汉字
-        self.gh_fails(merge={"n": 1, "msg": "x"})                                  # 合并请求结果不明
-        self.assertIn("结果不明", self.auto().stdout)
-        self.assertEqual([m["pr"] for m in self.mp(MP.unsettled)], ["5"])          # 「要合」读得出来：挡着、占名额
-        self.assertEqual(self.mp(MP.lines)[1], 1)                                  # 只坏那半行
+        r = self.auto()
+        self.assertIn("合并账本不完整（有 1 行读不出）", r.stdout)
+        self.assertEqual((self.merges_called(), self.state()), ([], "OPEN"))
         self.scan()
-        self.assertEqual(len(self.merges_called()), 1)                             # 巡视不重发
+        self.assertEqual(self.merges_called(), [])                                 # 巡视也不发
+        with unittest.mock.patch.dict(os.environ, {"DT_MERGE_DIR": str(self.dir)}):
+            MP.append({"event": "bypass", "repo": "o/app", "pr": "1"})             # 再写一行：不会和残行粘在一起
+        self.assertEqual((len(self.mp(MP.lines)[0]), self.mp(MP.lines)[1]), (1, 1))
+
+    def test_orphan_result_blocks_new_requests(self):
+        """#509 第 7 轮审查：「要合」那行坏了（只坏一个字节）、它的请求起点还在：不能当成没这回事再发一次。"""
+        self.sign()
+        self.dir.mkdir(exist_ok=True)
+        intent = json.dumps({"schema": "dt-merge-auto/1", "event": "intent", "id": "m-x", "repo": "o/app", "pr": "5",
+                             "head": self.head, "title": "标题", "at": "2026-11-07T09:00:00+08:00"}, ensure_ascii=False).encode()
+        started = json.dumps({"schema": "dt-merge-auto/1", "event": "started", "id": "m-x", "pid": 1, "limit": 60,
+                              "at": "2026-11-07T09:00:00+08:00"}).encode()
+        (self.dir / "auto-merges.jsonl").write_bytes(intent.replace("标".encode(), b"\xe6\xa0") + b"\n" + started + b"\n")
+        r = self.auto()
+        self.assertIn("合并账本不完整", r.stdout)
+        self.assertIn("找不到它的「要合」", r.stdout)
+        self.scan()
+        self.assertEqual(self.merges_called(), [])
+
+    def test_card_merge_also_stops_on_broken_ledger(self):
+        """#509 第 7 轮审查 P1-01：飞书卡片合并（merge_act merge）这个发请求的入口也认账本完不完整。"""
+        self.scan()                                                                # 策略没开：发卡片
+        self.dir.mkdir(exist_ok=True)
+        (self.dir / "auto-merges.jsonl").write_bytes(b'{"event": "intent", "id": "m-x", "title": "\xff"}\n')
+        r = self.cli(ACT, "merge", self.ref)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("合并账本不完整", r.stdout)
+        self.assertEqual([c for c in self.calls() if c[:2] == ["pr", "merge"]], [])
+        self.assertEqual(self.state(), "OPEN")
+
+    def test_bad_cursor_is_dropped_everywhere(self):
+        """#509 第 7 轮审查 P3-01：游标坏了（编码不了的字符）时，没有别的待核对记录、预算不够、只改交出登记的路径也照常写得回去。"""
+        self.sign()
+        self.dir.mkdir(exist_ok=True)
+        for budget in ("30", "0.05"):
+            (self.dir / "handoffs.json").write_text(json.dumps({"handoffs": [], "settle_cursor": {"head": "m-1", "upto": "m-2\ud800"}}))
+            r = self.auto("app#5", env={"DT_SETTLE_OTHERS_BUDGET": budget})
+            self.assertNotIn("UnicodeEncodeError", r.stdout + r.stderr)
+            self.assertNotIn("settle_cursor", json.loads((self.dir / "handoffs.json").read_text()))
 
     def test_undecodable_line_is_bad_not_rewritten(self):
         """#509 第 6 轮审查 P2-01：解不了码的那一行算坏行（不拿替换符凑成一条「有效」记录），别的行照常读。"""
