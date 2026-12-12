@@ -95,7 +95,7 @@ single-context：根目录 `GLOSSARY.md` 与 `docs/adr/`，用到时再建。见
 ## 规则
 
 - **底层框架以 PAIOS 为准**（常浩 2026-12-06 定）：PAIOS 仓库的 `docs/最终施工方案.md`（施工依据）和 `docs/原始总纲.md`。本仓库的《个人 AI 底层架构总纲 v2.3》、总纲对照、八块协议设计、DT-ORC 工程基线（`docs/DT-ORC/ARCHITECTURE.md`）12-06 起冻结归档，只查历史，不再按它们改代码。
-- **动共享件先看 PAIOS**：改 `merge_act.py` 的命令和退出码、`projects.json` 的字段、飞书发信配置的位置和格式之前，先在 PAIOS 仓库里搜调用方（`workflows/paios.ts`、`workbench/server.mjs`、`verify/check.mjs`），同一批改完（全局规则第 3 节「换接口同批迁完」）。
+- **动共享件先看 PAIOS**：改 `merge_act.py` 的命令和退出码、`projects.json` 的字段、飞书发信配置的位置和格式之前，先在 PAIOS 仓库里搜调用方（`workflows/paios.ts`、`workbench/server.mjs`、`verify/check.mjs`），同一批改完。
 - **改了源文件要同步到安装位置**，并在 CURRENT 里写明。Hermes 的技能、SOUL 改了要重启网关：`launchctl kickstart -k gui/$(id -u)/ai.hermes.gateway`。
 - **技能以安装副本为准**（常浩 2026-11-20「全部放开，hermes自己改了就算」）：猛鬼兽、亚古兽改技能不用问。Claude / Codex 要改技能时，先把安装副本和仓库比一遍，有自改就原样收回仓库，再在上面改、装回；不拿仓库版整份覆盖安装副本。脚本、提示词、工作规程照旧以仓库为准。
 - 改 Hermes 设置用 `hermes config set`（会自动备份），不直接改 YAML。
