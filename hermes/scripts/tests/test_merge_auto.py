@@ -793,7 +793,7 @@ class Auto(Fixture, unittest.TestCase):
         self.assertEqual(self.mp(MP.merged_count, day), 1)                         # 改之前：没结清，天天占一个名额
         r = self.auto()                                                            # 交出的是别的 PR（app#5），不跑巡视
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn("只读核对：app#7", r.stdout)
+        self.assertIn("顺带只读核对：app#7", r.stdout)
         self.assertIn("来源不明", r.stdout)
         got = {m["id"]: m["status"] for m in self.mp(MP.merges)}
         self.assertEqual(got["m-7"], "merged_unknown")
@@ -836,7 +836,7 @@ class Auto(Fixture, unittest.TestCase):
         self.assertEqual(views7(), before)
         self.assertEqual({m["id"]: m["status"] for m in self.mp(MP.merges)}["m-7"], "pending")
         r = self.auto("app#5")                                                     # 默认预算：结清
-        self.assertIn("只读核对：app#7", r.stdout)
+        self.assertIn("顺带只读核对：app#7", r.stdout)
         self.assertEqual({m["id"]: m["status"] for m in self.mp(MP.merges)}["m-7"], "merged_unknown")
 
     def unsettled_pr(self, number, mid, at, **kw):
@@ -866,9 +866,39 @@ class Auto(Fixture, unittest.TestCase):
         self.assertEqual(self.statuses(), {"m-7": "pending", "m-8": "pending", **{
             m["id"]: m["status"] for m in self.mp(MP.merges) if m["pr"] == "5"}})  # 时间耗在 PR 7 上，PR 8 这次没轮到
         r = self.auto("app#5", env={"DT_SETTLE_OTHERS_BUDGET": "2"})              # 下一次交出：从 PR 7 后面接着来
-        self.assertIn("只读核对：app#8", r.stdout)
+        self.assertIn("顺带只读核对：app#8", r.stdout)
         self.assertEqual((self.statuses()["m-7"], self.statuses()["m-8"]), ("pending", "merged_unknown"))
         self.assertTrue(r.stdout.rstrip().splitlines()[-1].startswith("app#5"), r.stdout)   # 最后一行是交出的这个 PR
+
+    def test_every_other_record_gets_a_full_budget_turn(self):
+        """#509 第 3 轮审查 P2-01：轮流打头。
+        A：排第一的一直开着、读得慢，第二条每次只剩一点时间：下一次换第二条打头、拿满预算，结清。
+        C：交出的就是游标那条附近的 PR（轮流交出 #7、#9）：位置按全部记录算，不因为跳过交出的这个而回到开头。"""
+        self.sign()
+        self.unsettled_pr(7, "m-20261106090000-a7", "2026-11-06T09:00:00+08:00")
+        self.unsettled_pr(8, "m-20261106100000-a8", "2026-11-06T10:00:00+08:00", state="MERGED", mergeCommit={"oid": "c" * 40})
+        (self.fake / "view_hang_7").write_text("1.6")
+        (self.fake / "view_hang_8").write_text("1.2")
+        budget = {"DT_SETTLE_OTHERS_BUDGET": "2"}
+        self.auto(env=budget)                                                      # #7 打头用掉 1.6 秒，#8 只剩 0.4 秒读不完
+        self.assertEqual(self.statuses()["m-20261106100000-a8"], "pending")
+        r = self.auto("app#5", env=budget)                                         # 换 #8 打头，拿满 2 秒
+        self.assertIn("顺带只读核对：app#8", r.stdout)
+        self.assertEqual(self.statuses()["m-20261106100000-a8"], "merged_unknown")
+
+    def test_rotation_survives_handing_off_the_cursor_pr(self):
+        self.sign()
+        self.unsettled_pr(7, "m-20261106090000-a7", "2026-11-06T09:00:00+08:00")
+        self.unsettled_pr(9, "m-20261106093000-a9", "2026-11-06T09:30:00+08:00")
+        self.unsettled_pr(8, "m-20261106100000-a8", "2026-11-06T10:00:00+08:00", state="MERGED", mergeCommit={"oid": "c" * 40})
+        (self.fake / "view_hang_7").write_text("2.5")
+        (self.fake / "view_hang_9").write_text("2.5")
+        budget = {"DT_SETTLE_OTHERS_BUDGET": "1.5"}
+        self.auto("app#7", env=budget)                                             # 跳过 #7，#9 打头，读不完
+        self.assertEqual(self.statuses()["m-20261106100000-a8"], "pending")
+        r = self.auto("app#9", env=budget)                                         # 从 #9 后面开始：#8 打头，结清
+        self.assertIn("顺带只读核对：app#8", r.stdout)
+        self.assertEqual(self.statuses()["m-20261106100000-a8"], "merged_unknown")
 
     def test_odd_merge_commit_is_not_settled(self):
         """#509 第 2 轮审查 P3-01：GitHub 回来的 mergeCommit 不是对象（空字符串、空列表、false、0）就不结算；null 照常。"""

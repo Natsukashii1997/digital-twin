@@ -1107,8 +1107,10 @@ def reconcile_unsettled(repo=None, pr=None, remind=True, skip=None, budget=None)
     """上次结果不明的合并（只记了要合、或记了 unsure）：只读核对，从不重发，也不停任何进程（调用方持 MP.locked()）。
     和策略现在开没开无关。合并官巡视和每次会话交出（cmd_auto，#509）都调它核对全部。
     skip：(仓库, 号)，这一个不核对（调用方刚单独核对过）。budget：秒（交出时顺带核对别的 PR 用）：查进程、读 GitHub 每一步
-    都只等到截止时间，每条只读一次、不重试；从上次核对到的那条后面接着核对（MP.settle_cursor），到末尾再回开头；
-    没核对到的保持原状，下次再核对。巡视不传 budget：照旧从头核对全部、照常重试。repo、pr：只核对这一个 PR；remind=False 时不发每天一次的提醒（会话当场核对用）。
+    都只等到截止时间，每条只读一次、不重试；轮流打头：这一次从上一次打头的那条后面开始（MP.settle_cursor 记打头的那条，
+    位置按全部结果不明的记录算，再跳过 skip），到末尾再回开头，每条都会轮到打头、拿满整个预算（#509 第 3 轮审查 P2-01）；
+    时间剩下的再接着核对后面的；没核对到的保持原状，下次再核对；结论只说一句短话（不带操作指示，审查 P3-02）。
+    巡视不传 budget：照旧从头核对全部、照常重试、不碰游标。repo、pr：只核对这一个 PR；remind=False 时不发每天一次的提醒（会话当场核对用）。
     核对只能看到 PR 现在的状态，证明不了是谁合的。同步合并接口也没有「这次请求在 GitHub 那头已经结束」的凭据可取：
     本机进程没了、过了多久，都不等于 GitHub 不会再处理它（#260-P1-01）。所以只在下面两种有远端依据的情况下结算：
       PR 已合并 → merged_unknown（已合并、来源不明）：不算按策略合并，不能用撤回口令；
@@ -1125,15 +1127,17 @@ def reconcile_unsettled(repo=None, pr=None, remind=True, skip=None, budget=None)
         if remind and _age(m["at"]) >= SETTLE_HOLD and MP.note_once(f"{kind}:{m['id']}", day):
             said.append(text)
 
-    todo = [m for m in MP.unsettled(repo, pr) if not (skip and (m["repo"], str(m["pr"])) == skip)]
+    todo = MP.unsettled(repo, pr)
     deadline = None
     if budget is not None:
         deadline = time.monotonic() + budget
-        ids = [m["id"] for m in todo]
-        cur = MP.settle_cursor()
-        if cur in ids:                                     # 从上次核对到的那条后面接着来，到末尾再回开头
-            i = ids.index(cur) + 1
-            todo = todo[i:] + todo[:i]
+        todo = sorted(todo, key=lambda m: str(m["id"]))     # 记录号带着时间，按它排：游标那条结清了也找得到它原来的位置
+        cur = str(MP.settle_cursor() or "")
+        i = next((k for k, m in enumerate(todo) if str(m["id"]) > cur), 0)
+        todo = todo[i:] + todo[:i]                         # 从上一次打头的那条后面开始，到末尾再回开头
+    todo = [m for m in todo if not (skip and (m["repo"], str(m["pr"])) == skip)]
+    if deadline is not None and todo:
+        MP.set_settle_cursor(todo[0]["id"])                # 先记下这次谁打头：查进程、读 GitHub 用完了时间，下次也换下一条打头
     left = lambda: None if deadline is None else deadline - time.monotonic()  # noqa: E731
     for m in todo:
         if deadline is not None and left() <= 0:
@@ -1141,14 +1145,12 @@ def reconcile_unsettled(repo=None, pr=None, remind=True, skip=None, budget=None)
         ref = f"{m['repo'].split('/')[-1]}#{m['pr']}@{str(m['head'])[:7]}"
         alive = live_requests(f"pulls/{m['pr']}/merge", f"repos/{m['repo']}/pulls/{m['pr']}/merge", f"sha={m['head']}",
                               deadline=deadline)
-        if deadline is not None:
-            if left() <= 0:
-                break                                      # 查进程就用完了时间：这条没核对，下次从它开始
-            MP.set_settle_cursor(m["id"])                  # 这条算轮到过了：读不读得到，下次都从它后面接着来
+        if deadline is not None and left() < 0.1:
+            break                                          # 查进程就用完了时间：这条这次不读 GitHub
         try:                                               # 先查进程、后读 PR：读到的状态一定不早于这次进程检查
             after = gh_read(["pr", "view", str(m["pr"]), "--repo", m["repo"], "--json", "state,mergeCommit,headRefOid"],
                             "只读核对", retry=deadline is None,
-                            timeout=None if deadline is None else min(mo.TIMEOUT, max(left(), 0.1)))
+                            timeout=None if deadline is None else min(mo.TIMEOUT, left()))
         except Stop:
             continue                                       # 这一轮读不到，下一轮再核对
         commit = after.get("mergeCommit") if isinstance(after, dict) else None
@@ -1159,7 +1161,8 @@ def reconcile_unsettled(repo=None, pr=None, remind=True, skip=None, budget=None)
             MP.append({"event": "merged_unknown", "id": m["id"], "head_now": now_head,
                        "merge_commit": (after.get("mergeCommit") or {}).get("oid")})
             MP.drop_handoff(m["repo"], m["pr"])
-            said.append(f"只读核对：{ref} 现在已合并，但证明不了是这次按策略合的（合并请求发出后没拿到确定结果，别处也可能合了它）。"
+            said.append(f"顺带只读核对：{ref} 已合并，记成「已合并、来源不明」（记录 {m['id']}）。" if deadline is not None else
+                        f"只读核对：{ref} 现在已合并，但证明不了是这次按策略合的（合并请求发出后没拿到确定结果，别处也可能合了它）。"
                         "记成「已合并、来源不明」：不算按策略合并，不能用撤回口令，要撤回在电脑上处理。")
         elif alive is None:
             once("ps", m, f"只读核对：{ref} 没合并，但本机进程表查不了，证明不了那次合并请求的进程已经不在。先一直按结果不明挂着，"
@@ -1177,6 +1180,9 @@ def reconcile_unsettled(repo=None, pr=None, remind=True, skip=None, budget=None)
             MP.append({"event": "not_merged", "id": m["id"], "state_now": state, "head_now": now_head,
                        "why": f"只读核对：PR 现在是 {state}，版本 {str(now_head)[:7]}（那次请求绑的是 {str(m['head'])[:7]}）；本机已没有这次合并请求的进程"})
             MP.drop_handoff(m["repo"], m["pr"])
+            if deadline is not None:
+                said.append(f"顺带只读核对：{ref} 没合上（PR 现在是 {state}），记成没合上（记录 {m['id']}）。")
+                continue
             said.append(f"只读核对：{ref} 没合上（PR 现在是 {state}，版本 {str(now_head)[:7]}）。不会自动重试：还要合的话，请开 PR 的会话看过现在的版本后，写明版本号重新交出（merge_act.py auto 仓库#号@版本前缀）。")
     return said
 
