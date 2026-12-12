@@ -18,6 +18,7 @@ sys.path.insert(0, str(HERE))
 import merge_officer as mo  # noqa: E402
 import merge_policy as MP  # noqa: E402
 from test_merge_act import ACT, OFFICER, Fixture, sh  # noqa: E402
+MP_CLI = HERE.parent / "merge_policy.py"
 
 EOF_NET = 'Post "https://api.github.com/graphql": EOF'
 
@@ -1014,6 +1015,57 @@ class Auto(Fixture, unittest.TestCase):
             r = self.auto("app#5", env={"DT_SETTLE_OTHERS_BUDGET": budget})
             self.assertNotIn("UnicodeEncodeError", r.stdout + r.stderr)
             self.assertNotIn("settle_cursor", json.loads((self.dir / "handoffs.json").read_text()))
+
+    def ledger_rows(self, *rows):
+        self.dir.mkdir(exist_ok=True)
+        base = {"schema": "dt-merge-auto/1", "at": "2026-11-07T09:00:00+08:00"}
+        (self.dir / "auto-merges.jsonl").write_text("".join(json.dumps({**base, **r}, ensure_ascii=False) + "\n" for r in rows))
+
+    def test_ledger_identity_problems_block_new_requests(self):
+        """#509 第 8 轮审查 P1-01、P1-02、P2-01：记录号重复、同一次合并的结果前后矛盾、「要合」的网址和 PR 号对不上、
+        记录号不是字符串，都算账本不完整：交出、巡视、卡片都不发新的合并请求，也不整轮出错。"""
+        intent = {"event": "intent", "id": "m-a", "repo": "o/app", "pr": "5", "head": self.head, "title": "PR 5",
+                  "url": "https://github.com/o/app/pull/5"}
+        cases = {
+            "记录号重复": [intent, {"event": "started", "id": "m-a"}, {"event": "unsure", "id": "m-a"},
+                       {**intent, "pr": "6", "head": "6" * 40, "url": "https://github.com/o/app/pull/6"},
+                       {"event": "failed", "id": "m-a"}],
+            "结果前后矛盾": [intent, {"event": "started", "id": "m-a"}, {"event": "unsure", "id": "m-a"},
+                        {"event": "failed", "id": "m-a"}],
+            "对不上": [{**intent, "pr": "4"}, {"event": "started", "id": "m-a"}, {"event": "unsure", "id": "m-a"}],
+            "读不出": [{**intent, "id": ["m-a"]}, {"event": "started", "id": "m-a"}],
+        }
+        self.sign()
+        for want, rows in cases.items():
+            self.ledger_rows(*rows)
+            r = self.auto()
+            self.assertIn("合并账本不完整", r.stdout, want)
+            self.assertIn(want, r.stdout, want)
+            self.scan()
+            self.assertEqual(self.merges_called(), [], want)
+        self.assertEqual(self.state(), "OPEN")
+
+    def test_handoff_head_contradiction_is_not_settled(self):
+        """#509 第 8 轮审查 P1-02：账本里这次请求的版本坏成了另一个合法提交号，交出登记还是原版本：对不上就不结算成「没合上」
+        （不然会放开重新交出、对同一版本再发一次请求）。"""
+        self.sign()
+        self.ledger_rows({"event": "intent", "id": "m-a", "repo": "o/app", "pr": "5", "head": "c" * 40, "title": "PR 5"},
+                         {"event": "started", "id": "m-a"}, {"event": "unsure", "id": "m-a"})
+        (self.dir / "handoffs.json").write_text(json.dumps({"handoffs": [
+            {"repo": "o/app", "pr": "5", "head": self.head, "by": "会话", "at": "2026-11-07T09:00:00+08:00"}]}))
+        r = self.auto(f"app#5@{self.head[:7]}")
+        self.assertEqual(self.statuses()["m-a"], "unsure")
+        self.assertEqual(self.merges_called(), [], r.stdout)
+
+    def test_patrol_and_status_say_why_ledger_blocks(self):
+        """#509 第 8 轮审查 P2-02：账本不完整时巡视每天说一次为什么，status 也写出来。"""
+        self.sign()
+        self.ledger_rows({"event": "unsure", "id": "m-gone"})
+        out = self.scan().stdout
+        self.assertIn("合并账本不完整", out)
+        self.assertNotIn("合并账本不完整", self.scan().stdout)                       # 同一天不重复
+        st = self.cli(MP_CLI, "status").stdout
+        self.assertIn("合并账本不完整（有 1 条请求起点或结果找不到它的「要合」）", st)
 
     def test_undecodable_line_is_bad_not_rewritten(self):
         """#509 第 6 轮审查 P2-01：解不了码的那一行算坏行（不拿替换符凑成一条「有效」记录），别的行照常读。"""

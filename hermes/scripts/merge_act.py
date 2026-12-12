@@ -1198,6 +1198,9 @@ def reconcile_unsettled(repo=None, pr=None, remind=True, skip=None, budget=None)
                             "不要了就关掉 PR。")
         elif not (state == "CLOSED" or (state == "OPEN" and isinstance(now_head, str) and SHA40.fullmatch(now_head))):
             continue                                       # 状态或版本没读全：没有依据，不结算，下一轮再核对
+        elif any((h["repo"], str(h["pr"])) == (m["repo"], str(m["pr"])) and h["head"] != m["head"] for h in MP.handoffs()):
+            continue                                       # 交出登记的版本和账本里这次请求的版本对不上（第 8 轮审查 P1-02）：
+            #                                                结果不明期间这个 PR 不会再登记新版本，对不上说明有一边坏了，不结算
         else:
             # 先作废交出登记、再记「没合上」（第 4 轮审查 P1-01）：两个文件分开写，反过来的话中间出错会留下「账本说结清了、
             # 交出登记却还有效」，PR 以原版本重新打开时巡视会对它再发一次合并请求。现在中间出错，记录仍是结果不明，挡着合并。
@@ -1267,6 +1270,10 @@ def auto_scan(rules, open_now, settled):
     snap = mo.trusted_roster()                             # 这一轮只取一次名册
     covered = lambda repo: not mo.coverage_gap(rules, repo, snap)  # noqa: E731
     said = reconcile_unsettled()                           # 1. 上次结果不明的：只读核对，不重发
+    broken = MP.ledger_problem()                           # 账本不完整时 auto_try 一律不发请求：这里每天说一次为什么（第 8 轮审查 P2-02）
+    if broken and MP.note_once("ledger", day):
+        said.append(f"合并账本不完整（{broken}），按策略合并和卡片合并都暂停发新的合并请求，只读核对照做。"
+                    "请在电脑上交给 Claude 会话核对账本（merge_policy.py status）。")
     since = MP.active(rules)[2]["signed_at"]               # 只算这次签了以后合的：签之前（或关着的时候）合的本来就不归策略管
     record_bypasses(rules, settled, since)                 # 2. 已合并却没经合并执行器的：留一条记录
     now_open = {(f["repo"], str(f["pr"])): f for f in open_now}
@@ -1736,7 +1743,7 @@ def main(argv=None):
     except MP.Rejected as e:
         print((f"{a.ref.strip()} " if a.cmd == "auto" else "") + f"没办成：{e}")
         return 1
-    except (mo.GhError, OSError, ValueError, KeyError, subprocess.SubprocessError) as e:
+    except (mo.GhError, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as e:
         stop = Stop(f"本机出错（{type(e).__name__}：{clip(e)}）", "在电脑上交给 Claude 会话看")
         if stop.step in ("执行合并", "合并后回读"):
             stop.verdict, stop.state = UNSURE, "合并命令可能已经发出"
