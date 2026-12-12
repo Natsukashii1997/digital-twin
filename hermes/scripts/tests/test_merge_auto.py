@@ -1045,6 +1045,14 @@ class Auto(Fixture, unittest.TestCase):
             self.assertEqual(self.merges_called(), [], want)
         self.assertEqual(self.state(), "OPEN")
 
+    def test_repo_case_in_url_does_not_block(self):
+        """#509 第 9 轮审查 P2-03：GitHub 给的网址里仓库名大小写和名册不同，执行器自己写的「要合」不能被自己判成账本不完整。"""
+        self.sign()
+        self.update_pr(url="https://github.com/O/App/pull/5")
+        self.gh_fails(merge={"n": 1, "msg": "x"})                                  # 结果不明：「要合」留在账本里
+        self.auto()
+        self.assertIsNone(self.mp(MP.ledger_problem))
+
     def test_handoff_head_contradiction_is_not_settled(self):
         """#509 第 8 轮审查 P1-02：账本里这次请求的版本坏成了另一个合法提交号，交出登记还是原版本：对不上就不结算成「没合上」
         （不然会放开重新交出、对同一版本再发一次请求）。"""

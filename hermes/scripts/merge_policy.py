@@ -57,6 +57,7 @@ import os
 import re
 import sys
 import time
+import urllib.parse
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -373,9 +374,13 @@ def intent_ok(r):
     """「要合」这一行本身说得通（#509 第 8 轮审查 P1-02）：仓库是「所有者/名字」，PR 号是不带前导零的正整数，版本是完整的
     40 位提交号，带了网址的话网址指的就是这个仓库的这个 PR。改成另一个说得通的值的，这里查不出来（见 PR 正文的已知风险）。"""
     repo, pr, head, url = r.get("repo"), str(r.get("pr")), r.get("head"), r.get("url")
-    return (bool(re.fullmatch(r"[^/\s]+/[^/\s]+", repo or "")) and bool(re.fullmatch(r"[1-9][0-9]*", pr))
-            and bool(SHA40.match(head or "")) and (not str(url or "").startswith("http")
-                                                   or str(url).rstrip("/").endswith(f"/{repo}/pull/{pr}")))
+    if not (re.fullmatch(r"[^/\s]+/[^/\s]+", repo or "") and re.fullmatch(r"[1-9][0-9]*", pr) and SHA40.match(head or "")):
+        return False
+    if not isinstance(url, str) or not url.lower().startswith("http"):
+        return True                                        # 旧记录没写网址、测试替身的网址：不核对
+    # 仓库名不分大小写（GitHub 和名册写法可能不同，第 9 轮审查 P2-03）：不然执行器会写出一条下次自己判不合格的「要合」
+    parts = urllib.parse.urlsplit(url).path.strip("/").split("/")
+    return len(parts) == 4 and "/".join(parts[:2]).lower() == repo.lower() and parts[2] == "pull" and parts[3] == pr
 
 
 def unsettled(repo=None, pr=None):
