@@ -1235,7 +1235,12 @@ def record_bypasses(rules, settled, since):
     cands = list(by_pr.values())
     if not cands and not unknown:
         return
-    timeline, why = MP.coverage_timeline(rules, since)
+    # 重签之后仍可能有旧的待核记录，时间线须覆盖最早一笔。
+    earliest = since
+    for u in unknown.values():
+        if u.get("merged_at") and MP.merged_since(earliest, u["merged_at"]):
+            earliest = u["merged_at"]
+    timeline, why = MP.coverage_timeline(rules, earliest)
     for r in cands:
         seen = r["head_sha"] == r["outcome_head"]           # 合进去的版本巡视看到过没有；没看到就不拿旧版本的判定顶（#498 审查 P2-07）
         rest = {"title": r["title"], "head": r["outcome_head"], "tier": r["tier"] if seen else "未判定",
@@ -1275,23 +1280,24 @@ def auto_scan(rules, open_now, settled):
         said.append(f"合并账本不完整（{broken}），按策略合并和卡片合并都暂停发新的合并请求，只读核对照做。"
                     "请在电脑上交给 Claude 会话核对账本（merge_policy.py status）。")
     since = MP.active(rules)[2]["signed_at"]               # 只算这次签了以后合的：签之前（或关着的时候）合的本来就不归策略管
-    record_bypasses(rules, settled, since)                 # 2. 已合并却没经合并执行器的：留一条记录
+    if not broken:
+        record_bypasses(rules, settled, since)             # 2. 已合并却没经合并执行器的：留一条记录
     now_open = {(f["repo"], str(f["pr"])): f for f in open_now}
     hand, todo = {}, []                                    # todo：这一轮要试的 (仓库, 号, 版本, 交出登记)
     for h in list(MP.handoffs()):                          # 3. 交出登记：确认 PR 关了、合了或有了新提交才作废（#260-P2-10）
         key = (h["repo"], str(h["pr"]))
         f = now_open.get(key)
-        if f is None:                                      # 不在这一轮的列表里：列表没取到、没列全，或 PR 确实不开着了。逐个核实
+        if f is None or f["head_sha"] != h["head"]:         # 锁外快照可能早于交出，逐个核实后才能作废
             try:
                 p = gh_read(["pr", "view", key[1], "--repo", key[0], "--json", "state,headRefOid"], "核实交出登记")
             except Stop:
                 continue                                   # 核实不了：登记留着，下一轮再看
-            if p.get("state") != "OPEN" or p.get("headRefOid") != h["head"]:
+            if p.get("state") not in ("OPEN", "CLOSED", "MERGED") or not mo.SHA.fullmatch(p.get("headRefOid") or ""):
+                continue
+            if p["state"] != "OPEN" or p["headRefOid"] != h["head"]:
                 MP.drop_handoff(*key)
             elif covered(h["repo"]):
                 todo.append((*key, h["head"], h))          # 还开着、版本没变，只是没列出来：照样试（auto_try 自己会完整读一遍）
-        elif f["head_sha"] != h["head"]:
-            MP.drop_handoff(*key)
         else:
             hand[key] = h
     for f in open_now:                                     # 4. 能合的合

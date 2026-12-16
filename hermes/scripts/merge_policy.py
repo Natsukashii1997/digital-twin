@@ -449,6 +449,11 @@ def coverage_timeline(rules, signed_at):
             return None, "名册提交历史翻了 10 页还没到签署之前，读不全"
         if not commits:                                    # main 上名册明明在，历史却是空的：证据对不上，不当成「当时没有覆盖」
             return None, "名册提交历史是空的"
+        # 一页可能跨过签署日数年。只解析签署后各版及签署时生效的那一版。
+        for i, (at, _) in enumerate(commits):
+            if merged_since(signed_at, at):
+                commits = commits[:i + 1]
+                break
         timeline = []
         for at, sha in reversed(commits):
             if not _roster_list(cache.get(sha)):           # 没缓存过，或缓存里这一版坏了：从 GitHub 重读（#498 审查 P2-05）
