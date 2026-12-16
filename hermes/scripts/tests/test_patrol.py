@@ -20,6 +20,7 @@ class Patrol(Fixture, unittest.TestCase):
     sign = auto.Auto.sign
     rules_now = auto.Auto.rules_now
     book = auto.Auto.book
+    gh_fails = auto.Auto.gh_fails
 
     def setUp(self):
         super().setUp()
@@ -63,6 +64,39 @@ class Patrol(Fixture, unittest.TestCase):
         self.scan()
         self.assertEqual(self.book(), [])
 
+    def test_return_is_not_a_merge_receipt(self):
+        self.scan()
+        rows = self.ledger()
+        for r in rows:
+            if r["repo"] == "o/app":
+                r["owner"] = "退回"
+        with patch.object(mo, "SHADOW", self.shadow), patch.object(mo, "LEDGER", self.shadow / "agreement.csv"):
+            mo.write_rows(rows)
+        self.update_pr(state="MERGED", mergedAt="2026-11-07T01:31:00Z")
+        self.scan()
+        self.assertEqual([e["event"] for e in self.book()], ["bypass"])
+
+    def test_unresolved_request_blocks_attribution_and_progress(self):
+        auto.Auto.unsettled_pr(self, 7, "m-7", "2026-11-07T09:00:00+08:00", state="MERGED",
+                               mergedAt="2026-11-07T01:31:00Z", mergeCommit={"oid": "c" * 40})
+        self.gh_fails(view={"n": 20, "msg": "unexpected EOF"})
+        self.scan()
+        self.assertEqual([e["event"] for e in self.book()], ["intent"])
+        self.assertNotIn("o/app", self.status()["complete"])
+        self.gh_fails(view={"n": 0, "msg": ""})
+        self.scan()
+        self.assertEqual([e["event"] for e in self.book()], ["intent", "merged_unknown"])
+
+    def test_missing_timestamp_can_be_rechecked_for_same_version(self):
+        self.update_pr(state="MERGED")
+        self.scan()
+        self.assertEqual(self.status()["status"], "partial")
+        self.update_pr(mergedAt="2026-11-07T01:31:00Z")
+        self.scan()
+        self.scan()
+        self.assertEqual([e["event"] for e in self.book()], ["bypass_unknown", "bypass"])
+        self.assertEqual(self.status()["status"], "complete")
+
     def test_silent_network_skip_is_recorded(self):
         with patch.dict(os.environ, self.env()), patch.object(mo, "SHADOW", self.shadow), \
                 patch.object(mo.netwait, "guard", side_effect=SystemExit(0)), patch.object(mo, "gh_json") as gh:
@@ -74,6 +108,23 @@ class Patrol(Fixture, unittest.TestCase):
 
 
 class ScanUnit(unittest.TestCase):
+    def test_merge_during_listing_wins_over_stale_open(self):
+        pr = dict(number=1, headRefOid="a" * 40)
+        with patch.object(mo, "gh_json", side_effect=[[dict(pr, state="OPEN")],
+                          [dict(pr, state="MERGED", mergedAt="2026-11-07T02:00:00Z")]]):
+            opened, merged = mo._discover("o/app", mo.netwait.Budget(0), "2026-11-07T01:00:00Z")
+            self.assertFalse(opened)
+            self.assertEqual(len(merged), 1)
+
+    def test_merged_cap_splits_window_and_overlaps_no_rows(self):
+        def item(i):
+            return dict(number=i, headRefOid=str(i) * 40, state="MERGED", mergedAt=f"2026-11-07T0{i}:00:00Z")
+        with patch.object(mo, "OPEN_LIMIT", 2), patch.object(mo, "now", return_value="2026-11-07T03:00:00Z"), \
+                patch.object(mo, "gh_json", side_effect=[[], [item(1), item(2)], [item(1)], [item(2)]]) as gh:
+            _, merged = mo._discover("o/app", mo.netwait.Budget(0), "2026-11-07T00:00:00Z")
+            self.assertEqual([p["number"] for p in merged], [1, 2])
+            self.assertIn("..", gh.call_args_list[-1].args[0][-1])
+
     def test_transient_only_and_bounded(self):
         budget = mo.netwait.Budget(5, 1, sleep=lambda _: None)
         with patch.object(mo, "gh_json", side_effect=[mo.GhError("unexpected EOF"), []]) as gh:

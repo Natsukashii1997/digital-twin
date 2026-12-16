@@ -60,6 +60,20 @@ class Daily(unittest.TestCase):
         self.assertIn("冲突", str(risks))
         self.assertIn("needs-info", str(risks))
 
+    def test_uncertain_pause_is_a_clue_and_cannot_hide_exception(self):
+        self.assertTrue(self.queue(self.project(body="Closes #1，原来暂不合并，现已恢复"))[0])
+        r = self.project(body="Closes #1 先不送审、不合并")
+        got, notes = self.queue(r)
+        self.assertFalse(got)
+        self.assertIn("暂缓", str(notes))
+        self.assertIn("needs-info", str(notes))
+
+    def test_corrupt_agreement_preserves_exceptions(self):
+        (self.folder / "agreement.csv").write_bytes(b"\xff")
+        got, notes = self.queue(self.project())
+        self.assertIn("needs-info", str(got))
+        self.assertIn("未核实", str(notes))
+
     def test_history_does_not_override_live_or_missing(self):
         old = {"action_id": "shadow:o/app#7@aaaaaaaaaaaa", "project_id": "app", "request": "旧判断",
                "verification": "旧证据", "ts": "2026-12-10", "follow_up": "常浩决定合不合并"}
@@ -87,6 +101,8 @@ class Daily(unittest.TestCase):
         self.assertIn("未决", str(notes))
         self.assertTrue(self.queue(self.project(headRefOid="c" * 40))[0])
         self.assertTrue(self.queue(self.project(isCrossRepository=True))[0])
+        with patch.object(act, "state_of", return_value={1: {"choice": "按推荐", "results": [{"result": "没办"}]}}):
+            self.assertTrue(self.queue(self.project())[0])
         f.write_text(json.dumps(dict(rec, read_back=True, decisions_sha="invalid")))
         self.assertTrue(self.queue(self.project())[0])
 
