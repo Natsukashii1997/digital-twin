@@ -266,8 +266,12 @@ def risks(w, recs, acts, coverage):
             m = pr.get("merge")
             if m:
                 why = merge_block(r, m)
-                if why in ("项目暂停", "草稿", "正文注明暂缓"):
-                    continue                    # 当前状态仍保留暂停依据和例外，不催办
+                if why in ("项目暂停", "草稿"):
+                    continue
+                if why == "正文注明暂缓":
+                    if not m["ask"]:
+                        continue
+                    why = "核实正文中的暂缓线索，保留合并例外，不催合并"
                 old = pr.get("created") and age_days(pr["created"], w[1]) > OPEN_PR_DAYS
                 if why or (old and not m["ask"]):
                     out.append(risk("协作阻塞", pid, f"PR #{pr['number']} 回原任务：{why or '核对交出进度'}",

@@ -295,17 +295,19 @@ def merge_snapshot(repo, pr, rules):
     f = mo.facts_of(repo, pr)
     body = pr.get("body") or ""
     ask = mo.exception_reasons(f, rules)
+    # 引用的历史状态、代码示例不作为现状；正文线索永远不能清除合并例外。
+    prose = re.sub(r"(?ms)^[ \t]*>[^\n]*|```.*?```", "", body)
     # 正文是线索，不是授权或审查回执。例外与技术阻塞分别保留。
     checks = sorted(f["checks"])
     if pr.get("state") != "OPEN" or pr.get("isDraft") not in (True, False) or mo.malformed(f):
         blocked = "核对 PR 状态和完整版本"
     elif f["draft"]:
         blocked = "草稿"
-    elif re.search(r"(?:^|\s)先不送审、不合并(?:[。！\s]|$)", body):
+    elif "先不送审、不合并" in prose and not re.search(r"已恢复|解除暂缓|恢复送审|恢复合并", prose):
         blocked = "正文注明暂缓"
     elif f["mergeable"] == "CONFLICTING" or pr.get("mergeStateStatus") == "DIRTY":
         blocked = "解决冲突"
-    elif re.search(r"未送审|自己审|合并前还差一步|不能合并（[^）]*未审", body):
+    elif re.search(r"未送审|自己审|合并前还差一步|不能合并（[^）]*未审", prose):
         blocked = "核对独立审查回执"
     elif not f["closes"] and rules["return_when"].get("missing_closes"):
         blocked = "核对关联 issue"
