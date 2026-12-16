@@ -36,6 +36,7 @@ import argparse
 import base64
 import csv
 import datetime as dt
+import hashlib
 import json
 import os
 import re
@@ -141,6 +142,10 @@ def facts_of(repo, pr):
                                    and f["deletions"] == 0)),
         "from_fork": from_fork,
         "checks": checks,
+        "target": pr.get("baseRefName"), "merge_state": pr.get("mergeStateStatus"),
+        "check_details": sorted([str(c.get(k) or "") for k in
+                                 ("__typename", "workflowName", "name", "context", "status", "conclusion", "state")]
+                                for c in pr.get("statusCheckRollup") or []),
         "closes": bool(pr.get("closingIssuesReferences")) or bool(CLOSES.search(pr.get("body") or "")),
     }
 
@@ -205,6 +210,14 @@ def exception_reasons(f, rules):
     if tiers and not ask and tier not in tiers:
         ask.append(f"风险档 {tier} 不在按策略合并的范围里")
     return ask
+
+
+def decision_evidence(f, reasons):
+    """卡片缓存与日报共用。检查顺序、网址和运行时间不改变证据，名称和结果会改变。"""
+    basis = {k: f.get(k) for k in ("repo", "pr", "head_sha", "base_sha", "target", "draft", "closes",
+                                   "mergeable", "merge_state", "check_details")}
+    basis["exceptions"] = sorted(reasons)
+    return hashlib.sha256(json.dumps(basis, sort_keys=True).encode()).hexdigest()
 
 
 def malformed(f):
@@ -512,33 +525,175 @@ def settle(row, end):
 
 # ---------- 命令 ----------
 
+class UnverifiedHead(GhError):
+    """有 PR 但本轮尚无版本依据，留待后续核实。"""
+
+    def __init__(self, repo, pr):
+        super().__init__(f"{repo}#{pr} 缺完整版本")
+        self.pr = pr
+
+
+def patrol_read(args, what, budget):
+    """只重试巡视的只读请求。每次最多追加两次，整轮共用网络等待预算。"""
+    for attempt in range(3):
+        try:
+            return gh_json(args, what, timeout=20)
+        except GhError as e:
+            if attempt == 2 or not netwait.is_net_error(str(e)) or not budget.retry():
+                raise
+
+
+def _time(stamp):
+    value = dt.datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+    if value.tzinfo is None:
+        raise ValueError("时间缺时区")
+    return value
+
+
+def _merged_since(start, previous, at):
+    # 取巡视开始时刻，留出搜索索引延迟；时钟回拨、换签、无记录都从签署时刻查起。
+    floor = _time(start)
+    if previous and _time(previous) <= _time(at):
+        floor = max(floor, _time(previous) - dt.timedelta(days=1))
+    return floor.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _discover(repo, budget, since, audit_errors=None):
+    def listing(state, fields, extra=()):
+        data = patrol_read(["pr", "list", "--repo", repo, "--state", state, "--limit", str(OPEN_LIMIT),
+                            "--json", fields, *extra], f"{repo} 取 {state} PR", budget)
+        if not isinstance(data, list) or (state == "open" and len(data) >= OPEN_LIMIT):
+            raise GhError(f"{repo} 的 {state} PR 列表不全或达到 {OPEN_LIMIT} 条上限")
+        seen = set()
+        for p in data:
+            if (not isinstance(p, dict) or p.get("state") != state.upper()
+                    or type(p.get("number")) is not int or p["number"] <= 0 or p["number"] in seen):
+                raise GhError(f"{repo} 的 {state} PR 列表无法核实")
+            if not SHA.fullmatch(p.get("headRefOid") or ""):
+                raise UnverifiedHead(repo, p["number"])
+            seen.add(p["number"])
+        return data
+
+    def merged_window(lo, hi=None):
+        def utc(t):
+            return t.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        query = ">=" + utc(lo) if hi is None else utc(lo) + ".." + utc(hi)
+        page = listing("merged", END_FIELDS + ",title", ["--search", "merged:" + query])
+        if len(page) < OPEN_LIMIT:
+            return page
+        # GitHub 搜索有硬上限。按整秒拆成不重叠的闭区间，任一片失败就整仓重读。
+        hi = hi or _time(now())
+        if hi <= lo:
+            raise GhError(f"{repo} 同一秒合并记录达到上限，无法核实")
+        mid = lo + dt.timedelta(seconds=int((hi - lo).total_seconds()) // 2)
+        return merged_window(lo, mid) + merged_window(mid + dt.timedelta(seconds=1), hi)
+
+    opened = [facts_of(repo, p) for p in listing("open", PR_FIELDS + ",baseRefName,mergeStateStatus")]
+    merged = {}
+    if since:
+        try:
+            for p in merged_window(_time(since)):
+                stamp = p.get("mergedAt") or p.get("closedAt")
+                if not stamp or _time(stamp) >= _time(since):
+                    merged[p["number"]] = p          # 缺时间的交给 record_bypasses 记待核，不能当没合
+        except (GhError, TypeError, ValueError, AttributeError) as e:
+            if audit_errors is None:
+                raise
+            audit_errors.append(str(e) if isinstance(e, GhError) else f"{repo} 合并时间读不全")
+            merged = {}                              # 不耽误这个仓库开着的 PR
+    return [f for f in opened if f["pr"] not in merged], list(merged.values())
+
+
+def _gaps(repo, ends, rows):
+    """补合并的事实，不伪造影子意见。即便上轮在写完 CSV 后中断，也能靠合并列表补账。"""
+    known = {(r["pr"], r["head_sha"]): r for r in rows if r["repo"] == repo}
+    handled = {r["pr"] for r in rows if r["repo"] == repo and r.get("owner") in (MERGED, POLICY_OWNER)}
+    for p in ends:
+        pr, head = str(p["number"]), p["headRefOid"]
+        if pr not in handled:
+            r = known.get((pr, head), {"repo": repo, "pr": pr, "head_sha": "", "title": p.get("title", "")})
+            yield {**r, "outcome": MERGED, "outcome_at": p.get("mergedAt") or p.get("closedAt") or "",
+                   "outcome_head": head}
+
+
+def _save_patrol(report):
+    import merge_policy as mp
+    mp._write(SHADOW / "patrol.json", json.dumps(report, ensure_ascii=False) + "\n")
+    with (SHADOW / "patrol.jsonl").open("a", encoding="utf-8") as log:
+        log.write(json.dumps(report, ensure_ascii=False) + "\n")
+
+
 def cmd_scan(verbose=False):
-    if os.environ.get("DT_NO_CARDS"):
-        return scan(verbose, act=False)
-    import merge_policy                      # 和 merge_act auto 用同一把锁：两边都要改 agreement.csv，也免得同一个 PR 被合两次
+    import merge_policy as mp
+    # 同时只让一轮巡视读取和写入；这把锁不挡会话交出。状态与是否通知分别记。
     try:
-        with merge_policy.locked():
-            return scan(verbose, act=True)
-    except merge_policy.Rejected:
-        return 0                             # 另一个按策略合并正在跑，这一轮让给它，下一轮再巡视
+        with mp.locked(0, "patrol.lock"):
+            return scan(verbose, act=not os.environ.get("DT_NO_CARDS"))
+    except mp.Rejected as e:
+        print(f"合并官未完成巡视：{e}")
+        return 1
 
 
 def scan(verbose, act):
+    import merge_policy as mp
+    at = now()
+    prior = mp._read_json(SHADOW / "patrol.json", dict)
+    report = {"at": at, "status": "not_started", "complete": dict(prior.get("complete", {})),
+              "failed": {}, "notice": "none", "audit": prior.get("audit", {})}
+    try:
+        # 飞书不可用不应阻止读取 GitHub；只有需要发卡片时才检查通知通道。
+        netwait.guard("merge-officer", ("github",), "合并官这一轮", quiet_hours=6)
+        report["status"] = "partial"
+        return _patrol(verbose, act, report)
+    finally:
+        _save_patrol(report)
+
+
+def _patrol(verbose, act, report):
+    import merge_policy as mp
     rules = load_rules()
+    signed = mp.active(rules) if act else (False, "", None)
+    start = signed[2]["signed_at"] if signed[0] else None
+    budget = netwait.Budget(limit=min(30, netwait.wait_seconds()), interval=2)
+    found, errors = {}, []
+    at = report["at"]
+    for repo in active_repos():
+        prior = report["audit"].get(repo, {})
+        previous = prior.get("through") if prior.get("start") == start else None
+        try:
+            since = _merged_since(start, previous, at) if start else None
+            audit_errors = []
+            found[repo] = _discover(repo, budget, since, audit_errors)
+            if audit_errors:
+                report["failed"][repo] = "merged"
+                errors.extend(audit_errors)
+        except UnverifiedHead as e:
+            report["failed"][repo] = "unknown_head"
+            if not mp.unsettled(repo, e.pr):
+                errors.append(str(e))
+        except (GhError, TypeError, KeyError, ValueError, AttributeError) as e:
+            report["failed"][repo] = "discovery"
+            errors.append(str(e) if isinstance(e, GhError) else f"{repo} PR 数据不完整")
+    # 批量读取不持有合并锁。进锁后重读策略、名册、交出和判定账本。
+    with mp.locked():
+        if (set(active_repos()) != set(found) | set(report["failed"]) or rules != load_rules()
+                or (act and mp.active(rules) != signed)):
+            raise GhError("巡视期间名册或策略变化，等待下一轮重查")
+        return _apply_scan(verbose, act, rules, found, report, errors, start)
+
+
+def _apply_scan(verbose, act, rules, found, report, errors, start):
+    import merge_policy as mp
     rows = read_rows()
     seen = {(r["repo"], r["pr"], r["head_sha"]) for r in rows}
-    at, errors, added, facts, open_now, settled = now(), [], [], [], [], []
-    for repo in active_repos():
-        try:
-            prs = gh_json(["pr", "list", "--repo", repo, "--state", "open", "--limit", str(OPEN_LIMIT), "--json", PR_FIELDS],
-                          f"{repo} 取 open PR")
-        except GhError as e:
-            errors.append(str(e))
-            continue
-        if len(prs) >= OPEN_LIMIT:               # 到了一次取的上限：后面可能还有没列出来的，说出来，不当成全列到了
-            errors.append(f"{repo} 开着的 PR 到了 {OPEN_LIMIT} 个的上限，可能没列全")
-        for pr in prs:
-            f = facts_of(repo, pr)
+    at, added, facts, open_now, settled = report["at"], [], [], [], []
+    already_done = {(r["repo"], r["pr"]) for r in rows if r.get("outcome") == MERGED or r.get("owner") in (MERGED, POLICY_OWNER)}
+    for repo, (opened, merged) in found.items():
+        settled.extend(_gaps(repo, merged, rows))
+        for f in opened:
+            if (repo, str(f["pr"])) in already_done:
+                continue
             open_now.append(f)
             if (repo, str(f["pr"]), f["head_sha"]) in seen:
                 continue
@@ -547,14 +702,20 @@ def scan(verbose, act):
             added.append(row)
             facts.append(f)
             seen.add((repo, row["pr"], row["head_sha"]))
-        open_nums = {str(pr["number"]) for pr in prs}
+        open_nums = {str(f["pr"]) for f in opened}
         pending = [r for r in rows if r["repo"] == repo and not r["outcome"] and r["pr"] not in open_nums]
+        confirmed = {str(p["number"]): p for p in merged}
+        for r in pending:
+            if r["pr"] in confirmed and settle(r, confirmed[r["pr"]]):
+                settled.append(r)
+        pending = [r for r in pending if not r["outcome"]]
         if not pending:
             continue
         try:
             ends = gh_json(["pr", "list", "--repo", repo, "--state", "all", "--limit", "300", "--json", END_FIELDS],
                            f"{repo} 取 PR 结局")
         except GhError as e:
+            report["failed"][repo] = "outcomes"
             errors.append(str(e))
             continue
         by = {str(e["number"]): e for e in ends}
@@ -564,6 +725,7 @@ def scan(verbose, act):
                 try:
                     end = gh_json(["pr", "view", r["pr"], "--repo", repo, "--json", END_FIELDS], f"{repo}#{r['pr']} 取结局")
                 except GhError as e:
+                    report["failed"][repo] = "outcomes"
                     errors.append(str(e))
                     continue
             if settle(r, end):
@@ -582,11 +744,11 @@ def scan(verbose, act):
             settled.append(r)
     append_facts(facts)
     write_rows(rows)
+    scan_errors = bool(errors)
     said = []
     if act:
         import merge_act
-        import merge_policy
-        on = merge_policy.active(rules)[0]
+        on = mp.active(rules)[0]
         # 该有卡片的：策略没生效时每个开着的 PR 版本；策略生效时只有例外（#257）。按例外理由判，不按「问常浩」判：
         # 例外同时有退回理由时建议是「退回」，照样要发。看的是这一轮读到的全部 open PR，不只是新版本（#260-P2-05）：
         # 判定过之后才加上 needs-info、或策略后来关了的，也补一张；发过的 send_cards 自己跳过。补发的卡片按现在的状态
@@ -604,9 +766,31 @@ def scan(verbose, act):
                 r = {**r, "tier": tier, "suggestion": sug, "reasons": "；".join(why)}
             cards.append(r)
         if cards:
-            errors += merge_act.send_cards(cards, by_key)
+            try:
+                issues = merge_act.send_cards(cards, by_key)
+                report["notice"] = "failed" if issues else "checked"
+                errors.extend(issues)
+            except (netwait.NotReady, OSError, ValueError, merge_act.Stop) as e:
+                report["notice"] = "failed"
+                errors.append(f"卡片未确认：{e}")
         # 策略没生效也核对上次结果不明的合并（只读）：合并命令已经发过，不能因为关了开关就一直挂着
         said = merge_act.auto_scan(rules, open_now, settled) if on else merge_act.reconcile_unsettled()
+    if start:
+        if mp.ledger_problem():
+            report["failed"].update({repo: "ledger" for repo in found})
+        for m in mp.unsettled():
+            if m["repo"] in found:
+                report["failed"][m["repo"]] = "unsettled"
+        for repo, _ in mp.unknown_bypasses():
+            if repo in found:
+                report["failed"][repo] = "coverage"
+    for repo in found:
+        if repo not in report["failed"]:
+            report["complete"][repo] = at
+            if start:
+                report["audit"][repo] = {"start": start, "through": at}
+    if not report["failed"] and not scan_errors:
+        report["status"] = "complete"
     if verbose:
         for r in added:
             print(f"{r['repo']}#{r['pr']} {r['tier']} {r['suggestion']}  {r['title'][:40]}"
@@ -732,14 +916,13 @@ def main(argv=None):
     a = a.parse_args(argv)
     try:
         if a.cmd in (None, "scan"):   # 定时任务每 30 分钟一跑：先等网络（P9），等不到第一次说原因，6 小时内不重复报
-            netwait.guard("merge-officer", ("github", "feishu"), "合并官这一轮", quiet_hours=6)
             return cmd_scan(a.verbose)
         if a.cmd == "backfill":
             return cmd_backfill()
         if a.cmd == "report":
             return cmd_report(a.json)
         return cmd_replay(a.rules)
-    except (OSError, ValueError, KeyError) as e:
+    except (OSError, ValueError, KeyError, GhError) as e:
         print(f"合并官没跑成：{type(e).__name__}：{e}")
         return 1
 

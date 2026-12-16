@@ -13,6 +13,7 @@
 取不到的来源写进 coverage，不当成 0；一个来源出错不拖垮整份快照。
 """
 import argparse
+import csv
 import datetime as dt
 import json
 import os
@@ -65,14 +66,110 @@ def age_days(ts, now):
 
 # ---------- 拍板候选 ----------
 
+def merge_block(r, m):
+    if (r.get("objective") or {}).get("kind") == "暂停":
+        return "项目暂停"
+    if m["blocked"] in ("草稿", "正文注明暂缓", "解决冲突"):
+        return m["blocked"]
+    if m["target"] != r.get("main_branch", "main"):
+        return "核对目标分支"
+    return m["blocked"]
+
+
+def recent_merge_keys(day, notes):
+    """复用日报的未决提醒间隔。只认确实发出、回读通过且能与快照逐条对上的候选。"""
+    import pdaily_act as cards
+    keys = set()
+    at = cards.now()
+    for ago in range(1, cards.PENDING_DAYS + 1):
+        d = (day - dt.timedelta(days=ago)).isoformat()
+        try:
+            stamp, rec = cards.delivered(d)
+            if stamp != d:
+                continue
+            sent = pdaily_data.parse_ts(rec.get("at"))
+            if not sent or not dt.timedelta(0) <= at - sent < dt.timedelta(days=cards.PENDING_DAYS):
+                continue
+            replies = cards.state_of(d, rec)
+            for n, item in enumerate(cards.card_decisions(d, rec), 1):
+                if n in replies:         # 已回复的交给原有 remembered 处理，尤其不能压掉「没办」
+                    continue
+                for src in item.get("sources") or []:
+                    if src.get("kind") == "merge" and cards.cand_key(src) in (item.get("keys") or []):
+                        keys.add(cards.cand_key(src))
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, cards.Fail):
+            notes.append(f"合并候选：{d} 已发快照无法核实，不压掉提醒")
+    return keys
+
+
+def decided_evidence(notes):
+    """只沿用能对上发卡证据的人工决定。旧卡缺指纹、重复卡有歧义，均不阻止新例外。"""
+    ledger = actions.SHADOW / "agreement.csv"
+    cache = actions.SHADOW / "cards.json"
+    if not ledger.exists():
+        return set()
+    try:
+        with ledger.open(encoding="utf-8", newline="") as f:
+            owners = {(r["repo"], r["pr"], r["head_sha"]): pdaily_data.parse_ts(r["owner_at"])
+                      for r in csv.DictReader(f) if r.get("owner") in ("合并", "退回") and r.get("owner_at")}
+        if not owners or not cache.exists():
+            return set()
+        evidence = {}
+        for c in json.loads(cache.read_text(encoding="utf-8"))["cards"]:
+            key = c["repo"], str(c["pr"]), c["head"]
+            if key in owners and pdaily_data.parse_ts(c["sent_at"]) <= owners[key]:
+                evidence.setdefault(key, []).append(c.get("evidence_sha"))
+        return {(*key, ids[0]) for key, ids in evidence.items() if len(ids) == 1 and ids[0]}
+    except (OSError, KeyError, ValueError, TypeError, AttributeError, csv.Error):
+        notes.append("合并候选：历史处置未核实，保留当前例外供核对")
+        return set()
+
+
+def merge_candidates(w, recs, notes):
+    import pdaily_act as cards
+    out, seen = [], set()
+    decided = decided_evidence(notes)
+    recent = recent_merge_keys(w[0].date(), notes)
+    for r in recs:
+        pid = r["project_id"]
+        prs = r["current_state"].get("open_prs")
+        if prs is None:
+            notes.append(f"合并候选：{pid} 当前 PR 未核实，旧意见不作决定依据")
+        for pr in prs or []:
+            m = pr.get("merge")
+            if m and m["blocked"] == "正文注明暂缓":
+                notes.append(f"{pid} #{pr['number']} 正文注明暂缓，仅作线索，原任务核对是否恢复。合并例外："
+                             + ("；".join(m["ask"]) or "无"))
+            if not m or not m["ask"] or merge_block(r, m):
+                continue
+            key = (m["repo"], str(pr["number"]), m["head"])
+            if (*key, m["evidence_sha"]) in decided or key in seen:
+                continue
+            seen.add(key)
+            # 既有日报用事项原文识别新旧；版本、命中理由和检查证据变了，不能沿用上次答案。
+            ref = f'{m["repo"]}#{pr["number"]}@{m["head"][:12]}'
+            digest = m["evidence_sha"][:12]
+            c = cand("merge", pid, f"{ref} 合并例外（依据 {digest}）", "；".join(m["ask"]),
+                     "GitHub 当前 PR 与合并规则", [pr["title"], m["head"], *m["ask"]], since=pr.get("created"))
+            if cards.cand_key(c) in recent:
+                notes.append(f"合并例外 {ref} 上期已发、仍未决，本期不重复列：{c['why_owner']}")
+            else:
+                out.append(c)
+    return out
+
+
 def decisions(w, recs, acts, notes):
     out = []
-    wide = (EPOCH, w[1])                      # 待决的事是截至统计日结束的状态，不只看当天新出现的
+    wide = (EPOCH, w[1])
     try:
-        for rec, _ in actions.merge_officer(wide, []):   # 宽窗口读到的历史坏行每天都一样，不进 notes
-            if rec["follow_up"] == "常浩决定合不合并":
-                out.append(cand("merge", rec["project_id"], rec["request"], "合并官判「问常浩」或 L3，常浩还没点卡片",
-                                "shadow/agreement.csv", [rec["verification"]], since=rec["ts"]))
+        if recs:
+            out.extend(merge_candidates(w, recs, notes))
+        if not any(r["current_state"].get("open_prs") is not None for r in recs):
+            # 单独汇总旧行动时可能没有项目快照。带版本的历史意见不能当成今天的拍板。
+            for rec, _ in actions.merge_officer(wide, []):
+                if rec["follow_up"] == "常浩决定合不合并" and not rec["action_id"].startswith("shadow:"):
+                    out.append(cand("merge", rec["project_id"], rec["request"], "待核实历史合并候选",
+                                    "shadow/agreement.csv", [rec["verification"]], since=rec["ts"]))
     except Exception as e:   # 一个来源出错：写进 notes，其余候选照出
         notes.append(f"拍板候选：合并官读不了：{e}")
     try:
@@ -138,8 +235,33 @@ def proposals(w, notes):
 
 # ---------- 风险四类 ----------
 
+def patrol_risks(w):
+    path = actions.SHADOW / "patrol.jsonl"
+    if not path.exists():                 # 尚未启用巡视记录的旧版本
+        return []
+    counts = {"未开始": 0, "部分完成": 0, "完整": 0, "通知失败": 0}
+    labels = {"not_started": "未开始", "partial": "部分完成", "complete": "完整"}
+    failed = set()
+    try:
+        with path.open(encoding="utf-8") as f:
+            for line in f:
+                row = json.loads(line)
+                if pdaily_data.inside(row["at"], w):
+                    counts[labels[row["status"]]] += 1
+                    counts["通知失败"] += int(row.get("notice") == "failed")
+                    failed.update(row.get("failed") or {})
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return [risk("运行风险", "hermes", "合并官巡视覆盖未知", ["巡视记录读不全"])]
+    if counts["完整"] and not (counts["未开始"] or counts["部分完成"] or counts["通知失败"]):
+        return []
+    evidence = [f"{k} {v} 次" for k, v in counts.items()]
+    if failed:
+        evidence.append("需核查：" + "、".join(sorted(failed)))
+    return [risk("运行风险", "hermes", "合并官巡视有缺口，回原任务核查", evidence)]
+
+
 def risks(w, recs, acts, coverage):
-    out = []
+    out = patrol_risks(w)
     for name, c in coverage["actions"].items():
         if not c["ok"]:
             out.append(risk("运行风险", "hermes", f"行动来源「{name}」取不到", [c["error"]]))
@@ -160,7 +282,20 @@ def risks(w, recs, acts, coverage):
         pid, st, fr, obj = r["project_id"], r["current_state"], r["freshness"], r.get("objective") or {}
         paused = obj.get("kind") == "暂停"
         for pr in st.get("open_prs") or []:
-            if pr.get("created") and age_days(pr["created"], w[1]) > OPEN_PR_DAYS:
+            m = pr.get("merge")
+            if m:
+                why = merge_block(r, m)
+                if why in ("项目暂停", "草稿"):
+                    continue
+                if why == "正文注明暂缓":
+                    if not m["ask"]:
+                        continue
+                    why = "核实正文中的暂缓线索，保留合并例外，不催合并"
+                old = pr.get("created") and age_days(pr["created"], w[1]) > OPEN_PR_DAYS
+                if why or (old and not m["ask"]):
+                    out.append(risk("协作阻塞", pid, f"PR #{pr['number']} 回原任务：{why or '核对交出进度'}",
+                                    [f"{m['repo']}#{pr['number']}@{m['head'][:12]}", *m["ask"]]))
+            elif pr.get("created") and age_days(pr["created"], w[1]) > OPEN_PR_DAYS:
                 out.append(risk("协作阻塞", pid, f"PR #{pr['number']} 开着超过 {OPEN_PR_DAYS} 天：{pr['title']}",
                                 [f"开于 {pr['created']}"]))
         if fr.get("stale"):
