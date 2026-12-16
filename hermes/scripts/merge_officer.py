@@ -512,6 +512,14 @@ def settle(row, end):
 
 # ---------- 命令 ----------
 
+class UnverifiedHead(GhError):
+    """有 PR 但本轮尚无版本依据，留待后续核实。"""
+
+    def __init__(self, repo, pr):
+        super().__init__(f"{repo}#{pr} 缺完整版本")
+        self.pr = pr
+
+
 def patrol_read(args, what, budget):
     """只重试巡视的只读请求。每次最多追加两次，整轮共用网络等待预算。"""
     for attempt in range(3):
@@ -541,31 +549,47 @@ def _discover(repo, budget, since, audit_errors=None):
     def listing(state, fields, extra=()):
         data = patrol_read(["pr", "list", "--repo", repo, "--state", state, "--limit", str(OPEN_LIMIT),
                             "--json", fields, *extra], f"{repo} 取 {state} PR", budget)
-        if not isinstance(data, list) or len(data) >= OPEN_LIMIT:
+        if not isinstance(data, list) or (state == "open" and len(data) >= OPEN_LIMIT):
             raise GhError(f"{repo} 的 {state} PR 列表不全或达到 {OPEN_LIMIT} 条上限")
         seen = set()
         for p in data:
             if (not isinstance(p, dict) or p.get("state") != state.upper()
-                    or type(p.get("number")) is not int or p["number"] <= 0 or p["number"] in seen
-                    or not SHA.fullmatch(p.get("headRefOid") or "")):
+                    or type(p.get("number")) is not int or p["number"] <= 0 or p["number"] in seen):
                 raise GhError(f"{repo} 的 {state} PR 列表无法核实")
+            if not SHA.fullmatch(p.get("headRefOid") or ""):
+                raise UnverifiedHead(repo, p["number"])
             seen.add(p["number"])
         return data
 
+    def merged_window(lo, hi=None):
+        def utc(t):
+            return t.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        query = ">=" + utc(lo) if hi is None else utc(lo) + ".." + utc(hi)
+        page = listing("merged", END_FIELDS + ",title", ["--search", "merged:" + query])
+        if len(page) < OPEN_LIMIT:
+            return page
+        # GitHub 搜索有硬上限。按整秒拆成不重叠的闭区间，任一片失败就整仓重读。
+        hi = hi or _time(now())
+        if hi <= lo:
+            raise GhError(f"{repo} 同一秒合并记录达到上限，无法核实")
+        mid = lo + dt.timedelta(seconds=int((hi - lo).total_seconds()) // 2)
+        return merged_window(lo, mid) + merged_window(mid + dt.timedelta(seconds=1), hi)
+
     opened = [facts_of(repo, p) for p in listing("open", PR_FIELDS)]
-    merged = []
+    merged = {}
     if since:
         try:
-            for p in listing("merged", END_FIELDS + ",title", ["--search", "merged:>=" + since]):
+            for p in merged_window(_time(since)):
                 stamp = p.get("mergedAt") or p.get("closedAt")
                 if not stamp or _time(stamp) >= _time(since):
-                    merged.append(p)                 # 缺时间的交给 record_bypasses 记待核，不能当没合
+                    merged[p["number"]] = p          # 缺时间的交给 record_bypasses 记待核，不能当没合
         except (GhError, TypeError, ValueError, AttributeError) as e:
             if audit_errors is None:
                 raise
             audit_errors.append(str(e) if isinstance(e, GhError) else f"{repo} 合并时间读不全")
-            merged = []                              # 不耽误这个仓库开着的 PR
-    return opened, merged
+            merged = {}                              # 不耽误这个仓库开着的 PR
+    return [f for f in opened if f["pr"] not in merged], list(merged.values())
 
 
 def _gaps(repo, ends, rows):
@@ -631,6 +655,10 @@ def _patrol(verbose, act, report):
             if audit_errors:
                 report["failed"][repo] = "merged"
                 errors.extend(audit_errors)
+        except UnverifiedHead as e:
+            report["failed"][repo] = "unknown_head"
+            if not mp.unsettled(repo, e.pr):
+                errors.append(str(e))
         except (GhError, TypeError, KeyError, ValueError, AttributeError) as e:
             report["failed"][repo] = "discovery"
             errors.append(str(e) if isinstance(e, GhError) else f"{repo} PR 数据不完整")
@@ -663,6 +691,11 @@ def _apply_scan(verbose, act, rules, found, report, errors, start):
             seen.add((repo, row["pr"], row["head_sha"]))
         open_nums = {str(f["pr"]) for f in opened}
         pending = [r for r in rows if r["repo"] == repo and not r["outcome"] and r["pr"] not in open_nums]
+        confirmed = {str(p["number"]): p for p in merged}
+        for r in pending:
+            if r["pr"] in confirmed and settle(r, confirmed[r["pr"]]):
+                settled.append(r)
+        pending = [r for r in pending if not r["outcome"]]
         if not pending:
             continue
         try:
@@ -721,7 +754,6 @@ def _apply_scan(verbose, act, rules, found, report, errors, start):
             cards.append(r)
         if cards:
             try:
-                netwait.gate("merge-cards", ("feishu",), limit=min(5, netwait.wait_seconds()))
                 issues = merge_act.send_cards(cards, by_key)
                 report["notice"] = "failed" if issues else "checked"
                 errors.extend(issues)
@@ -733,6 +765,9 @@ def _apply_scan(verbose, act, rules, found, report, errors, start):
     if start:
         if mp.ledger_problem():
             report["failed"].update({repo: "ledger" for repo in found})
+        for m in mp.unsettled():
+            if m["repo"] in found:
+                report["failed"][m["repo"]] = "unsettled"
         for repo, _ in mp.unknown_bypasses():
             if repo in found:
                 report["failed"][repo] = "coverage"

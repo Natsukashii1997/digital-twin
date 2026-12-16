@@ -125,6 +125,14 @@ class ScanUnit(unittest.TestCase):
             self.assertEqual([p["number"] for p in merged], [1, 2])
             self.assertIn("..", gh.call_args_list[-1].args[0][-1])
 
+    def test_no_notification_probe_when_already_sent(self):
+        import merge_act as ma
+        sent = {"repo": "o/app", "pr": "1", "head": "a" * 40}
+        with patch.object(mo, "trusted_roster"), patch.object(mo, "coverage_gap", return_value=None), \
+                patch.object(ma, "read_cards", return_value={"cards": [sent]}), patch.object(mo.netwait, "gate") as gate:
+            self.assertEqual(ma.send_cards([{**sent, "head_sha": sent["head"]}], {}), [])
+            gate.assert_not_called()
+
     def test_transient_only_and_bounded(self):
         budget = mo.netwait.Budget(5, 1, sleep=lambda _: None)
         with patch.object(mo, "gh_json", side_effect=[mo.GhError("unexpected EOF"), []]) as gh:

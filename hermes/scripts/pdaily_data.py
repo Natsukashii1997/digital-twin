@@ -301,7 +301,7 @@ def merge_snapshot(repo, pr, rules):
         blocked = "核对 PR 状态和完整版本"
     elif f["draft"]:
         blocked = "草稿"
-    elif re.search(r"先不送审、不合并|暂不合并|先不合并", body):
+    elif re.search(r"(?:^|\s)先不送审、不合并(?:[。！\s]|$)", body):
         blocked = "正文注明暂缓"
     elif f["mergeable"] == "CONFLICTING" or pr.get("mergeStateStatus") == "DIRTY":
         blocked = "解决冲突"
@@ -311,7 +311,7 @@ def merge_snapshot(repo, pr, rules):
         blocked = "核对关联 issue"
     elif f["mergeable"] != "MERGEABLE" or not checks or any(c not in {"SUCCESS", "NEUTRAL", "SKIPPED"} for c in checks):
         blocked = "核对可合并状态和检查结果"
-    elif pr.get("mergeStateStatus") not in ("CLEAN", "HAS_HOOKS"):
+    elif pr.get("mergeStateStatus") != "CLEAN":
         blocked = "核对目标分支限制"
     else:
         blocked = ""

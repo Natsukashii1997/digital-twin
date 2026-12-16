@@ -87,7 +87,10 @@ def recent_merge_keys(day, notes):
             stamp, rec = cards.delivered(d)
             if stamp != d:
                 continue
-            for item in cards.card_decisions(d, rec):
+            replies = cards.state_of(d, rec)
+            for n, item in enumerate(cards.card_decisions(d, rec), 1):
+                if n in replies:         # 已回复的交给原有 remembered 处理，尤其不能压掉「没办」
+                    continue
                 for src in item.get("sources") or []:
                     if src.get("kind") == "merge" and cards.cand_key(src) in (item.get("keys") or []):
                         keys.add(cards.cand_key(src))
@@ -101,9 +104,12 @@ def merge_candidates(w, recs, notes):
     out, seen, decided = [], set(), set()
     ledger = actions.SHADOW / "agreement.csv"
     if ledger.exists():
-        with ledger.open(encoding="utf-8", newline="") as f:
-            decided = {(r["repo"], r["pr"], r["head_sha"]) for r in csv.DictReader(f)
-                       if r.get("owner") and r.get("owner_at")}
+        try:
+            with ledger.open(encoding="utf-8", newline="") as f:
+                decided = {(r["repo"], r["pr"], r["head_sha"]) for r in csv.DictReader(f)
+                           if r.get("owner") and r.get("owner_at")}
+        except (OSError, KeyError, ValueError, csv.Error):
+            notes.append("合并候选：历史处置未核实，保留当前例外供核对")
     recent = recent_merge_keys(w[0].date(), notes)
     for r in recs:
         pid = r["project_id"]
@@ -112,6 +118,9 @@ def merge_candidates(w, recs, notes):
             notes.append(f"合并候选：{pid} 当前 PR 未核实，旧意见不作决定依据")
         for pr in prs or []:
             m = pr.get("merge")
+            if m and m["blocked"] == "正文注明暂缓":
+                notes.append(f"{pid} #{pr['number']} 正文注明暂缓，仅作线索，原任务核对是否恢复。合并例外："
+                             + ("；".join(m["ask"]) or "无"))
             if not m or not m["ask"] or merge_block(r, m):
                 continue
             key = (m["repo"], str(pr["number"]), m["head"])
@@ -136,7 +145,7 @@ def decisions(w, recs, acts, notes):
     try:
         if recs:
             out.extend(merge_candidates(w, recs, notes))
-        else:
+        if not any(r["current_state"].get("open_prs") is not None for r in recs):
             # 单独汇总旧行动时可能没有项目快照。带版本的历史意见不能当成今天的拍板。
             for rec, _ in actions.merge_officer(wide, []):
                 if rec["follow_up"] == "常浩决定合不合并" and not rec["action_id"].startswith("shadow:"):

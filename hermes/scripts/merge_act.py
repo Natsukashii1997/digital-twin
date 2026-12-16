@@ -226,12 +226,16 @@ def send_cards(rows, facts_by_key, chat=None):
     """scan 判出新的「PR × HEAD」后调用：覆盖范围里的仓库（mo.coverage_gap）每个发一张卡片。返回出错说明列表。"""
     rules = mo.load_rules()
     snap = mo.trusted_roster()                             # 这一轮只取一次名册
+    probed = False
     sent = {(c["repo"], str(c["pr"]), c["head"]) for c in read_cards()["cards"]}
     errors = []
     for r in rows:
         key = (r["repo"], r["pr"], r["head_sha"])
         if mo.coverage_gap(rules, r["repo"], snap) or key in sent:
             continue
+        if not probed:
+            mo.netwait.gate("merge-cards", ("feishu",), limit=min(5, mo.netwait.wait_seconds()))
+            probed = True
         chat = chat if chat is not None else home_chat()     # 有要发的才去找 chat_id
         if not chat.startswith("oc_"):
             errors.append("PR 卡片没发：没有私聊 chat_id")
@@ -1223,13 +1227,20 @@ def record_bypasses(rules, settled, since):
     现在的覆盖顶替（#498 第 3 轮审查 P1-01），记一条 bypass_unknown（待核实），以后哪一轮读到了再结算成 bypass 或 bypass_cleared。"""
     done = MP.bypassed()
     unknown = MP.unknown_bypasses()
-    skip = done | set(unknown)
+    # 请求尚未核清时不可归因。已合、来源未明和仍在核实的都由执行账本负责。
+    recorded = {(m["repo"], str(m["pr"])) for m in MP.merges()
+                if m["status"] in ("pending", "unsure", "merged", "merged_unknown")}
+    skip = done | set(unknown) | recorded
     by_pr = {}                                             # 同一个 PR 看到过几个版本、都补上了同一个合并结局：只记一条，
     for r in settled:                                      # 优先合进去的那个版本那一行（#498 审查 P2-06）
         key = (r["repo"], r["pr"])
-        if (r["outcome"] == mo.MERGED and not r.get("owner") and key not in skip
-                and (not r["outcome_at"] or MP.merged_since(r["outcome_at"], since))     # 没给合并时间的也进来，记待核实
-                and not MP.find_merged(r["repo"], r["pr"], statuses=("merged", "merged_unknown"))):   # 来源不明的另有记录
+        u = unknown.get(key)
+        if (u and not u.get("merged_at") and r["outcome"] == mo.MERGED
+                and u.get("head") and r["outcome_head"] == u["head"]
+                and MP.merged_since(r["outcome_at"], u.get("policy_signed_at"))):
+            unknown[key] = {**u, "merged_at": r["outcome_at"]}
+        if (r["outcome"] == mo.MERGED and r.get("owner") not in (mo.MERGED, mo.POLICY_OWNER) and key not in skip
+                and (not r["outcome_at"] or MP.merged_since(r["outcome_at"], since))):
             if key not in by_pr or r["head_sha"] == r["outcome_head"]:
                 by_pr[key] = r
     cands = list(by_pr.values())
@@ -1245,7 +1256,7 @@ def record_bypasses(rules, settled, since):
         seen = r["head_sha"] == r["outcome_head"]           # 合进去的版本巡视看到过没有；没看到就不拿旧版本的判定顶（#498 审查 P2-07）
         rest = {"title": r["title"], "head": r["outcome_head"], "tier": r["tier"] if seen else "未判定",
                 "suggestion": r["suggestion"] if seen else "未判定", "merged_at": r["outcome_at"], "policy_signed_at": since}
-        if not r["outcome_at"]:                            # GitHub 说合了却没给合并时间：核对不了，记待核实，不会自动结算（#498 审查 P1-01 D）
+        if not r["outcome_at"]:                            # GitHub 说合了却没给合并时间：核对不了，记待核实，须同版时间证据（#498 审查 P1-01 D）
             MP.append({"event": "bypass_unknown", "repo": r["repo"], "pr": r["pr"], **rest, "why": "GitHub 没给合并时间",
                        "note": "PR 已合并、账本里没有合并执行器的记录；GitHub 没给合并时间，核对不了是不是签署后、在覆盖里合的，待人工核实"})
         elif timeline is None:
@@ -1256,7 +1267,7 @@ def record_bypasses(rules, settled, since):
     if timeline is None:
         return
     for (repo, pr), u in unknown.items():                 # 以前读不到历史的：这一轮读到了，结算
-        if not u.get("merged_at"):
+        if (repo, pr) in recorded or not u.get("merged_at"):
             continue                                       # 没有合并时间的结算不了，留着待人工核实
         rest = {k: u.get(k) for k in ("title", "head", "tier", "suggestion", "merged_at", "policy_signed_at")}
         if MP.covered_at(timeline, repo, u["merged_at"]):

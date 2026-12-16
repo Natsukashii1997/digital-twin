@@ -50,6 +50,7 @@ class Daily(unittest.TestCase):
         self.assertIn("needs-info", str(item))
         self.assertFalse(self.queue(self.project(labels=[]))[0])
         self.assertFalse(self.queue(self.project(isDraft=True))[0])
+        self.assertFalse(self.queue(self.project(mergeStateStatus="HAS_HOOKS"))[0])
         self.assertFalse(self.queue(self.project(body="Closes #1 先不送审、不合并"))[0])
 
     def test_conflict_goes_back_with_exception_trace(self):
