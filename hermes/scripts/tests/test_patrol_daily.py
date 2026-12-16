@@ -1,0 +1,97 @@
+"""日报合并候选只依据当前版本和可回读的证据，不执行任何动作。"""
+import _isolation  # noqa: F401
+import datetime as dt
+import hashlib
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import actions
+import merge_officer as mo
+import pdaily_data as data
+import pdaily_facts as facts
+import pdaily_act as act
+
+W = data.window(dt.date(2026, 12, 15))
+
+
+class Daily(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.folder = Path(self.tmp.name)
+        for mod, attr in ((act, "DAILY"), (actions, "SHADOW"), (mo, "SHADOW")):
+            p = patch.object(mod, attr, self.folder)
+            p.start()
+            self.addCleanup(p.stop)
+        self.p = dict(number=7, title="任务", state="OPEN", baseRefName="main", isDraft=False,
+                      headRefOid="a" * 40, baseRefOid="b" * 40, mergeable="MERGEABLE", mergeStateStatus="CLEAN",
+                      labels=[{"name": "needs-info"}], changedFiles=1, files=[{"path": "x.py"}],
+                      isCrossRepository=False, headRepository={"name": "app"}, headRepositoryOwner={"login": "o"},
+                      statusCheckRollup=[{"conclusion": "SUCCESS"}], body="Closes #1", createdAt="2026-11-01T00:00:00Z")
+
+    def project(self, **kw):
+        hub = data.GitHub(W)
+        with patch.object(hub, "_run", return_value=[dict(self.p, **kw)]):
+            prs = hub.open_prs("o/app")
+        self.assertNotIn("body", prs[0])
+        return dict(project_id="app", current_state={"open_prs": prs}, freshness={})
+
+    def queue(self, *recs):
+        notes = []
+        return facts.merge_candidates(W, recs, notes), notes
+
+    def test_fresh_and_same_head_label_change(self):
+        (item,), _ = self.queue(self.project())
+        self.assertIn("needs-info", str(item))
+        self.assertFalse(self.queue(self.project(labels=[]))[0])
+        self.assertFalse(self.queue(self.project(isDraft=True))[0])
+        self.assertFalse(self.queue(self.project(body="Closes #1 先不送审、不合并"))[0])
+
+    def test_conflict_goes_back_with_exception_trace(self):
+        r = self.project(mergeable="CONFLICTING")
+        self.assertFalse(self.queue(r)[0])
+        risks = facts.risks(W, [r], [], {"actions": {}, "projects": {"errors": {}}})
+        self.assertIn("原任务", str(risks))
+        self.assertIn("冲突", str(risks))
+        self.assertIn("needs-info", str(risks))
+
+    def test_history_does_not_override_live_or_missing(self):
+        old = {"action_id": "shadow:o/app#7@aaaaaaaaaaaa", "project_id": "app", "request": "旧判断",
+               "verification": "旧证据", "ts": "2026-12-10", "follow_up": "常浩决定合不合并"}
+        with patch.object(actions, "merge_officer", return_value=[(old, None)]):
+            self.assertFalse(self.queue(self.project(headRefOid="d" * 40, labels=[]))[0])
+            r = self.project()
+            r["current_state"]["open_prs"] = None
+            got, notes = self.queue(r)
+            self.assertFalse(got)
+            self.assertIn("未核实", str(notes))
+
+    def test_only_verified_delivery_deduplicates(self):
+        (item,), _ = self.queue(self.project())
+        day = "2026-12-14"
+        snap = {"day": day, "decisions": [{"keys": [act.cand_key(item)], "sources": [item]}]}
+        text = json.dumps(snap, ensure_ascii=False, sort_keys=True)
+        (self.folder / (day + ".decisions.sent.json")).write_text(text)
+        f = self.folder / (day + ".delivery.json")
+        rec = dict(stat_day=day, sent=True, message_id="example", decisions_sha=hashlib.sha256(text.encode()).hexdigest())
+        f.write_text(json.dumps(rec))
+        self.assertTrue(self.queue(self.project())[0])
+        f.write_text(json.dumps(dict(rec, read_back=True)))
+        got, notes = self.queue(self.project())
+        self.assertFalse(got)
+        self.assertIn("未决", str(notes))
+        self.assertTrue(self.queue(self.project(headRefOid="c" * 40))[0])
+        self.assertTrue(self.queue(self.project(isCrossRepository=True))[0])
+        f.write_text(json.dumps(dict(rec, read_back=True, decisions_sha="invalid")))
+        self.assertTrue(self.queue(self.project())[0])
+
+    def test_patrol_records_quiet_gaps(self):
+        p = self.folder / "patrol.jsonl"
+        p.write_text(json.dumps({"at": W[0].isoformat(), "status": "not_started"}) + "\n")
+        self.assertIn("未开始", str(facts.patrol_risks(W)))
+
