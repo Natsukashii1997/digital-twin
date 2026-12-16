@@ -76,6 +76,17 @@ class Daily(unittest.TestCase):
         self.assertIn("暂缓", str(notes))
         self.assertIn("needs-info", str(notes))
 
+    def test_formatted_status_notice_is_not_a_historical_quote(self):
+        for note, blocked in (
+            ("> **作者写，未送审**：先不送审、不合并。", "正文注明暂缓"),
+            ("> **合并前还差一步（本期）**：清单尚未审。", "核对独立审查回执"),
+            ("先不送审、不合并。尚未恢复送审。", "正文注明暂缓"),
+            ("先不送审、不合并。现已恢复，请核准。", ""),
+            ("> 先不送审、不合并。\n现已恢复，请核准。", ""),
+        ):
+            r = self.project(body="Closes #1\n\n" + note)
+            self.assertEqual(r["current_state"]["open_prs"][0]["merge"]["blocked"], blocked, note)
+
     def test_corrupt_agreement_preserves_exceptions(self):
         (self.folder / "agreement.csv").write_bytes(b"\xff")
         got, notes = self.queue(self.project())
