@@ -22,6 +22,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 sys.path.insert(0, str(Path(__file__).parent))
+import merge_officer  # noqa: E402  只复用判定函数，日报不执行合并
 import netwait  # noqa: E402  唤醒后等网络的共用实现（P9）
 import progress_data  # noqa: E402  复用名册路径、CURRENT 的“下一步”抽取
 
@@ -288,6 +289,36 @@ def last_change(root, ref):
 
 # ---------- GitHub ----------
 
+def merge_snapshot(repo, pr, rules):
+    """复用本次 open 读取。只留下分流依据，不把正文、完整路径清单等抄进日报。"""
+    mo = merge_officer
+    f = mo.facts_of(repo, pr)
+    body = pr.get("body") or ""
+    ask = mo.exception_reasons(f, rules)
+    # 正文是线索，不是授权或审查回执。例外与技术阻塞分别保留。
+    checks = sorted(f["checks"])
+    if pr.get("state") != "OPEN" or pr.get("isDraft") not in (True, False) or mo.malformed(f):
+        blocked = "核对 PR 状态和完整版本"
+    elif f["draft"]:
+        blocked = "草稿"
+    elif re.search(r"先不送审、不合并|暂不合并|先不合并", body):
+        blocked = "正文注明暂缓"
+    elif f["mergeable"] == "CONFLICTING" or pr.get("mergeStateStatus") == "DIRTY":
+        blocked = "解决冲突"
+    elif re.search(r"未送审|自己审|合并前还差一步|不能合并（[^）]*未审", body):
+        blocked = "核对独立审查回执"
+    elif not f["closes"] and rules["return_when"].get("missing_closes"):
+        blocked = "核对关联 issue"
+    elif f["mergeable"] != "MERGEABLE" or not checks or any(c not in {"SUCCESS", "NEUTRAL", "SKIPPED"} for c in checks):
+        blocked = "核对可合并状态和检查结果"
+    elif pr.get("mergeStateStatus") not in ("CLEAN", "HAS_HOOKS"):
+        blocked = "核对目标分支限制"
+    else:
+        blocked = ""
+    return {"repo": repo, "head": f["head_sha"], "target": pr.get("baseRefName"),
+            "ask": ask, "blocked": blocked, "checks": checks}
+
+
 class GitHub:
     """gh 取数。网络类失败按 netwait.Budget 重试（#176：唤醒后代理还没通）：从第一次失败算起总共最多等 wait 秒，整轮共用；
     预算用完、或别的原因连不上一次后，后面的仓库不再等，直接标同一个原因。wait 默认 0：不等，照旧。"""
@@ -357,9 +388,14 @@ class GitHub:
 
     def open_prs(self, repo):
         rows = self._run("pr", "list", "-R", repo, "--state", "open", "--limit", str(GH_LIMIT["open_prs"]),
-                         "--json", "number,title,createdAt")
-        return [{"number": r["number"], "title": r["title"], "created": r.get("createdAt")}
-                for r in self._cap(repo, "open_prs", rows)]
+                         "--json", merge_officer.PR_FIELDS + ",baseRefName,mergeStateStatus,createdAt")
+        try:
+            rules = merge_officer.load_rules()
+            return [{"number": r["number"], "title": r["title"], "created": r.get("createdAt"),
+                     "merge": merge_snapshot(repo, r, rules)}
+                    for r in self._cap(repo, "open_prs", rows)]
+        except (KeyError, OSError, ValueError, AttributeError, TypeError) as e:
+            raise Fail(f"当前 PR 分流依据读不全（{type(e).__name__}）")
 
     def milestones(self, repo):
         owner, name = repo.split("/", 1)
