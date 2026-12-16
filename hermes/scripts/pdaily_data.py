@@ -297,13 +297,14 @@ def merge_snapshot(repo, pr, rules):
     ask = mo.exception_reasons(f, rules)
     # 引用的历史状态、代码示例不作为现状；正文线索永远不能清除合并例外。
     prose = re.sub(r"(?ms)^[ \t]*>[^\n]*|```.*?```", "", body)
-    # 正文是线索，不是授权或审查回执。例外与技术阻塞分别保留。
+    _, hold, after = prose.rpartition("先不送审、不合并")
+    # 只看最后一次暂停之后明确恢复送审的文字。网络或检查恢复不改变任务状态。
     checks = sorted(f["checks"])
     if pr.get("state") != "OPEN" or pr.get("isDraft") not in (True, False) or mo.malformed(f):
         blocked = "核对 PR 状态和完整版本"
     elif f["draft"]:
         blocked = "草稿"
-    elif "先不送审、不合并" in prose and not re.search(r"已恢复|解除暂缓|恢复送审|恢复合并", prose):
+    elif hold and not re.search(r"解除暂缓|恢复送审|恢复合并|现已恢复[，, ]*请核准", after):
         blocked = "正文注明暂缓"
     elif f["mergeable"] == "CONFLICTING" or pr.get("mergeStateStatus") == "DIRTY":
         blocked = "解决冲突"
