@@ -6,6 +6,10 @@
 
 证据目录：`~/Library/Application Support/DigitalTwin/evidence/<批次目录>/`（备份含密钥，权限 700/600，不进仓库）。
 
+## 2026-12-16：合并官按仓补查与日报分流已装机（#515，PR #516 `9f7aaed`）
+- 已同步 5 个脚本到 `~/.hermes/scripts/`，与合并版逐字节一致。[主分支 CI](https://github.com/Natsukashii1997/digital-twin/actions/runs/49718989036) 通过。沿用原半小时巡视和授权。
+- 12:33:54 至 12:34:29 实跑 9/9 仓。签署以来合入 71 个，执行器有记录 67 个，本轮补记 4 个，历史待核 3 → 0。12:34 复核 43 个开放 PR，7 个例外均有冲突，需本人决定合并 0 个。未另合、未发卡。证据目录 `516-merge-patrol-20261216-1230/`。
+
 ## 2026-12-12：合并官巡视恢复（#513，PR #514 `879a727`）
 
 - 常浩回「恢复巡视」，取代 12-01 日报拍板 ⑤ 的「影子合并官先停用」（那条推荐说「判定照常在跑」，不成立）。已登记 DECIDED。
@@ -36,32 +40,9 @@
 
 ## 2026-12-10：本文件归档，旧记录搬进 docs/history（#416，PR #504 `8cc383f`）
 
-- 594 KB 减到 53 KB；历史文件和归档前逐字节一致。审查链 `r1a25f57136401` 第 2 轮通过。
+- 594 KB 减到 53 KB；历史文件和归档前逐字节一致。12 月 6 日至 10 日的降级保留、停用、自动化体检三条原文见[归档](docs/history/CURRENT-至2026-12-10.md#L9-L31)。审查链 `r1a25f57136401` 第 2 轮通过。
 - 真实账本合并前后各扫一次：主线、搁置、未解析都没变，「记录和事实对不上」数字分身 15 → 1，少的 14 条都是旧节标题引起的过期提醒。次日 10:00 日报还没看，看过再关 #416。
 - 正文搬走后这里看不到、但单子还开着的旧任务：#31（G5 通知投递，代码只在本机分支）、#37、#32（ORCA，PR #40 已关未合）。去留没定。
-
-## 2026-12-10：自动化体检每周一 11:00 自动跑（#501，PR #502 `2fe4308`）
-
-- 新增 `hermes/scripts/automation_checkup.py`，装在 `~/.hermes/scripts/`，和 main 逐字节一致；Hermes 无模型定时任务 `e8e4ec5c8589`，每周一 11:00，发到和 skill 月度体检同一个飞书私聊，下次 2026-12-14。依据：agent-kit 批阅单第 11 项，常浩 2026-11-27 回「1～11 都按推荐」。
-- 真实验收：17:16 让网关到点自己派了一次（来源 builtin），`last_status ok`，launchd 状态、Hermes、crontab 都查到了，没有遗留进程；飞书私聊回读内容完整。失败退出码只在测试里验过，没有真的造一次失败去看通知。
-- 撤回：`hermes cron remove e8e4ec5c8589`，删 `~/.hermes/scripts/automation_checkup.py`，revert #502。任务表改前备份在证据目录 `2026-12-10-501-weekly-checkup/`。
-- 转出去的：底层体检两处读取失败没记成盲区（my-skills#208）；体检报出的双端功能进度卡连续失败（#503，没修）。
-
-## 2026-12-07：冻结的执行底座已停用（常浩「按顺序停」，#487）
-
-- 按常浩批的顺序停：① 巡检去掉过滤代理、门卫规则、工人接单三项检查，账本没有要查的派单就不连中台（#487 已合并 `27cbf5c`，新的 `health_check.py`、`openloop.py` 12-07 已装，和 main 逐字节一致；12-08 09:45 的巡检日志里已没有这三项）；② 猛鬼兽的派单技能 autoloop 已卸、网关已重连，两张过期派单已收掉；③④ 9 个系统服务（gate.publisher、gate.intake、gate.readonly、gate.gatekeeper、gate.hub、worker-up、pf-dt-worker、probe.dt-gate、probe.dt-secretary）常浩亲手输密码后全部停下，plist 挪到 `/Library/Application Support/DigitalTwin/retired-2026-12-07/`；⑤ 过滤代理 egress 已停，plist 挪到证据目录 `retire-2026-12-07/launchagents/`。
-- 12-08 现查：系统域已没有 cn.digital-twin 服务，主账号域只剩巡检 `cn.digital-twin.health`；门卫账号下 12-04 起没人管的飞书事件长连接进程（lark-cli event _bus）也已不在。dt-gate、dt-worker、dt-secretary 三个账号和它们的数据都没删，账号下只剩系统自带的后台进程。
-- 撤回：证据目录 `retire-2026-12-07/` 里有「撤回-恢复系统服务.sh」（挪回 plist 并重新加载，要 sudo）、技能备份 `skills/autoloop`、装机前的旧脚本 `installed-before/`。
-- 顺带看到、没处理：12-08 巡检报 12-07 有 15 次主对话走了回退模型 deepseek-flash，原因没查。
-
-## 2026-12-06：降级保留——定位改成 PAIOS 的飞书侧和共享件，执行底座冻结（#485）
-
-- 常浩 12-06 先和 GPT 定了「数字分身并入 PAIOS」的方案，Claude 对照现状提了修正（个人上下文不经猛鬼兽转述、PAIOS 还依赖这里的合并执行器、名册和飞书发信配置），常浩问「是不是可以直接删」，Claude 现查后答不能删，常浩回「降级保留」。登记见 DECIDED 12-06。
-- 文档跟着改：PRD 加第 0 节新定位；总纲 v2.3、DT-ORC 工程基线文件头标冻结归档；AGENTS.md 从 157,840 字节重写到约 17KB，「结构」清单逐行原样搬到 `docs/仓库结构.md`（在用，76 条）和 `docs/归档/执行底座-2026-12-06.md`（冻结，57 条），`install_hold.txt` 和 agent-autoloop 结构梳理里的指针跟着改。脚本、安装副本、定时任务一个没动。
-- 冻结部分 12-06 现查还在跑：9 个系统服务（gate.hub、gate.gatekeeper、gate.intake、gate.readonly、gate.publisher、pf-dt-worker、worker-up、两个账号探针）和过滤代理 egress；猛鬼兽装着 autoloop 技能。停用是停服，另列停用单逐步问常浩。
-- 方向下还没定的（不在 #485）：现有飞书派单去留、日报和 PAIOS 早报怎么合、飞书窄入口、未闭环账本怎么接 PAIOS 任务视图、名册里 agent-autoloop 的去留。
-- 按旧说法搜过（总纲 v2.3 为准、唯一工程实现基线、唯一主线）：命中的都在冻结文档里（ARCHITECTURE 正文、ADR-015、八块协议设计、总纲对照），文件头或归档索引已标冻结，正文不改。唯一在用的命中是猛鬼兽规程 `hermes/workspace/HERMES.md` 第 12 行「唯一总纲为 ARCHITECTURE.md」：12-01 定的是随 5b-3 改成「总纲 v2.3 在上」、一起装，12-06 后应改成以 PAIOS 为准；5b-3 本身做不做取决于猛鬼兽还派不派单（没定），所以这次没改，改时要装进 `~/.hermes/workspace/` 并重启网关。
-- 亚古兽「企微侧边栏·双端功能全景进度卡」上一次执行是 failed（12-06 现查），还没查原因。
 
 ## 2026-11-30：《个人 AI 底层架构总纲 v2.3》冻结，定为项目底层框架（#425，常浩「都按推荐」）
 
