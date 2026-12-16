@@ -65,6 +65,9 @@ class Daily(unittest.TestCase):
         self.assertTrue(self.queue(self.project(body="Closes #1，原来暂不合并，现已恢复"))[0])
         quoted = "Closes #1\n> 先不送审、不合并。\n现已恢复，请核准"
         self.assertTrue(self.queue(self.project(body=quoted))[0])
+        for note in ("依赖已恢复，先不送审、不合并。", "先不送审、不合并。CI 已恢复，但仍待验收。"):
+            self.assertFalse(self.queue(self.project(body="Closes #1 " + note))[0])
+        self.assertTrue(self.queue(self.project(body="Closes #1 先不送审、不合并。现已恢复，请核准"))[0])
         r = self.project(body="Closes #1 先不送审、不合并")
         risks = facts.risks(W, [r], [], {"actions": {}, "projects": {"errors": {}}})
         self.assertIn("needs-info", str(risks))
