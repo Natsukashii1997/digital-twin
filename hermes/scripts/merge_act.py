@@ -249,6 +249,8 @@ def send_cards(rows, facts_by_key, chat=None):
             continue
         card = {"message_id": mid, "repo": r["repo"], "pr": r["pr"], "head": r["head_sha"],
                 "tier": r["tier"], "suggestion": r["suggestion"], "title": r["title"], "sent_at": mo.now()}
+        if f:
+            card["evidence_sha"] = mo.decision_evidence(f, mo.exception_reasons(f, rules))
         update_cards(lambda d: d["cards"].append(card))      # 发一张记一张；发消息不在锁里
     return errors
 

@@ -14,7 +14,6 @@
 """
 import argparse
 import csv
-import hashlib
 import datetime as dt
 import json
 import os
@@ -81,11 +80,15 @@ def recent_merge_keys(day, notes):
     """复用日报的未决提醒间隔。只认确实发出、回读通过且能与快照逐条对上的候选。"""
     import pdaily_act as cards
     keys = set()
-    for ago in range(1, cards.PENDING_DAYS):
+    at = cards.now()
+    for ago in range(1, cards.PENDING_DAYS + 1):
         d = (day - dt.timedelta(days=ago)).isoformat()
         try:
             stamp, rec = cards.delivered(d)
             if stamp != d:
+                continue
+            sent = pdaily_data.parse_ts(rec.get("at"))
+            if not sent or not dt.timedelta(0) <= at - sent < dt.timedelta(days=cards.PENDING_DAYS):
                 continue
             replies = cards.state_of(d, rec)
             for n, item in enumerate(cards.card_decisions(d, rec), 1):
@@ -99,17 +102,33 @@ def recent_merge_keys(day, notes):
     return keys
 
 
+def decided_evidence(notes):
+    """只沿用能对上发卡证据的人工决定。旧卡缺指纹、重复卡有歧义，均不阻止新例外。"""
+    ledger = actions.SHADOW / "agreement.csv"
+    cache = actions.SHADOW / "cards.json"
+    if not ledger.exists():
+        return set()
+    try:
+        with ledger.open(encoding="utf-8", newline="") as f:
+            owners = {(r["repo"], r["pr"], r["head_sha"]): pdaily_data.parse_ts(r["owner_at"])
+                      for r in csv.DictReader(f) if r.get("owner") in ("合并", "退回") and r.get("owner_at")}
+        if not owners or not cache.exists():
+            return set()
+        evidence = {}
+        for c in json.loads(cache.read_text(encoding="utf-8"))["cards"]:
+            key = c["repo"], str(c["pr"]), c["head"]
+            if key in owners and pdaily_data.parse_ts(c["sent_at"]) <= owners[key]:
+                evidence.setdefault(key, []).append(c.get("evidence_sha"))
+        return {(*key, ids[0]) for key, ids in evidence.items() if len(ids) == 1 and ids[0]}
+    except (OSError, KeyError, ValueError, TypeError, AttributeError, csv.Error):
+        notes.append("合并候选：历史处置未核实，保留当前例外供核对")
+        return set()
+
+
 def merge_candidates(w, recs, notes):
     import pdaily_act as cards
-    out, seen, decided = [], set(), set()
-    ledger = actions.SHADOW / "agreement.csv"
-    if ledger.exists():
-        try:
-            with ledger.open(encoding="utf-8", newline="") as f:
-                decided = {(r["repo"], r["pr"], r["head_sha"]) for r in csv.DictReader(f)
-                           if r.get("owner") and r.get("owner_at")}
-        except (OSError, KeyError, ValueError, csv.Error):
-            notes.append("合并候选：历史处置未核实，保留当前例外供核对")
+    out, seen = [], set()
+    decided = decided_evidence(notes)
     recent = recent_merge_keys(w[0].date(), notes)
     for r in recs:
         pid = r["project_id"]
@@ -124,12 +143,12 @@ def merge_candidates(w, recs, notes):
             if not m or not m["ask"] or merge_block(r, m):
                 continue
             key = (m["repo"], str(pr["number"]), m["head"])
-            if key in decided or key in seen:
+            if (*key, m["evidence_sha"]) in decided or key in seen:
                 continue
             seen.add(key)
             # 既有日报用事项原文识别新旧；版本、命中理由和检查证据变了，不能沿用上次答案。
             ref = f'{m["repo"]}#{pr["number"]}@{m["head"][:12]}'
-            digest = hashlib.sha256(json.dumps(m, sort_keys=True).encode()).hexdigest()[:10]
+            digest = m["evidence_sha"][:12]
             c = cand("merge", pid, f"{ref} 合并例外（依据 {digest}）", "；".join(m["ask"]),
                      "GitHub 当前 PR 与合并规则", [pr["title"], m["head"], *m["ask"]], since=pr.get("created"))
             if cards.cand_key(c) in recent:

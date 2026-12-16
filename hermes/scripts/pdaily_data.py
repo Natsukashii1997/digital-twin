@@ -324,7 +324,7 @@ def merge_snapshot(repo, pr, rules):
     else:
         blocked = ""
     return {"repo": repo, "head": f["head_sha"], "target": pr.get("baseRefName"),
-            "ask": ask, "blocked": blocked, "checks": checks}
+            "ask": ask, "blocked": blocked, "checks": checks, "evidence_sha": mo.decision_evidence(f, ask)}
 
 
 class GitHub:

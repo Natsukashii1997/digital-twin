@@ -36,6 +36,7 @@ import argparse
 import base64
 import csv
 import datetime as dt
+import hashlib
 import json
 import os
 import re
@@ -141,6 +142,10 @@ def facts_of(repo, pr):
                                    and f["deletions"] == 0)),
         "from_fork": from_fork,
         "checks": checks,
+        "target": pr.get("baseRefName"), "merge_state": pr.get("mergeStateStatus"),
+        "check_details": sorted([str(c.get(k) or "") for k in
+                                 ("__typename", "workflowName", "name", "context", "status", "conclusion", "state")]
+                                for c in pr.get("statusCheckRollup") or []),
         "closes": bool(pr.get("closingIssuesReferences")) or bool(CLOSES.search(pr.get("body") or "")),
     }
 
@@ -205,6 +210,14 @@ def exception_reasons(f, rules):
     if tiers and not ask and tier not in tiers:
         ask.append(f"风险档 {tier} 不在按策略合并的范围里")
     return ask
+
+
+def decision_evidence(f, reasons):
+    """卡片缓存与日报共用。检查顺序、网址和运行时间不改变证据，名称和结果会改变。"""
+    basis = {k: f.get(k) for k in ("repo", "pr", "head_sha", "base_sha", "target", "draft", "closes",
+                                   "mergeable", "merge_state", "check_details")}
+    basis["exceptions"] = sorted(reasons)
+    return hashlib.sha256(json.dumps(basis, sort_keys=True).encode()).hexdigest()
 
 
 def malformed(f):
@@ -576,7 +589,7 @@ def _discover(repo, budget, since, audit_errors=None):
         mid = lo + dt.timedelta(seconds=int((hi - lo).total_seconds()) // 2)
         return merged_window(lo, mid) + merged_window(mid + dt.timedelta(seconds=1), hi)
 
-    opened = [facts_of(repo, p) for p in listing("open", PR_FIELDS)]
+    opened = [facts_of(repo, p) for p in listing("open", PR_FIELDS + ",baseRefName,mergeStateStatus")]
     merged = {}
     if since:
         try:
