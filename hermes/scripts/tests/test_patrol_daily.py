@@ -63,7 +63,11 @@ class Daily(unittest.TestCase):
 
     def test_uncertain_pause_is_a_clue_and_cannot_hide_exception(self):
         self.assertTrue(self.queue(self.project(body="Closes #1，原来暂不合并，现已恢复"))[0])
+        quoted = "Closes #1\n> 先不送审、不合并。\n现已恢复，请核准"
+        self.assertTrue(self.queue(self.project(body=quoted))[0])
         r = self.project(body="Closes #1 先不送审、不合并")
+        risks = facts.risks(W, [r], [], {"actions": {}, "projects": {"errors": {}}})
+        self.assertIn("needs-info", str(risks))
         got, notes = self.queue(r)
         self.assertFalse(got)
         self.assertIn("暂缓", str(notes))
@@ -111,4 +115,3 @@ class Daily(unittest.TestCase):
         p = self.folder / "patrol.jsonl"
         p.write_text(json.dumps({"at": W[0].isoformat(), "status": "not_started"}) + "\n")
         self.assertIn("未开始", str(facts.patrol_risks(W)))
-

@@ -156,4 +156,3 @@ class ScanUnit(unittest.TestCase):
             timeline, why = mp.coverage_timeline({"act": {"owner": "o"}}, "2026-11-03T00:00:00Z")
             self.assertEqual(why, "")
             self.assertEqual(len(timeline), 2)
-
