@@ -295,16 +295,21 @@ def merge_snapshot(repo, pr, rules):
     f = mo.facts_of(repo, pr)
     body = pr.get("body") or ""
     ask = mo.exception_reasons(f, rules)
-    # 引用的历史状态、代码示例不作为现状；正文线索永远不能清除合并例外。
-    prose = re.sub(r"(?ms)^[ \t]*>[^\n]*|```.*?```", "", body)
+    # PR 模板用加粗引言写状态。只留这种明确提示，其余引文和代码示例不当现状。
+    plain = re.sub(r"(?s)```.*?```", "", body)
+    notice = re.compile(r"^>\s*\*\*[^*\n]*(?:未送审|合并前还差一步)[^*\n]*\*\*")
+    prose = "\n".join(line for line in plain.splitlines()
+                      if not line.lstrip().startswith(">") or notice.match(line.lstrip()))
     _, hold, after = prose.rpartition("先不送审、不合并")
-    # 只看最后一次暂停之后明确恢复送审的文字。网络或检查恢复不改变任务状态。
+    # 只认最后一次暂停之后的明确肯定句。否定句、网络或检查恢复不改变任务状态。
+    resumed = any(re.fullmatch(r"(?:现已|已)?(?:解除暂缓|恢复送审|恢复合并)|现已恢复[，, ]*请核准",
+                               clause.strip(" *")) for clause in re.split(r"[。！；;\n]", after))
     checks = sorted(f["checks"])
     if pr.get("state") != "OPEN" or pr.get("isDraft") not in (True, False) or mo.malformed(f):
         blocked = "核对 PR 状态和完整版本"
     elif f["draft"]:
         blocked = "草稿"
-    elif hold and not re.search(r"解除暂缓|恢复送审|恢复合并|现已恢复[，, ]*请核准", after):
+    elif hold and not resumed:
         blocked = "正文注明暂缓"
     elif f["mergeable"] == "CONFLICTING" or pr.get("mergeStateStatus") == "DIRTY":
         blocked = "解决冲突"
