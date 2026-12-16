@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import actions
+import merge_act as ma
 import merge_officer as mo
 import pdaily_data as data
 import pdaily_facts as facts
@@ -104,14 +105,44 @@ class Daily(unittest.TestCase):
             self.assertFalse(got)
             self.assertIn("未核实", str(notes))
 
-    def test_only_verified_delivery_deduplicates(self):
+    def test_same_head_new_evidence_after_return(self):
+        # 从实际发卡缓存格式到日报，不向飞书发请求。
+        path = self.folder / "cards.json"
+        row = dict(repo="o/app", pr="7", head_sha=self.p["headRefOid"], tier="L1", suggestion="问常浩", title="任务")
+        key = ("o/app", "7", row["head_sha"])
+        (self.folder / "agreement.csv").write_text("repo,pr,head_sha,owner,owner_at\n" +
+            ",".join(key) + ",退回,2026-12-14T10:00:00+08:00\n")
+        self.assertTrue(self.queue(self.project())[0])    # 旧卡没有证据，不能压掉
+        with patch.object(ma, "CARDS", path), patch.object(mo, "trusted_roster"), \
+                patch.object(mo, "coverage_gap", return_value=None), patch.object(mo.netwait, "gate"), \
+                patch.object(ma, "build_card"), patch.object(ma, "send", return_value="msg"), \
+                patch.object(mo, "now", return_value="2026-12-14T09:00:00+08:00"):
+            self.assertFalse(ma.send_cards([row], {key: mo.facts_of("o/app", self.p)}, "oc_test"))
+        self.assertFalse(self.queue(self.project())[0])   # 完全相同
+        with patch.object(mo, "load_rules", return_value=dict(mo.load_rules(), ask_labels=["needs-info", "ask"])):
+            self.assertTrue(self.queue(self.project(labels=[{"name": "needs-info"}, {"name": "ask"}]))[0])
+        self.assertTrue(self.queue(self.project(statusCheckRollup=[{"name": "new", "conclusion": "SUCCESS"}]))[0])
+
+    def test_previous_delivery_two_days_ago_uses_actual_time(self):
+        (c,), _ = self.queue(self.project())
+        item = dict(sources=[c], keys=[act.cand_key(c)])
+        clock = dt.datetime(2026, 12, 16, 8, tzinfo=data.TZ)
+        for age, expected in [(47, False), (48, True), (49, True)]:
+            rec = {"at": (clock - dt.timedelta(hours=age)).isoformat()}
+            with patch.object(act, "now", return_value=clock), patch.object(act, "state_of", return_value={}), \
+                    patch.object(act, "delivered", side_effect=lambda d: (d, rec) if d == "2026-12-13" else (None, None)), \
+                    patch.object(act, "card_decisions", return_value=[item]):
+                self.assertEqual(bool(self.queue(self.project())[0]), expected, age)
+
+    @patch.object(act, "now", return_value=dt.datetime(2026, 12, 16, 8, tzinfo=data.TZ))
+    def test_only_verified_delivery_deduplicates(self, clock):
         (item,), _ = self.queue(self.project())
         day = "2026-12-14"
         snap = {"day": day, "decisions": [{"keys": [act.cand_key(item)], "sources": [item]}]}
         text = json.dumps(snap, ensure_ascii=False, sort_keys=True)
         (self.folder / (day + ".decisions.sent.json")).write_text(text)
         f = self.folder / (day + ".delivery.json")
-        rec = dict(stat_day=day, sent=True, message_id="example", decisions_sha=hashlib.sha256(text.encode()).hexdigest())
+        rec = dict(stat_day=day, sent=True, at="2026-12-15T08:00:00+08:00", message_id="example", decisions_sha=hashlib.sha256(text.encode()).hexdigest())
         f.write_text(json.dumps(rec))
         self.assertTrue(self.queue(self.project())[0])
         f.write_text(json.dumps(dict(rec, read_back=True)))
