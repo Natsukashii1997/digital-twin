@@ -1,7 +1,10 @@
 """AI HOT 热点榜推送（#163）自测：接口用 file:// 假数据，假 lark-cli 记下每次调用；不联网、不碰真实记录目录。"""
 import _isolation  # noqa: F401  统一测试隔离（#212），必须是第一句：在导入任何被测脚本之前
+import gzip
+import http.server
 import json
 import os
+import threading
 import subprocess
 import sys
 import tempfile
@@ -79,14 +82,51 @@ class AihotHot(unittest.TestCase):
             sid = it["links"]["story"].rsplit("/", 1)[1]
             (self.api / "stories" / sid).write_text(json.dumps({"story": {"digest": digest}}, ensure_ascii=False), encoding="utf-8")
 
-    def run_script(self, *args, now=NOW, chat=CHAT):
+    def run_script(self, *args, now=NOW, chat=CHAT, base=None):
         env = {k: v for k, v in os.environ.items() if k != "FEISHU_HOME_CHANNEL"}
-        env.update(DT_AIHOT_BASE=self.api.as_uri() + "/", DT_AIHOT_DIR=str(self.dir), DT_AIHOT_BANNER=str(self.banner),
+        env.update(DT_AIHOT_BASE=base or self.api.as_uri() + "/", DT_AIHOT_DIR=str(self.dir), DT_AIHOT_BANNER=str(self.banner),
                    DT_LARK_CLI=str(self.fake / "lark-cli"), FAKE_DIR=str(self.fake), DT_NOW=now,
                    DT_AIHOT_RETRY_WAIT="0", HERMES_HOME="/x", DT_HERMES_ENV=str(self.tmp / "hermes.env"))
         if chat:
             env["FEISHU_HOME_CHANNEL"] = chat
         return subprocess.run([sys.executable, "-B", str(SCRIPT), *args], capture_output=True, text=True, env=env, timeout=60)
+
+    def serve(self, mode):
+        """#517：本机 HTTP 服务模拟 aihot.news。gzip：没声明 Accept-Encoding: gzip 回 406，否则回 gzip 压缩内容（2026-12-18 起线上的样子）；
+        plain：不要求压缩、回原文。返回接口地址；记下每次请求的路径和 Accept-Encoding 到 self.seen。"""
+        api, seen = self.api, []
+        self.seen = seen
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                enc = self.headers.get("Accept-Encoding", "")
+                seen.append((self.path, enc))
+                f = api / self.path.lstrip("/")
+                hdr = {}
+                if mode == "gzip" and "gzip" not in enc:
+                    code, body = 406, json.dumps({"type": "/problems/compression-required", "status": 406}).encode()
+                elif not f.is_file():
+                    code, body = 404, b"{}"
+                elif mode == "gzip":
+                    code, body, hdr = 200, gzip.compress(f.read_bytes()), {"Content-Encoding": "gzip"}
+                else:
+                    code, body = 200, f.read_bytes()
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                for k, v in hdr.items():
+                    self.send_header(k, v)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *a):
+                pass
+
+        srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        return f"http://127.0.0.1:{srv.server_address[1]}/"
 
     def calls(self):
         p = self.fake / "calls.jsonl"
@@ -282,6 +322,28 @@ class AihotHot(unittest.TestCase):
         self.assertEqual((r.returncode, r.stdout), (0, ""))
         (_, _, chat), = self.sent_cards()
         self.assertEqual(chat, CHAT)
+
+
+    def test_gzip响应_榜单和详情都解压_照常发送(self):
+        """#517：线上接口只发 gzip，榜单和 10 条详情都要声明并解压。"""
+        r = self.run_script(base=self.serve("gzip"))
+        self.assertEqual((r.returncode, r.stdout), (0, ""), r.stderr)
+        (card, _, _), = self.sent_cards()
+        rows = [e for e in card["body"]["elements"] if e["tag"] == "column_set"]
+        self.assertEqual([len(x["columns"][1]["elements"]) for x in rows], [2] * 10)   # 10 条都有概括：详情也解压成功
+        self.assertEqual([p for p, _ in self.seen][0], "/hot-topics")
+        self.assertEqual(len(self.seen), 11)
+        self.assertTrue(all("gzip" in enc for _, enc in self.seen), self.seen)
+
+    def test_未压缩响应_照常解析(self):
+        """服务端没压缩（不带 Content-Encoding）时照原文解析。"""
+        r = self.run_script("--dry-run", base=self.serve("plain"))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        card = json.loads(r.stdout)
+        self.assertEqual(card["config"]["summary"]["content"], TITLE)
+        rows = [e for e in card["body"]["elements"] if e["tag"] == "column_set"]
+        self.assertEqual([len(x["columns"][1]["elements"]) for x in rows], [2] * 10)
+        self.assertEqual(len(self.seen), 11)
 
 
 if __name__ == "__main__":
