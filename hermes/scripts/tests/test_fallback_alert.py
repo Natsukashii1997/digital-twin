@@ -1,4 +1,5 @@
 """fallback_alert.py（#519）：回退当场提醒、日志轮转、原因分类、登录到期提醒。"""
+import _isolation  # noqa: F401  统一测试隔离（#212），必须是第一句：在导入任何被测脚本之前
 import contextlib
 import io
 import json
@@ -6,7 +7,9 @@ import os
 import socket
 import sys
 import tempfile
+import time
 import unittest
+from unittest import mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -53,7 +56,9 @@ class Base(unittest.TestCase):
         self.saved = {k: getattr(fa, k) for k in self.patch}
         for k, v in self.patch.items():
             setattr(fa, k, v)
-        self.env = {k: os.environ.get(k) for k in ("DT_NOW", "DT_FALLBACK_PROXY")}
+        self.env = {k: os.environ.get(k) for k in ("DT_NOW", "DT_FALLBACK_PROXY", "TZ")}
+        os.environ["TZ"] = "Asia/Shanghai"   # 到期时间按本地时区显示；CI 是 UTC
+        time.tzset()
         os.environ["DT_NOW"] = "2026-12-18T10:00:00"
         os.environ["DT_FALLBACK_PROXY"] = f"http://127.0.0.1:{free_port()}"
 
@@ -65,6 +70,7 @@ class Base(unittest.TestCase):
                 os.environ.pop(k, None)
             else:
                 os.environ[k] = v
+        time.tzset()
         self.tmp.cleanup()
 
     def set_auth(self, info, code=0):
@@ -171,6 +177,77 @@ class FallbackTest(Base):
         self.append(self.log, FB_LOGIN[60:])
         self.assertIn("登录失效，1 次", self.run_once())
         self.assertEqual(self.run_once(), "")
+
+    def test_billing_fallback_is_reported_as_quota(self):
+        self.run_once()
+        line = ("2026-12-19 09:00:01,000 WARNING [20261219_090000_aaaaaa] agent.chat_completion_helpers: Profile default: "
+                "claude-opus-5-5[1m] via claude-subscription-directsdk-experimental refused for billing/credits — "
+                "using fallback deepseek-flash via deepseek. Top up credits, or run `hermes model` to pick a model.\n")
+        self.append(self.log, line)
+        out = self.run_once()
+        self.assertIn("猛鬼兽从 claude-opus-5-5[1m] 退到备用模型 deepseek-flash：额度或限流，1 次", out)
+
+    def test_double_rotation_reads_both_backups_in_order(self):
+        self.run_once()
+        self.append(self.log, LOGGED_OUT + FB_LOGIN)
+        self.log.rename(self.log.with_name("agent.log.1"))
+        self.log.write_text(REFUSED + FB_CRON, encoding="utf-8")
+        self.log.with_name("agent.log.1").rename(self.log.with_name("agent.log.2"))
+        self.log.rename(self.log.with_name("agent.log.1"))
+        self.log.write_text(NOISE, encoding="utf-8")
+        out = self.run_once()
+        self.assertIn("登录失效，1 次", out)
+        self.assertIn("网络或代理断了，1 次", out)
+        self.assertEqual(self.run_once(), "")
+
+    def test_old_file_without_final_newline_does_not_glue(self):
+        self.run_once()
+        self.append(self.log, "2026-12-14 09:00:00,000 INFO run_agent: last line without newline")
+        self.log.rename(self.log.with_name("agent.log.1"))
+        self.log.write_text(REFUSED + FB_CRON, encoding="utf-8")
+        self.assertIn("网络或代理断了，1 次", self.run_once())
+
+    def test_position_without_inode_does_not_replay_history(self):
+        self.append(self.log, LOGGED_OUT + FB_LOGIN)
+        fa.STATE.write_text(json.dumps({"logs": {"猛鬼兽": {"offset": 0}, "亚古兽": {"inode": "x", "offset": 1}}}),
+                            encoding="utf-8")
+        self.assertEqual(self.run_once(), "")
+        self.assertEqual(self.state()["logs"]["猛鬼兽"]["offset"], self.log.stat().st_size)
+
+    def test_failure_from_other_model_or_long_ago_is_not_the_cause(self):
+        self.run_once()
+        other = REFUSED.replace("model=claude-opus-5-5[1m]", "model=deepseek-flash")
+        self.append(self.log, other + FB_CRON)
+        self.assertIn("其他错误", self.run_once())
+        old = REFUSED.replace("2026-12-14 10:00:25", "2026-12-14 09:30:25")
+        self.append(self.log, old + FB_CRON)
+        self.assertIn("其他错误", self.run_once())
+
+    def test_stalled_stream_is_not_called_network(self):
+        self.run_once()
+        fail = ("2026-11-16 14:46:36,991 WARNING [s1] agent.conversation_loop: API call failed (attempt 3/3) "
+                "error_type=TimeoutError thread=T provider=openai-codex base_url=b model=gpt-6.2-sol "
+                "summary=Codex stream produced no parsed stream event within 307s (TTFB threshold: 300s)\n")
+        fb = ("2026-11-16 14:46:40,000 INFO [s1] agent.chat_completion_helpers: Fallback activated: "
+              "gpt-6.2-sol → deepseek-flash (deepseek)\n")
+        self.append(self.agu, fail + fb)
+        out = self.run_once()
+        self.assertIn("模型长时间没输出", out)
+        self.assertNotIn("闪电猫", out)
+
+    def test_bad_inputs_never_exit_nonzero_and_report_once_a_day(self):
+        (self.home / "cron/jobs.json").write_text('{"jobs": null}', encoding="utf-8")
+        self.set_auth(None)
+        self.run_once()
+        self.append(self.log, LOGGED_OUT + FB_LOGIN)
+        self.assertIn("登录失效", self.run_once())
+        with mock.patch.object(fa, "find_fallbacks", side_effect=RuntimeError("boom")):
+            self.append(self.log, NOISE)
+            first = self.run_once()
+            self.assertIn("回退提醒脚本自己出错了（RuntimeError: boom）", first)
+            self.append(self.log, NOISE)
+            self.assertEqual(self.run_once(), "")
+        self.assertEqual(self.state()["auth_error"], "ValueError")
 
     def test_many_entries_are_capped(self):
         self.run_once()

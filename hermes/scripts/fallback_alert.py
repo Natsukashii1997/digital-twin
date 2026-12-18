@@ -6,11 +6,14 @@
 --replay-since 从给定时间起重读两只机器人的日志、按同样格式打印，不看也不改状态（核对用）。
 
 做两件事：
-1. 回退：读两只机器人 agent.log 自上次以来新增的「Fallback activated」行，按前面同一会话最后一条「API call failed」判原因
-   （登录失效 / 网络或代理 / 额度或限流 / 其他），合成一条消息，写清该做什么。第一次运行只记住日志末尾，不补报历史；
-   日志按大小轮转（agent.log → agent.log.1）时，先把旧文件剩下的读完。
+1. 回退：读两只机器人 agent.log 自上次以来新增的回退记录：「Fallback activated: A → B」，以及计费原因时 Hermes 改写的
+   「… refused for billing/credits — using fallback B …」。原因取同一会话、同一模型、10 分钟内最后一条「API call failed」
+   （登录失效 / 额度或限流 / 模型长时间没输出 / 网络或代理 / 其他），合成一条消息，写清该做什么。
+   第一次运行、状态丢失或损坏时只记住日志末尾，不补报历史。日志按大小轮转（agent.log → .1 → .2 → .3，改名 inode 不变）时，
+   先按 inode 找到上次读的那份，把它剩下的和之后较新的备份按顺序读完；只读到最后一个换行，正在写的半行留给下次。
 2. 登录：最多每小时查一次 `claude auth status`；没登录，或 loginExpiresAt 在 3 天内，提醒一次，同一天不重复。查不了不打印，
    只记在状态里，真掉线时第 1 条照样会报。
+脚本自己出错时不以非零退出（那样定时任务每 2 分钟发一次失败通知），只打印一句出错提示，同一天不重复。
 
 为什么要有：2026-11-27 至 12-18 猛鬼兽 28 次退到 deepseek-flash，25 次是本机 claude 登录失效，3 次是本机代理断开；
 原来只有次日 09:45 巡检报前一天的次数，飞书里当场看不到（#519）。
@@ -36,23 +39,28 @@ STATE = Path(os.environ.get("DT_FALLBACK_STATE",
 CLAUDE = os.environ.get("DT_CLAUDE_CMD", "claude")
 PATH = "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:" + str(HOME / ".local/bin")
 BOTS = (("猛鬼兽", ""), ("亚古兽", "profiles/agumon"))   # (名字, 相对 Hermes 目录)
+BACKUPS = 3                    # Hermes 日志留几份备份（hermes_logging.py：每份 5 MB、3 份）
 LOOKBACK = 256 * 1024          # 往回多读这么多字节找回退原因
-MAX_READ = 8 * 1024 * 1024     # 一次最多读这么多新内容，防止状态丢失后一口气读整份旧日志
+MAX_READ = 8 * 1024 * 1024     # 一次最多读这么多新内容
+MATCH_WINDOW = dt.timedelta(minutes=10)   # 失败记录离回退超过这么久就不当原因
 AUTH_EVERY = 3600              # 秒：两次 claude auth status 之间
 EXPIRY_WARN = dt.timedelta(days=3)
 MAX_LINES = 5                  # 每类原因最多列几条
 
-FALLBACK = re.compile(r"^(?P<ts>\d{4}-\d{2}-\d{2} \d{2}:\d{2}):\d{2}[,.]\d+ \w+ (?:\[(?P<tag>[^\]]+)\] )?\S+: "
-                      r"Fallback activated: (?P<old>.+?) → (?P<new>\S+)")
-FAILED = re.compile(r"(?:\[(?P<tag>[^\]]+)\] )?\S+: API call failed \(attempt [^)]*\)"
-                    r"(?: error_type=(?P<etype>\S+))?.*?(?: summary=(?P<summary>.*))?$")
+HEAD = r"^(?P<ts>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})[,.]\d+ \w+ (?:\[(?P<tag>[^\]]+)\] )?\S+: "
+FALLBACK = re.compile(HEAD + r"Fallback activated: (?P<old>.+?) → (?P<new>\S+)")
+BILLING = re.compile(HEAD + r"Profile \S+: (?P<old>.+?) via \S+ refused for billing/credits — using fallback (?P<new>\S+) via")
+FAILED = re.compile(HEAD + r"API call failed \(attempt ")
+FIELDS = {k: re.compile(p) for k, p in (("etype", r" error_type=(\S+)"), ("model", r" model=(\S+)"),
+                                        ("summary", r" summary=(.*)$"))}
 REASONS = (
     ("login", re.compile(r"LoggedOut|no usable login|authentication_failed|OAuth session expired|HTTP 401|\b401\b|not logged in", re.I)),
     ("quota", re.compile(r"\b429\b|rate.?limit|usage limit|quota|credit|billing|overloaded", re.I)),
+    ("stall", re.compile(r"no (?:substantive )?(?:model )?progress|no parsed stream|no SSE", re.I)),
     ("network", re.compile(r"Connection|ECONNRESET|Incomplete upstream|IncompleteRead|SSLEOF|EOF|timed? ?out|"
                            r"Broken pipe|RemoteDisconnected|refused|unreachable|resolve", re.I)),
 )
-TITLE = {"login": "登录失效", "network": "网络或代理断了", "quota": "额度或限流", "other": "其他错误"}
+TITLE = {"login": "登录失效", "quota": "额度或限流", "stall": "模型长时间没输出", "network": "网络或代理断了", "other": "其他错误"}
 
 
 def now():
@@ -75,10 +83,29 @@ def write_state(state):
     tmp.replace(STATE)
 
 
-def read_range(path, start, end):
+def read_range(path, start, end=None):
     with open(path, "rb") as f:
         f.seek(start)
-        return f.read(max(0, end - start))
+        return f.read() if end is None else f.read(max(0, end - start))
+
+
+def valid_pos(pos):
+    """位置记录要 inode、offset 都是非负整数，否则当第一次运行（只记末尾，不补报）。"""
+    if not isinstance(pos, dict):
+        return None
+    vals = (pos.get("inode"), pos.get("offset"))
+    ok = all(isinstance(v, int) and not isinstance(v, bool) and v >= 0 for v in vals)
+    return pos if ok else None
+
+
+def backup_with(log, inode):
+    for k in range(1, BACKUPS + 1):
+        try:
+            if log.with_name(f"{log.name}.{k}").stat().st_ino == inode:
+                return k
+        except OSError:
+            continue
+    return None
 
 
 def new_text(log, pos):
@@ -90,73 +117,78 @@ def new_text(log, pos):
     here = {"inode": st.st_ino, "offset": st.st_size}
     if not pos:
         return "", 0, here
-    chunks = []
-    start = pos.get("offset", 0)
-    if pos.get("inode") != st.st_ino:   # 轮转过：先读完旧文件（改名成 agent.log.1，inode 不变）
-        old = log.with_name(log.name + ".1")
-        try:
-            if old.stat().st_ino == pos.get("inode"):
-                chunks.append(read_range(old, max(0, start - LOOKBACK), old.stat().st_size))
-                ctx = min(start, LOOKBACK)
-            else:
-                ctx = 0
-        except OSError:
-            ctx = 0
+    start, chunks, ctx = pos["offset"], [], 0
+    if pos["inode"] != st.st_ino:       # 轮转过：从上次那份读起，再按从旧到新读完之后的备份
+        k = backup_with(log, pos["inode"])
+        if k:
+            ctx = min(start, LOOKBACK)
+            chunks.append(read_range(log.with_name(f"{log.name}.{k}"), start - ctx))
+            chunks += [read_range(log.with_name(f"{log.name}.{j}"), 0) for j in range(k - 1, 0, -1)]
         start = 0
     elif st.st_size < start:            # 被截短：从头读
-        start, ctx = 0, 0
+        start = 0
     else:
         ctx = min(start, LOOKBACK)
-    end = min(st.st_size, start + MAX_READ)
-    lead = start - (ctx if not chunks else 0)
-    tail = read_range(log, lead, end)
-    cut = tail.rfind(b"\n") + 1        # 只读到最后一个换行：正在写的半行留给下次，免得越过去漏报
-    if lead + cut <= start:             # 新内容里还没有完整的一行
-        cut = start - lead
-    chunks.append(tail[:cut])
+    lead = start - (0 if chunks else ctx)
+    tail = read_range(log, lead, min(st.st_size, start + MAX_READ))
+    cut = max(tail.rfind(b"\n") + 1, start - lead)   # 只读到最后一个换行：正在写的半行留给下次
     here["offset"] = lead + cut
+    chunks.append(tail[:cut])
+    chunks = [c if c.endswith(b"\n") or not c else c + b"\n" for c in chunks]   # 备份末行没换行时别和下一份粘上
     data = b"".join(chunks)
     return data.decode("utf-8", errors="replace"), len(data[:ctx].decode("utf-8", errors="replace")), here
 
 
-def classify(failure):
-    if not failure:
-        return "other", ""
-    etype, summary = failure
-    blob = f"{etype} {summary}"
+def classify(blob):
     for name, pat in REASONS:
         if pat.search(blob):
-            return name, summary
-    return "other", summary
+            return name
+    return "other"
+
+
+def parse_ts(ts):
+    return dt.datetime.strptime(ts, "%Y-%m-%d %H:%M:%S")
+
+
+def cause(fail, old, ts):
+    """同一会话最后一条失败，模型对得上、时间在窗口内才算原因。"""
+    if not fail or (fail["model"] and fail["model"] != old) or parse_ts(ts) - parse_ts(fail["ts"]) > MATCH_WINDOW:
+        return "other", ""
+    return classify(f"{fail['etype']} {fail['summary']}"), fail["summary"]
 
 
 def find_fallbacks(text, begin=0, since=None):
-    """在 text 里找回退；只算 begin 之后（或 since 时间之后）的，原因从同一会话前面最后一条失败里取。"""
+    """在 text 里找回退；只算 begin 之后（或 since 时间之后）的。"""
     last_fail, out, offset = {}, [], 0
     for line in text.splitlines(keepends=True):
         at = offset
         offset += len(line)
         line = line.rstrip("\n")
         fb = FALLBACK.match(line)
-        if fb:
-            if at >= begin and (since is None or fb["ts"] >= since):
-                reason, summary = classify(last_fail.get(fb["tag"]))
-                out.append({"ts": fb["ts"], "tag": fb["tag"] or "", "old": fb["old"], "new": fb["new"],
+        bill = None if fb else BILLING.match(line)
+        hit = fb or bill
+        if hit:
+            if at >= begin and (since is None or hit["ts"] >= since):
+                reason, summary = ("quota", "") if bill else cause(last_fail.get(hit["tag"]), hit["old"], hit["ts"])
+                out.append({"ts": hit["ts"], "tag": hit["tag"] or "", "old": hit["old"], "new": hit["new"],
                             "reason": reason, "summary": summary})
             continue
-        if "API call failed" in line:
-            m = FAILED.search(line)
-            if m:
-                last_fail[m["tag"]] = (m["etype"] or "", (m["summary"] or "").strip())
+        m = FAILED.match(line)
+        if m:
+            got = {}
+            for k, p in FIELDS.items():
+                f = p.search(line)
+                got[k] = f.group(1).strip() if f else ""
+            last_fail[m["tag"]] = {"ts": m["ts"], **got}
     return out
 
 
 def job_names(home):
     try:
         d = json.loads((home / "cron/jobs.json").read_text(encoding="utf-8"))
-        jobs = d.get("jobs", []) if isinstance(d, dict) else d
-        return {j.get("id"): j.get("name") or j.get("id") for j in jobs if isinstance(j, dict)}
-    except (OSError, ValueError):
+        jobs = d.get("jobs") if isinstance(d, dict) else d
+        return {j.get("id"): j.get("name") or j.get("id") for j in (jobs or []) if isinstance(j, dict)}
+    except Exception:   # 名字只是锦上添花，读不了就显示编号
         return {}
 
 
@@ -196,6 +228,8 @@ def advice(reason, old, bot):
         return f"看闪电猫加速器有没有连上（Hermes 走 {host}:{port}，现在{state}）。"
     if reason == "quota":
         return "主模型额度用完或被限流，等恢复；急用可以在私聊说一声换模型。"
+    if reason == "stall":
+        return "上游很久没回内容，偶发可以不管；连着出现再看日志。"
     return "原因没认出来，详见 ~/.hermes/logs/agent.log（亚古兽在 profiles/agumon/logs/）。"
 
 
@@ -203,8 +237,6 @@ def render(found, names):
     """found: {bot: [回退...]} → 消息文本；没有回退返回空串。"""
     parts = []
     for bot, items in found.items():
-        if not items:
-            continue
         groups = {}
         for it in items:
             groups.setdefault((it["reason"], it["old"], it["new"]), []).append(it)
@@ -213,7 +245,7 @@ def render(found, names):
             rows = []
             for it in its[-MAX_LINES:]:
                 why = f"（{it['summary'][:120]}）" if reason == "other" and it["summary"] else ""
-                rows.append(f"- {it['ts'][5:]} {where(it['tag'], names[bot])}{why}")
+                rows.append(f"- {it['ts'][5:16]} {where(it['tag'], names.get(bot, {}))}{why}")
             if len(its) > MAX_LINES:
                 rows.insert(0, f"- 另有 {len(its) - MAX_LINES} 次更早的，略")
             parts.append("\n".join([head] + rows + ["处理：" + advice(reason, old, bot)]))
@@ -234,6 +266,8 @@ def check_auth(state, t):
     try:
         r = subprocess.run([CLAUDE, "auth", "status"], capture_output=True, text=True, timeout=30, env=env)
         info = json.loads(r.stdout)
+        if not isinstance(info, dict):
+            raise ValueError("not an object")
     except (OSError, subprocess.SubprocessError, ValueError) as e:
         state["auth_error"] = f"{type(e).__name__}"
         return ""
@@ -242,10 +276,10 @@ def check_auth(state, t):
     if not info.get("loggedIn"):
         msg = "⚠️ 猛鬼兽用的本机 Claude 没登录，Opus 会退到备用模型。"
     else:
-        raw = info.get("loginExpiresAt")
         try:
-            exp = dt.datetime.fromisoformat(str(raw).replace("Z", "+00:00")).astimezone().replace(tzinfo=None)
-        except ValueError:
+            exp = dt.datetime.fromisoformat(str(info.get("loginExpiresAt")).replace("Z", "+00:00"))
+            exp = exp.astimezone().replace(tzinfo=None)
+        except (TypeError, ValueError):
             exp = None
         if exp and exp - t < EXPIRY_WARN:
             msg = f"⏰ 猛鬼兽用的本机 Claude 登录 {exp:%m-%d %H:%M} 到期，到期后 Opus 会退到备用模型。"
@@ -253,6 +287,32 @@ def check_auth(state, t):
         return ""
     state["auth_reminded_on"] = t.date().isoformat()
     return msg + "\n处理：" + advice("login", "claude", "猛鬼兽")
+
+
+def replay(since, names):
+    found = {}
+    for bot, sub in BOTS:
+        log = (HERMES / sub if sub else HERMES) / "logs/agent.log"
+        text = ""
+        for p in [log.with_name(f"{log.name}.{k}") for k in range(BACKUPS, 0, -1)] + [log]:
+            if p.exists():
+                part = p.read_text(encoding="utf-8", errors="replace")
+                text += part if part.endswith("\n") or not part else part + "\n"
+        found[bot] = find_fallbacks(text, since=since)
+    return render(found, names)
+
+
+def scan(state):
+    if not isinstance(state.get("logs"), dict):   # 损坏的状态当成第一次运行：只记末尾，不补报
+        state["logs"] = {}
+    logs, found = state["logs"], {}
+    for bot, sub in BOTS:
+        log = (HERMES / sub if sub else HERMES) / "logs/agent.log"
+        text, begin, here = new_text(log, valid_pos(logs.get(bot)))
+        found[bot] = find_fallbacks(text, begin) if text else []
+        if here:
+            logs[bot] = here
+    return found
 
 
 def main(argv=None):
@@ -263,31 +323,22 @@ def main(argv=None):
     t = now()
     names = {bot: job_names(HERMES / sub if sub else HERMES) for bot, sub in BOTS}
     if args.replay_since:
-        found = {}
-        for bot, sub in BOTS:
-            log = (HERMES / sub if sub else HERMES) / "logs/agent.log"
-            text = ""
-            for p in (log.with_name(log.name + ".1"), log):
-                if p.exists():
-                    text += p.read_text(encoding="utf-8", errors="replace")
-            found[bot] = find_fallbacks(text, since=args.replay_since)
-        out = render(found, names)
+        out = replay(args.replay_since, names)
         if out:
             print(out)
         return 0
-    state = read_state()
-    if not isinstance(state.get("logs"), dict):   # 损坏的状态当成第一次运行：只记末尾，不补报
-        state["logs"] = {}
-    logs = state["logs"]
-    found = {}
-    for bot, sub in BOTS:
-        log = (HERMES / sub if sub else HERMES) / "logs/agent.log"
-        pos = logs.get(bot)
-        text, begin, here = new_text(log, pos if isinstance(pos, dict) else None)
-        found[bot] = find_fallbacks(text, begin) if text else []
-        if here:
-            logs[bot] = here
-    msgs = [m for m in (render(found, names), check_auth(state, t)) if m]
+    state, msgs, errors = read_state(), [], []
+    for step in (lambda: render(scan(state), names), lambda: check_auth(state, t)):
+        try:
+            msgs.append(step())
+        except Exception as e:   # 出错不以非零退出，否则定时任务每 2 分钟发一次失败通知
+            errors.append(f"{type(e).__name__}: {str(e)[:120]}")
+    if errors:
+        state["last_error"] = {"at": t.isoformat(timespec="seconds"), "what": errors}
+        if state.get("error_reported_on") != t.date().isoformat():
+            state["error_reported_on"] = t.date().isoformat()
+            msgs.append(f"⚠️ 回退提醒脚本自己出错了（{'；'.join(errors)}），今天不再重复；详情在 {STATE}")
+    msgs = [m for m in msgs if m]
     if msgs:
         print("\n\n".join(msgs))
     if not args.dry_run:
