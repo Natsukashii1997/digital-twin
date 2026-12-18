@@ -13,7 +13,8 @@
    先按 inode 找到上次读的那份，把它剩下的和之后较新的备份按顺序读完；只读到最后一个换行，正在写的半行留给下次。
 2. 登录：最多每小时查一次 `claude auth status`；没登录，或 loginExpiresAt 在 3 天内，提醒一次，同一天不重复。查不了不打印，
    只记在状态里，真掉线时第 1 条照样会报。
-脚本自己出错时不以非零退出（那样定时任务每 2 分钟发一次失败通知），只打印一句出错提示，同一天不重复。
+脚本自己出错时不以非零退出（那样定时任务每 2 分钟发一次失败通知），只打印一句出错提示，同一天不重复；出错的那只机器人
+位置不推进，下次重读。唯一例外：状态文件写不进去（磁盘满、权限）时以非零退出，由定时任务的失败通知提醒去修。
 
 为什么要有：2026-11-27 至 12-18 猛鬼兽 28 次退到 deepseek-flash，25 次是本机 claude 登录失效，3 次是本机代理断开；
 原来只有次日 09:45 巡检报前一天的次数，飞书里当场看不到（#519）。
@@ -202,8 +203,11 @@ def where(tag, names):
 def proxy():
     raw = (os.environ.get("DT_FALLBACK_PROXY") or os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy")
            or "http://127.0.0.1:8086")
-    u = urlsplit(raw if "://" in raw else "http://" + raw)
-    return u.hostname or "127.0.0.1", u.port or 80   # 只用主机和端口，不碰里面可能带的账号
+    try:
+        u = urlsplit(raw if "://" in raw else "http://" + raw)
+        return u.hostname or "127.0.0.1", u.port or 80   # 只用主机和端口，不碰里面可能带的账号
+    except ValueError:   # 端口写坏
+        return "127.0.0.1", 8086
 
 
 def proxy_line():
@@ -302,17 +306,22 @@ def replay(since, names):
     return render(found, names)
 
 
-def scan(state):
+def scan(state, errors):
+    """两只机器人各自读；返回 (回退, 新位置)。出错的那只位置不动，下次重读；位置要等消息排好才写回。"""
     if not isinstance(state.get("logs"), dict):   # 损坏的状态当成第一次运行：只记末尾，不补报
         state["logs"] = {}
-    logs, found = state["logs"], {}
+    found, pending = {}, {}
     for bot, sub in BOTS:
         log = (HERMES / sub if sub else HERMES) / "logs/agent.log"
-        text, begin, here = new_text(log, valid_pos(logs.get(bot)))
-        found[bot] = find_fallbacks(text, begin) if text else []
+        try:
+            text, begin, here = new_text(log, valid_pos(state["logs"].get(bot)))
+            found[bot] = find_fallbacks(text, begin) if text else []
+        except Exception as e:
+            errors.append(f"{bot}：{type(e).__name__}: {str(e)[:120]}")
+            continue
         if here:
-            logs[bot] = here
-    return found
+            pending[bot] = here
+    return found, pending
 
 
 def main(argv=None):
@@ -328,11 +337,16 @@ def main(argv=None):
             print(out)
         return 0
     state, msgs, errors = read_state(), [], []
-    for step in (lambda: render(scan(state), names), lambda: check_auth(state, t)):
-        try:
-            msgs.append(step())
-        except Exception as e:   # 出错不以非零退出，否则定时任务每 2 分钟发一次失败通知
-            errors.append(f"{type(e).__name__}: {str(e)[:120]}")
+    try:   # 出错不以非零退出，否则定时任务每 2 分钟发一次失败通知
+        found, pending = scan(state, errors)
+        msgs.append(render(found, names))
+        state["logs"].update(pending)   # 消息排好了才推进位置，排版出错时下次重报
+    except Exception as e:
+        errors.append(f"{type(e).__name__}: {str(e)[:120]}")
+    try:
+        msgs.append(check_auth(state, t))
+    except Exception as e:
+        errors.append(f"{type(e).__name__}: {str(e)[:120]}")
     if errors:
         state["last_error"] = {"at": t.isoformat(timespec="seconds"), "what": errors}
         if state.get("error_reported_on") != t.date().isoformat():

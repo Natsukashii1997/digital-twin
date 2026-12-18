@@ -244,10 +244,32 @@ class FallbackTest(Base):
         with mock.patch.object(fa, "find_fallbacks", side_effect=RuntimeError("boom")):
             self.append(self.log, NOISE)
             first = self.run_once()
-            self.assertIn("回退提醒脚本自己出错了（RuntimeError: boom）", first)
+            self.assertIn("回退提醒脚本自己出错了（猛鬼兽：RuntimeError: boom", first)
             self.append(self.log, NOISE)
             self.assertEqual(self.run_once(), "")
         self.assertEqual(self.state()["auth_error"], "ValueError")
+
+    def test_one_bot_failing_does_not_swallow_the_other(self):
+        self.run_once()
+        self.append(self.log, LOGGED_OUT + FB_LOGIN)
+        real = fa.new_text
+
+        def flaky(log, pos):
+            if "agumon" in str(log):
+                raise FileNotFoundError("rotating")
+            return real(log, pos)
+        with mock.patch.object(fa, "new_text", side_effect=flaky):
+            out = self.run_once()
+        self.assertIn("登录失效，1 次", out)
+        self.assertIn("亚古兽：FileNotFoundError", out)
+        with mock.patch.object(fa, "render", side_effect=RuntimeError("x")):
+            self.append(self.log, LOGGED_OUT + FB_LOGIN)
+            self.run_once()
+        self.assertIn("登录失效，1 次", self.run_once())
+
+    def test_bad_proxy_port_falls_back_to_default(self):
+        os.environ["DT_FALLBACK_PROXY"] = "http://127.0.0.1:abc"
+        self.assertEqual(fa.proxy(), ("127.0.0.1", 8086))
 
     def test_many_entries_are_capped(self):
         self.run_once()
