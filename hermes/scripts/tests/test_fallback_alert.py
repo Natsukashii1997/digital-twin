@@ -164,6 +164,14 @@ class FallbackTest(Base):
         self.assertNotIn("登录失效", out)
         self.assertFalse(fa.STATE.exists())
 
+    def test_half_written_line_waits_for_newline(self):
+        self.run_once()
+        self.append(self.log, LOGGED_OUT + FB_LOGIN[:60])
+        self.assertEqual(self.run_once(), "")
+        self.append(self.log, FB_LOGIN[60:])
+        self.assertIn("登录失效，1 次", self.run_once())
+        self.assertEqual(self.run_once(), "")
+
     def test_many_entries_are_capped(self):
         self.run_once()
         self.append(self.log, (LOGGED_OUT + FB_LOGIN) * 8)
@@ -194,6 +202,10 @@ class AuthTest(Base):
     def test_far_expiry_is_silent(self):
         self.assertEqual(self.run_once(), "")
         self.assertNotIn("auth_reminded_on", self.state())
+
+    def test_corrupt_check_time_does_not_crash(self):
+        fa.STATE.write_text(json.dumps({"auth_checked_at": "坏的", "logs": []}), encoding="utf-8")
+        self.assertEqual(self.run_once(), "")
 
     def test_status_failure_is_silent_but_recorded(self):
         self.fake.write_text("#!/bin/sh\necho not json\nexit 1\n", encoding="utf-8")

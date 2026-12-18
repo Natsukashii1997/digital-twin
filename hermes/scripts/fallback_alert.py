@@ -47,7 +47,7 @@ FALLBACK = re.compile(r"^(?P<ts>\d{4}-\d{2}-\d{2} \d{2}:\d{2}):\d{2}[,.]\d+ \w+ 
 FAILED = re.compile(r"(?:\[(?P<tag>[^\]]+)\] )?\S+: API call failed \(attempt [^)]*\)"
                     r"(?: error_type=(?P<etype>\S+))?.*?(?: summary=(?P<summary>.*))?$")
 REASONS = (
-    ("login", re.compile(r"LoggedOut|no usable login|authentication_failed|OAuth|HTTP 401|\b401\b|not logged in", re.I)),
+    ("login", re.compile(r"LoggedOut|no usable login|authentication_failed|OAuth session expired|HTTP 401|\b401\b|not logged in", re.I)),
     ("quota", re.compile(r"\b429\b|rate.?limit|usage limit|quota|credit|billing|overloaded", re.I)),
     ("network", re.compile(r"Connection|ECONNRESET|Incomplete upstream|IncompleteRead|SSLEOF|EOF|timed? ?out|"
                            r"Broken pipe|RemoteDisconnected|refused|unreachable|resolve", re.I)),
@@ -108,10 +108,15 @@ def new_text(log, pos):
     else:
         ctx = min(start, LOOKBACK)
     end = min(st.st_size, start + MAX_READ)
-    chunks.append(read_range(log, start - (ctx if not chunks else 0), end))
-    here["offset"] = end
-    text = b"".join(chunks).decode("utf-8", errors="replace")
-    return text, len(b"".join(chunks)[:ctx].decode("utf-8", errors="replace")), here
+    lead = start - (ctx if not chunks else 0)
+    tail = read_range(log, lead, end)
+    cut = tail.rfind(b"\n") + 1        # 只读到最后一个换行：正在写的半行留给下次，免得越过去漏报
+    if lead + cut <= start:             # 新内容里还没有完整的一行
+        cut = start - lead
+    chunks.append(tail[:cut])
+    here["offset"] = lead + cut
+    data = b"".join(chunks)
+    return data.decode("utf-8", errors="replace"), len(data[:ctx].decode("utf-8", errors="replace")), here
 
 
 def classify(failure):
@@ -217,8 +222,11 @@ def render(found, names):
 
 def check_auth(state, t):
     """返回提醒文本或空串；会改 state。"""
-    last = state.get("auth_checked_at")
-    if last and (t - dt.datetime.fromisoformat(last)).total_seconds() < AUTH_EVERY:
+    try:
+        last = dt.datetime.fromisoformat(state.get("auth_checked_at") or "")
+    except (TypeError, ValueError):
+        last = None
+    if last and (t - last).total_seconds() < AUTH_EVERY:
         return ""
     state["auth_checked_at"] = t.isoformat(timespec="seconds")
     env = {k: v for k, v in os.environ.items() if not k.startswith("ANTHROPIC_")}   # 别继承桌面应用的转发地址
@@ -268,11 +276,14 @@ def main(argv=None):
             print(out)
         return 0
     state = read_state()
-    logs = state.setdefault("logs", {})
+    if not isinstance(state.get("logs"), dict):   # 损坏的状态当成第一次运行：只记末尾，不补报
+        state["logs"] = {}
+    logs = state["logs"]
     found = {}
     for bot, sub in BOTS:
         log = (HERMES / sub if sub else HERMES) / "logs/agent.log"
-        text, begin, here = new_text(log, logs.get(bot))
+        pos = logs.get(bot)
+        text, begin, here = new_text(log, pos if isinstance(pos, dict) else None)
         found[bot] = find_fallbacks(text, begin) if text else []
         if here:
             logs[bot] = here
