@@ -20,6 +20,7 @@ DT_AIHOT_BANNER 横幅；DT_LARK_CLI 换 lark-cli；DT_NOW（ISO 时间）指定
 """
 import argparse
 import datetime as dt
+import gzip
 import hashlib
 import json
 import os
@@ -28,6 +29,7 @@ import subprocess
 import sys
 import time
 import urllib.request
+import zlib
 from pathlib import Path
 from urllib.parse import quote, urlsplit
 
@@ -66,14 +68,26 @@ class Fail(Exception):
 
 # ---------- 取数 ----------
 
+def decode_body(body, encoding):
+    """按 Content-Encoding 还原响应体：没有或 identity 原样返回，gzip 解压；其他编码报 ValueError。"""
+    enc = (encoding or "").strip().lower()
+    if enc in ("", "identity"):
+        return body
+    if enc in ("gzip", "x-gzip"):
+        return gzip.decompress(body)
+    raise ValueError(f"不支持的 Content-Encoding：{enc}")
+
+
 def get_json(path, tries=1):
+    """aihot.news 2026-12-18 起只发压缩内容，没声明 Accept-Encoding 的请求回 406（#517）；这里只声明 gzip，标准库能解。"""
     last = None
     for n in range(tries):
         try:
-            req = urllib.request.Request(BASE + path, headers={"User-Agent": UA, "Accept": "application/json"})
+            req = urllib.request.Request(BASE + path, headers={"User-Agent": UA, "Accept": "application/json",
+                                                               "Accept-Encoding": "gzip"})
             with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
-                return json.loads(r.read().decode("utf-8"))
-        except (OSError, ValueError) as e:
+                return json.loads(decode_body(r.read(), r.headers.get("Content-Encoding")).decode("utf-8"))
+        except (OSError, ValueError, EOFError, zlib.error) as e:
             last = e
             if n + 1 < tries:
                 time.sleep(float(os.environ.get("DT_AIHOT_RETRY_WAIT", "10")))
