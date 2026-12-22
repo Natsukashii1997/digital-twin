@@ -12,12 +12,15 @@
      - 每个 PR 取 `gh pr diff`（对它自己的目标分支），按文件切成「改动块」：一个 hunk 里连续的增删行，中间没有上下文行；
      - 块内每行连同 +/- 号、去掉行尾空白后整段比较；同一文件、整段一样才算同一处。不比行号，同一改动落在不同位置也算；
      - 太小的块不算：去掉空白后，含字母、数字或汉字的行合计不到 MIN_CHARS 个字符（单独的「}」「import os」之类）；
-     - 交接文件不比：CURRENT.md、HANDOFF.md、路径里带「交接」的。
+     - 交接文件不比：CURRENT.md、HANDOFF.md、归档 docs/history/CURRENT-*.md、路径里带「交接」的。
      同一组 PR 合成一条，写明是哪几个文件、几处。
 
 失败路径（全局坑 G-39）：没查到不当成 0 条，卡片上写「没查到：原因」，并写明是哪几个仓库。
   - 名册读不了：整栏没查到。
   - 找不到 gh、gh 没登录、被限流、连不上 GitHub、累计 2 次超时：后面的仓库不再查（查也是同样结果），都标这个原因。
+  - 整次扫描最多 SCAN_BUDGET 秒：周卡发出前同步等它，而 Hermes 前台命令 120 或 180 秒就被停掉，拖久了整张卡发不出去。
+    每次调用的时限不超过剩余时间；用完就不再调 gh，没查的仓库标「没查到：超过总时限」，查到一半的标「只查了一部分」。
+    先取所有仓库的 PR 列表、再取 diff，所以时间不够时先少的是 b 类。
   - 其他错误（仓库不在、没权限、输出不是 JSON）只算这个仓库没查到，其余仓库照查。
   - 某个 PR 的 diff 取不到（例如改动太大）：这个仓库的 a 类照列，b 类写明哪个 PR 没比。
   - 开着的 PR 到了 LIST_LIMIT 上限：写明可能没列全。
@@ -31,11 +34,13 @@ import os
 import re
 import shutil
 import subprocess
+import time
 
 import netwait
 
 STALE_DAYS = 3
-GH_TIMEOUT = 60
+SCAN_BUDGET = 45                     # 整次扫描的总时限（秒）
+GH_TIMEOUT = 15                      # 单次 gh 的时限；要明显小于总时限，一次卡住才不会让后面的仓库都没时间查
 MAX_TIMEOUTS = 2
 LIST_LIMIT = 100
 MIN_CHARS = 16
@@ -44,7 +49,7 @@ TITLE_MAX = 40
 GROUP = "已修未合并"
 
 FIX_TITLE = re.compile(r"^fix\b|^修(?!改|订)|返修|返工|回滚|热修|修复|修正|补改|hotfix|bugfix|高危|审计", re.I)
-HANDOFF = re.compile(r"(^|/)(CURRENT|HANDOFF)\.md$|交接", re.I)
+HANDOFF = re.compile(r"(^|/)(CURRENT|HANDOFF)\.md$|(^|/)docs/history/CURRENT-[^/]*\.md$|交接", re.I)
 WORD = re.compile(r"[0-9A-Za-z一-鿿]")
 AUTH = re.compile(r"\b401\b|bad credentials|gh auth login|not logged in|authentication required|requires authentication", re.I)
 RATE = re.compile(r"rate limit", re.I)
@@ -75,14 +80,20 @@ class Gh:
         self.exe, self.timeout = exe, timeout or GH_TIMEOUT
         self.down = None if exe else "找不到 gh 命令"
         self.timeouts = 0
+        self.deadline = time.monotonic() + SCAN_BUDGET   # 一个 Gh 只管一次扫描，从建好时算起
 
     def run(self, args):
         if self.down:
             raise GhError(self.down, stop=True)
+        left = self.deadline - time.monotonic()
+        if left <= 0:
+            self.out_of_time()
         try:
             r = subprocess.run([self.exe, *args], capture_output=True, text=True, encoding="utf-8", errors="replace",
-                               timeout=self.timeout)   # diff 里有非 UTF-8 字节时换成替换符，不抛错
+                               timeout=min(self.timeout, left))   # diff 里有非 UTF-8 字节时换成替换符，不抛错
         except subprocess.TimeoutExpired:
+            if left < self.timeout:                      # 只等了剩下的那点时间，不能说 gh 超过 self.timeout 秒没回应
+                self.out_of_time()
             self.timeouts += 1
             if self.timeouts >= MAX_TIMEOUTS:
                 self.down = f"gh 已有 {self.timeouts} 次超过 {self.timeout} 秒没回应"
@@ -105,6 +116,10 @@ class Gh:
                 raise GhError(self.down, stop=True)
             raise GhError(f"gh 出错（{msg}）")
         return r.stdout
+
+    def out_of_time(self):
+        self.down = f"超过总时限 {SCAN_BUDGET} 秒"
+        raise GhError(self.down, stop=True)
 
 
 # ---------- 判定（纯函数，回放也用这几个） ----------
@@ -216,8 +231,10 @@ def roster_repos(path):
 
 
 def scan(repos, now, gh):
-    """逐个仓库查，一个仓库失败不影响其他仓库。"""
+    """逐个仓库查，一个仓库失败不影响其他仓库。先取完所有仓库的 PR 列表，再逐个取 diff：时间不够时少比的是重复改动，
+    不会让名册里靠后的仓库整个轮不到。"""
     res = {"repos": [name for name, _ in repos], "stale": [], "dups": [], "failed": {}, "partial": {}}
+    listed = []
     for name, repo in repos:
         try:
             prs = json.loads(gh.run(["pr", "list", "-R", repo, "--state", "open", "--limit", str(LIST_LIMIT),
@@ -236,8 +253,9 @@ def scan(repos, now, gh):
         if len(prs) >= LIST_LIMIT:
             res["partial"].setdefault(name, []).append(f"开着的 PR 到了 {LIST_LIMIT} 个上限，可能没列全")
         res["stale"] += [{**s, "repo": name} for s in stale]
-        if len(prs) < 2:
-            continue
+        if len(prs) >= 2:
+            listed.append((name, repo, prs))
+    for name, repo, prs in listed:
         diffs = {}
         for p in sorted(prs, key=lambda p: p["number"]):
             try:
@@ -265,6 +283,22 @@ def short(s):
     return s if len(s) <= TITLE_MAX else s[:TITLE_MAX - 1] + "…"
 
 
+def compared(res):
+    """重复改动真正比完的仓库数：没查到的、只查了一部分的都不算。"""
+    return len([r for r in res["repos"] if r not in res["failed"] and r not in res["partial"]])
+
+
+def counts(res):
+    """给 Hermes 草稿用的条数，不带标题、路径、改动内容和 gh 报错：公开仓库的这些字外人可写，不进提示。
+    一个仓库都没查成时条数是 None（没查到），不是 0（全局坑 G-39）。"""
+    if res.get("error"):
+        return {"stale": None, "dups": None, "failed": None, "partial": None}
+    none_ok = bool(res["repos"]) and len(res["failed"]) == len(res["repos"])
+    no_dups = not res["dups"] and bool(res["repos"]) and not compared(res)
+    return {"stale": None if none_ok else len(res["stale"]), "dups": None if no_dups else len(res["dups"]),
+            "failed": len(res["failed"]), "partial": len(res["partial"])}
+
+
 def render(res):
     """返回 (这一栏的行, 有没有要看的)。查到了条目、或有没查到的仓库，才算有要看的；全查了且没有条目时只写一行「没有」。"""
     head = f"**{GROUP}**（只提醒，不用回复）"
@@ -283,7 +317,9 @@ def render(res):
         lines += [f"- {s['repo']}#{s['number']} {short(s['title'])}（开了 {s['days']} 天）" for s in stale[:SHOW_MAX]]
         if len(stale) > SHOW_MAX:
             lines.append(f"- 另有 {len(stale) - SHOW_MAX} 个没列")
-        lines.append("多个开着的 PR 里重复的同一处改动：" + ("" if res["dups"] else f"没有（查了 {ok} 个仓库）"))
+        done = compared(res)                               # 没比完的仓库不算「查了」，一个都没比完就不写「没有」
+        none = f"没有（查了 {done} 个仓库）" if done else "没查到（原因见下）"
+        lines.append("多个开着的 PR 里重复的同一处改动：" + ("" if res["dups"] else none))
         for d in res["dups"][:SHOW_MAX]:
             files, n = d["files"], sum(f["blocks"] for f in d["files"])
             prs = "、".join(f"#{p}" for p in d["prs"])

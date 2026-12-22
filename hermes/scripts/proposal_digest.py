@@ -355,14 +355,16 @@ def collect(now):
 
 
 def collect_unmerged(now):
-    """已修未合并（复盘 N3）：返回 (卡片末尾这一栏的行, 有没有要看的)。
+    """已修未合并（复盘 N3）：返回 (卡片末尾这一栏的行, 有没有要看的, 给草稿用的条数)。
     意外错误也只算这一栏没查到、卡片照发，不让 GitHub 那边的问题拖垮整张周卡（全局坑 G-39）。"""
     try:
-        return unmerged_fixes.render(unmerged_fixes.collect(ROSTER, now))
+        res = unmerged_fixes.collect(ROSTER, now)
+        return (*unmerged_fixes.render(res), unmerged_fixes.counts(res))
     except Exception as e:  # noqa: BLE001  兜底：已知的失败在 unmerged_fixes 里归类，这里接没想到的
         traceback.print_exc(file=sys.stderr)
         return [f"**{unmerged_fixes.GROUP}**（只提醒，不用回复）",
-                f"⚠️ 本期没查到（不是 0 条）：意外错误（{type(e).__name__}：{unmerged_fixes.clip(e, 60)}）。"], True
+                f"⚠️ 本期没查到（不是 0 条）：意外错误（{type(e).__name__}：{unmerged_fixes.clip(e, 60)}）。"], True, \
+            unmerged_fixes.counts({"error": True})
 
 
 # ---------- 卡片 ----------
@@ -566,17 +568,18 @@ def write_item(item, verdict, day, note):
 # ---------- 命令 ----------
 
 def cmd_draft():
-    """给 Hermes 写推荐用：打印本期待决提案（含原文摘录）、卡片提示和已修未合并一栏的 JSON；三样都没有要看的时不输出。"""
+    """给 Hermes 写推荐用：打印本期待决提案（含原文摘录）、卡片提示和已修未合并的条数（JSON）；三样都没有要看的时不输出。
+    已修未合并只给条数：PR 标题、路径、改动内容外人可写，不放进 Hermes 的提示，原文只在卡片上。"""
     now = today()
     items, more, notes = collect(now)
-    unmerged, has_unmerged = collect_unmerged(now)
+    _, has_unmerged, counts = collect_unmerged(now)
     items = number(items)
     if not items and not notes and not has_unmerged:
         return 0
     print(json.dumps({"date": now.date().isoformat(), "items": [
         {"n": i["n"], "key": i["key"], "group": i["group"], "id": i["id"], "title": i["title"],
          "overdue": overdue(i, now), "body": "\n".join(i.get("body") or [])[:1500]} for i in items],
-        "more": len(more), "notes": notes, "unmerged": unmerged},
+        "more": len(more), "notes": notes, "unmerged": {"has": has_unmerged, **counts}},
         ensure_ascii=False, indent=2))
     return 0
 
@@ -589,7 +592,7 @@ def cmd_send(dry_run=False, force=False, recommend=None):
     if issues and issues[-1]["date"] == day and issues[-1].get("message_id") and not (force or dry_run):
         return 0
     items, more, notes = collect(now)
-    unmerged, has_unmerged = collect_unmerged(now)
+    unmerged, has_unmerged, _ = collect_unmerged(now)
     items = number(items)
     if not items and not notes and not has_unmerged:
         if dry_run:

@@ -112,9 +112,12 @@ class Judge(unittest.TestCase):
                   '\\ No newline at end of file\n')
         deleted = ("diff --git a/old.py b/old.py\ndeleted file mode 100644\n--- a/old.py\n+++ /dev/null\n@@ -1,2 +0,0 @@\n"
                    "-def legacy_entry_point():\n-    return 1\n")
-        handoff = diff(("docs/交接-第3轮.md", ["+这一轮交接写了很长的一段说明文字"]))
+        handoff = diff(("docs/交接-第3轮.md", ["+这一轮交接写了很长的一段说明文字"]),
+                       ("docs/history/CURRENT-至2026-12-10.md", ["+归档的交接里也有很长的一段说明文字"]))
         blocks = uf.change_blocks(quoted + deleted + handoff)
         self.assertEqual(sorted(p for p, _ in blocks), ["docs/页.md", "old.py"])
+        kept = diff(("docs/history/决定记录.md", ["+归档目录里不是交接的文件照样要比较"]))
+        self.assertEqual(len(uf.change_blocks(kept)), 1)
 
     def test_render_compact(self):
         res = {"repos": ["a", "b"], "failed": {}, "partial": {},
@@ -302,6 +305,113 @@ class Scan(unittest.TestCase):
         self.assertTrue(has)
         self.assertTrue(lines[1].startswith(f"⚠️ 本期没查到（不是 0 条）：项目名册 {roster} 读不了（JSONDecodeError"))
         self.assertEqual(uf.render(uf.collect(self.tmp / "没有.json", NOW, uf.Gh(str(self.gh))))[1], True)
+
+
+class FakeTime:
+    """假时钟加假 gh：每次调用按 cost(参数) 走掉几秒，超过给它的时限就抛 TimeoutExpired，不真等。"""
+
+    def __init__(self, prs, cost, diffs=None):
+        self.now, self.prs, self.cost, self.diffs, self.calls = 1000.0, prs, cost, diffs or {}, []
+
+    def monotonic(self):
+        return self.now
+
+    def run(self, cmd, timeout=None, **_):
+        args = cmd[1:]
+        self.calls.append({"args": args, "at": self.now - 1000.0, "timeout": timeout})
+        cost = self.cost(args)
+        if cost > timeout:
+            self.now += timeout
+            raise subprocess.TimeoutExpired(cmd, timeout)
+        self.now += cost
+        repo = args[args.index("-R") + 1].split("/")[-1]
+        out = json.dumps(self.prs[repo]) if args[:2] == ["pr", "list"] else self.diffs.get((repo, int(args[2])), diff(TINY))
+        return subprocess.CompletedProcess(cmd, 0, out, "")
+
+
+class Budget(unittest.TestCase):
+    """整次扫描的总时限（PR 274 第 1 轮审查 P1-01）：周卡发出前同步调用它，超了 Hermes 的前台时限整张卡都发不出去。"""
+    BUDGET = 45
+    WHY = "超过总时限 45 秒"
+
+    def scan(self, cost, repos=9, prs=3, diffs=None):
+        names = [f"r{k}" for k in range(1, repos + 1)]
+        rows = [pr(n, "新功能", "2026-11-18T23:00:00Z") for n in range(1, prs + 1)]
+        self.t = FakeTime({n: rows for n in names}, cost, diffs)
+        with mock.patch("time.monotonic", self.t.monotonic), mock.patch.object(uf.subprocess, "run", self.t.run):
+            self.gh = uf.Gh("gh")
+            res = uf.scan([(n, f"o/{n}") for n in names], NOW, self.gh)
+        self.spent = self.t.now - 1000.0
+        return res
+
+    def check_honest(self, res):
+        """总耗时、每次的时限都不超过预算；没查和没查完的仓库都标了原因，其余的确实每个 PR 都取到了。"""
+        self.assertLessEqual(self.spent, self.BUDGET)
+        for c in self.t.calls:
+            self.assertLessEqual(c["timeout"], self.BUDGET - c["at"], c)
+        for name in res["repos"]:
+            got = [c["args"][:2] for c in self.t.calls if f"o/{name}" in c["args"]]
+            if name not in res["failed"] and name not in res["partial"]:
+                self.assertEqual(got, [["pr", "list"]] + [["pr", "diff"]] * 3, name)
+        lines, has = uf.render(res)
+        self.assertTrue(has)
+        self.assertNotIn("都查了", "\n".join(lines))
+        return lines
+
+    def test_every_call_slow_but_none_times_out(self):
+        res = self.scan(lambda a: 2.4)                                  # 36 次 × 2.4 秒，全查完要 86 秒
+        lines = self.check_honest(res)
+        marked = {**res["failed"], **{k: "；".join(v) for k, v in res["partial"].items()}}
+        self.assertTrue(marked)
+        for name, why in marked.items():
+            self.assertIn(self.WHY, why, name)
+        self.assertEqual(len([l for l in lines if l.startswith("⚠️") and self.WHY in l]),
+                         len(res["partial"]) + (1 if res["failed"] else 0))
+        done = len(res["repos"]) - len(marked)
+        self.assertIn(f"多个开着的 PR 里重复的同一处改动：没有（查了 {done} 个仓库）", lines)      # 没比完的仓库不算进「查了」
+
+    def test_lists_come_before_diffs(self):
+        # 时间不够查全时，先保证每个仓库的 PR 列表（开着超过 3 天的修复）都查到，不让名册里靠后的仓库每周都轮不到
+        res = self.scan(lambda a: 2.4)
+        kinds = [c["args"][1] for c in self.t.calls]
+        self.assertEqual(kinds[:9], ["list"] * 9)
+        self.assertEqual(res["failed"], {})
+        self.assertEqual(sorted(res["partial"]), ["r4", "r5", "r6", "r7", "r8", "r9"])
+        self.assertEqual(res["partial"]["r9"], [f"从 #1 起的改动没取到（{self.WHY}），重复改动没比完"])
+
+    def test_one_call_hangs(self):
+        res = self.scan(lambda a: 999 if a[:2] == ["pr", "list"] and "o/r1" in a else 0.5)
+        self.check_honest(res)
+        self.assertRegex(res["failed"]["r1"], r"^gh 超过 \d+ 秒没回应$")   # 一次卡住只算这个仓库，时间还够，其余照查
+        self.assertEqual((list(res["failed"]), res["partial"]), (["r1"], {}))
+
+    def test_hang_cut_short_by_budget(self):
+        # 前面已用掉 40 秒，这时卡住：只等剩下的 5 秒，原因写总时限，不写「超过 N 秒没回应」
+        res = self.scan(lambda a: 10 if a[:2] == ["pr", "list"] and "o/r5" not in a else 999, prs=1)
+        self.assertEqual(self.spent, self.BUDGET)
+        self.assertEqual(self.t.calls[-1]["timeout"], 5)
+        self.assertEqual(res["failed"], {f"r{k}": self.WHY for k in range(5, 10)})
+
+    def test_no_call_after_budget_is_used_up(self):
+        res = self.scan(lambda a: 15, prs=1)                             # 3 次正好用完 45 秒：第 3 次的结果照用
+        self.assertEqual(len(self.t.calls), 3)
+        self.assertEqual(res["failed"], {f"r{k}": self.WHY for k in range(4, 10)})
+        with mock.patch("time.monotonic", self.t.monotonic), mock.patch.object(uf.subprocess, "run", self.t.run):
+            with self.assertRaises(uf.GhError) as e:
+                self.gh.run(["pr", "list", "-R", "o/r1"])
+        self.assertTrue(e.exception.stop)
+        self.assertEqual(len(self.t.calls), 3)
+        lines, _ = uf.render(res)
+        self.assertIn(f"⚠️ 没查到（不是 0 条）：r4、r5、r6、r7、r8、r9——{self.WHY}", lines)
+
+    def test_unfinished_compare_is_not_shown_as_none(self):
+        # 只有一个仓库，列表取到了、改动没取完：不能写「重复的同一处改动：没有」
+        res = self.scan(lambda a: 15, repos=1, prs=4)
+        self.assertEqual(res["partial"], {"r1": [f"从 #3 起的改动没取到（{self.WHY}），重复改动没比完"]})
+        lines, has = uf.render(res)
+        self.assertTrue(has)
+        self.assertFalse([l for l in lines if l.startswith("多个开着的 PR 里重复的同一处改动：没有")], lines)
+        self.assertIn(f"⚠️ r1 只查了一部分：从 #3 起的改动没取到（{self.WHY}），重复改动没比完", lines)
 
 
 if __name__ == "__main__":
