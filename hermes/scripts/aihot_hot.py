@@ -1,4 +1,4 @@
-"""AI HOT 热点榜推送（#163）：每个工作日 09:45 把 aihot.news「AI 热点榜」TOP10 做成卡片，用猛鬼兽身份发到常浩私聊。纯脚本、不调用模型。
+"""AI HOT 热点榜推送（#163）：每个工作日 09:45 把 aihot.news「AI 热点榜」TOP10 做成卡片，用猛鬼兽身份发到「AI NEWS」群（常浩 2026-12-18 定，之前发私聊）。纯脚本、不调用模型。
 
 用法：python3 aihot_hot.py [--dry-run] [--force]
 由 Hermes 无模型定时任务 `45 9 * * 1-5` 调用（周一到周五，不跟节假日调休，常浩 2026-11-11 定）。
@@ -15,7 +15,7 @@
 
 记录（证据随机制出生）：每次运行在 DigitalTwin/aihot/runs.jsonl 记一行；当天发出的卡片存 <日期>.card.json；状态（已发日期、横幅 image_key）在 state.json。
 
-环境变量：FEISHU_HOME_CHANNEL 私聊 chat_id（无模型定时任务的环境里没有，这时从 ~/.hermes/.env 读，#165）；DT_AIHOT_DIR 记录目录；DT_AIHOT_BASE 接口地址（自测用 file://）；
+环境变量：DT_AIHOT_CHAT 改投的群（自测用，默认「AI NEWS」群）；DT_AIHOT_DIR 记录目录；DT_AIHOT_BASE 接口地址（自测用 file://）；
 DT_AIHOT_BANNER 横幅；DT_LARK_CLI 换 lark-cli；DT_NOW（ISO 时间）指定现在。
 """
 import argparse
@@ -34,11 +34,11 @@ from pathlib import Path
 from urllib.parse import quote, urlsplit
 
 sys.path.insert(0, str(Path(__file__).parent))
-from feishu_home import home_chat  # noqa: E402
 import netwait  # noqa: E402  唤醒后先等网络（P9）
 
 LARK = os.environ.get("DT_LARK_CLI", "lark-cli")
 PROFILE = "cli_a96f5f9ac63adcd4"                       # 猛鬼兽应用（PRD D12）
+NEWS_CHAT = "oc_4ffde0f4bed519ef4c4532a2e95bc694"      # 「AI NEWS」群：常浩 2026-12-18 定每天发这里、不再发私聊
 AGENT_ENV = ("HERMES", "OPENCLAW", "LARK_CHANNEL")     # lark-cli 看到这些变量会改读另一套配置，调用前去掉（同 tidings_weekly.py）
 BASE = os.environ.get("DT_AIHOT_BASE", "https://aihot.news/api/v1/")
 DIR = Path(os.environ.get("DT_AIHOT_DIR", "~/Library/Application Support/DigitalTwin/aihot")).expanduser()
@@ -300,7 +300,7 @@ def log_run(rec):
 
 
 def main(argv=None):
-    a = argparse.ArgumentParser(description="把 AI HOT 热点榜 TOP10 卡片发到常浩私聊")
+    a = argparse.ArgumentParser(description="把 AI HOT 热点榜 TOP10 卡片发到「AI NEWS」群")
     a.add_argument("--dry-run", action="store_true", help="只打印要发的卡片")
     a.add_argument("--force", action="store_true", help="当天已发过也再发一次")
     a = a.parse_args(argv)
@@ -320,9 +320,9 @@ def main(argv=None):
         if a.dry_run:
             print(json.dumps(build_card(items, now, "img_DRY_RUN"), ensure_ascii=False, indent=1))
             return 0
-        chat = home_chat()
+        chat = os.environ.get("DT_AIHOT_CHAT") or NEWS_CHAT
         if not chat.startswith("oc_"):
-            raise Fail("没有私聊 chat_id（FEISHU_HOME_CHANNEL，环境变量和 ~/.hermes/.env 里都没有）")
+            raise Fail("目标群 chat_id 不对（DT_AIHOT_CHAT 要以 oc_ 开头）")
         card = build_card(items, now, banner_key(state, warnings))
         idem = f"aihot-hot-{day}" + (f"-{int(now.timestamp())}" if a.force else "")
         mid = lark(["im", "+messages-send", "--chat-id", chat, "--msg-type", "interactive",

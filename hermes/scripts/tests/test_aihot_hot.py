@@ -83,12 +83,12 @@ class AihotHot(unittest.TestCase):
             (self.api / "stories" / sid).write_text(json.dumps({"story": {"digest": digest}}, ensure_ascii=False), encoding="utf-8")
 
     def run_script(self, *args, now=NOW, chat=CHAT, base=None):
-        env = {k: v for k, v in os.environ.items() if k != "FEISHU_HOME_CHANNEL"}
+        env = {k: v for k, v in os.environ.items() if k not in ("FEISHU_HOME_CHANNEL", "DT_AIHOT_CHAT")}
         env.update(DT_AIHOT_BASE=base or self.api.as_uri() + "/", DT_AIHOT_DIR=str(self.dir), DT_AIHOT_BANNER=str(self.banner),
                    DT_LARK_CLI=str(self.fake / "lark-cli"), FAKE_DIR=str(self.fake), DT_NOW=now,
                    DT_AIHOT_RETRY_WAIT="0", HERMES_HOME="/x", DT_HERMES_ENV=str(self.tmp / "hermes.env"))
         if chat:
-            env["FEISHU_HOME_CHANNEL"] = chat
+            env["DT_AIHOT_CHAT"] = chat
         return subprocess.run([sys.executable, "-B", str(SCRIPT), *args], capture_output=True, text=True, env=env, timeout=60)
 
     def serve(self, mode):
@@ -311,17 +311,18 @@ class AihotHot(unittest.TestCase):
         self.assertEqual(self.run_script().stdout, "")          # 已发出就记为已发，不重发
         self.assertEqual(len(self.sent_cards()), 2)
 
-    def test_没有私聊chat_id_报原因(self):
-        r = self.run_script(chat="")
-        self.assertEqual((r.returncode, r.stdout), (1, "AI 热点榜今天没发成：没有私聊 chat_id（FEISHU_HOME_CHANNEL，环境变量和 ~/.hermes/.env 里都没有）。\n"))
+    def test_目标群chat_id不对_报原因(self):
+        r = self.run_script(chat="ou_someone")
+        self.assertEqual((r.returncode, r.stdout), (1, "AI 热点榜今天没发成：目标群 chat_id 不对（DT_AIHOT_CHAT 要以 oc_ 开头）。\n"))
+        self.assertEqual(self.sent_cards(), [])
 
-    def test_环境里没有chat_id时从hermes_env读(self):
-        """#165：无模型定时任务的环境里没有 FEISHU_HOME_CHANNEL，从 ~/.hermes/.env 读。"""
+    def test_默认发AI_NEWS群_配了私聊也不发私聊(self):
+        """常浩 2026-12-18：每天发到「AI NEWS」群，不再发私聊。"""
         (self.tmp / "hermes.env").write_text(f"FEISHU_HOME_CHANNEL={CHAT}\n", encoding="utf-8")
         r = self.run_script(chat="")
         self.assertEqual((r.returncode, r.stdout), (0, ""))
         (_, _, chat), = self.sent_cards()
-        self.assertEqual(chat, CHAT)
+        self.assertEqual(chat, "oc_4ffde0f4bed519ef4c4532a2e95bc694")
 
 
     def test_gzip响应_榜单和详情都解压_照常发送(self):
