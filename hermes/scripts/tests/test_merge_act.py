@@ -113,7 +113,24 @@ if args[:1] == ["api"] and any(a.endswith(REQ) for a in args):   # main 分支�
         sys.stderr.write("gh: Branch not protected (HTTP 404)\n"); sys.exit(1)
     if need == "403":
         sys.stderr.write("gh: Resource not accessible by integration (HTTP 403)\n"); sys.exit(1)
-    print(json.dumps({"strict": False, "contexts": need, "checks": [{"context": c, "app_id": 15368} for c in need]})); sys.exit(0)
+    full = [c if isinstance(c, dict) else {"context": c, "app_id": 15368} for c in need]   # 写成对象的原样给（#499：指定别的应用）
+    print(json.dumps({"strict": False, "contexts": [c["context"] for c in full], "checks": full})); sys.exit(0)
+if args[:1] == ["api"] and any("/check-runs?" in a for a in args):   # 某个提交上的检查运行，带发它的应用（#499）：
+    # check_runs.json 按仓库给整份回复；不写的按 prs.json 里这个版本的 statusCheckRollup 生成，都算 GitHub Actions（15368）发的。
+    # 读检查不是 PR 操作，不记进 calls.jsonl
+    from urllib.parse import parse_qs
+    path, _, query = next(a for a in args if "/check-runs?" in a).partition("?")
+    spec, name = path.split("/"), parse_qs(query)["check_name"][0]
+    if (root / "check_runs_fail").exists():
+        sys.stderr.write("gh: Server Error (HTTP 502)\n"); sys.exit(1)
+    conf = json.loads((root / "check_runs.json").read_text()) if (root / "check_runs.json").exists() else {}
+    if spec[1] + "/" + spec[2] in conf:
+        print(json.dumps(conf[spec[1] + "/" + spec[2]])); sys.exit(0)
+    found = [c for p in json.loads((root / "prs.json").read_text(encoding="utf-8")).get(spec[1] + "/" + spec[2], {}).values()
+             if p.get("headRefOid") == spec[4] for c in p.get("statusCheckRollup") or [] if c.get("name") == name]
+    print(json.dumps({"total_count": len(found), "check_runs": [
+        {"name": name, "status": str(c.get("status") or "COMPLETED").lower(), "conclusion": str(c.get("conclusion") or "").lower() or None,
+         "app": {"id": 15368, "slug": "github-actions"}} for c in found]})); sys.exit(0)
 with open(root / "calls.jsonl", "a", encoding="utf-8") as f:
     f.write(json.dumps(args, ensure_ascii=False) + "\n")
 def hang(name):

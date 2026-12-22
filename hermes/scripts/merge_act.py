@@ -72,6 +72,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
 from pathlib import Path
 
 import merge_officer as mo
@@ -788,15 +789,33 @@ class _NoProtection(Exception):
     pass
 
 
+def _required_app(value, name):
+    """要求里指定的应用号（经典分支保护的 app_id、规则集的 integration_id）。没指定（空或 -1）返回 None；认不出就停。"""
+    if value is None or value == -1:
+        return None
+    if type(value) is not int or value <= 0:
+        raise Stop(f"必须通过的检查「{name}」指定的应用认不出（{clip(value)}），核对不了", "在电脑上交给 Claude 会话看分支保护和规则集设置")
+    return value
+
+
 def required_checks(repo, branch):
-    """合进 branch 必须通过的检查名（#492）：经典分支保护的 required_status_checks，加上对这个分支生效的规则集
-    （rules/branches，含组织级）里 required_status_checks 规则的检查，两边合在一起。一项都没有就停：不知道哪几项是必须跑的，
+    """合进 branch 必须通过的检查（#492）：经典分支保护的 required_status_checks，加上对这个分支生效的规则集
+    （rules/branches，含组织级）里 required_status_checks 规则的检查，两边合在一起。返回 {检查名: 要求由哪些应用发的集合}，
+    没指定应用的是空集合；两边对同名检查指定了不同应用的，都要（#499）。一项都没有就停：不知道哪几项是必须跑的，
     就没有「测试真的跑过」的证据。规则集要求特定工作流（workflows 规则）的，执行器核对不了，也停。读取走 gh_read（网络瞬断重试）。"""
-    names = set()
+    need = {}
+
+    def add(name, app=None):
+        need.setdefault(name, set()).update({_required_app(app, name)} - {None})
+
     try:
         d = gh_read(["api", f"repos/{repo}/branches/{branch}/protection/required_status_checks"], "读分支保护要求的检查",
                     missing=_NoProtection())
-        names |= {c.get("context") for c in (d.get("checks") or []) if c.get("context")} | set(d.get("contexts") or [])
+        for c in d.get("checks") or []:
+            if c.get("context"):
+                add(c["context"], c.get("app_id"))
+        for name in d.get("contexts") or []:
+            add(name)
     except _NoProtection:
         pass                                               # 没开经典分支保护：看规则集
     rules = gh_read(["api", f"repos/{repo}/rules/branches/{branch}"], "读规则集")
@@ -808,20 +827,45 @@ def required_checks(repo, branch):
             if (not isinstance(checks, list) or not checks
                     or not all(isinstance(c, dict) and isinstance(c.get("context"), str) and c["context"] for c in checks)):
                 raise Stop("读规则集：必须通过的检查那条规则结构不对（没有检查名），核对不了", "在电脑上交给 Claude 会话看规则集设置")
-            names |= {c["context"] for c in checks}
+            for c in checks:
+                add(c["context"], c.get("integration_id"))
         elif r.get("type") == "workflows":
             raise Stop(f"{branch} 的规则集要求特定工作流通过，合并执行器核对不了这种要求",
                        "在电脑上交给 Claude 会话：改成要求检查名（分支保护或规则集的 required_status_checks），或请常浩回「合并」")
-    if not names:
+    if not need:
         raise Stop(f"{branch} 没开分支保护、规则集也没要求必须通过的检查，不知道哪几项检查必须真的跑过",
                    "在电脑上交给 Claude 会话给这个仓库的 main 开分支保护、要求 CI 检查")
-    return sorted(names)
+    return need
+
+
+def unproven_apps(repo, head, name, apps):
+    """要求由 apps 发的检查 name，在 head 上有没有每个应用自己发的、真的 SUCCESS 的运行（#499）。statusCheckRollup 不带应用，
+    另读 check-runs（GitHub 默认只给重跑后最近的，同一应用仍可能有几次，要全部 SUCCESS）。读不到、结构不对、一页装不下都停，不退回只按名字认。
+    提交状态（commit status）在这个接口里没有，指定了应用又只有提交状态的按没有算。返回「名字（原因）」列表。"""
+    what = f"读检查「{name}」是哪个应用发的"
+    d = gh_read(["api", f"repos/{repo}/commits/{head}/check-runs?check_name={urllib.parse.quote(name, safe='')}&per_page=100"], what)
+    runs = d.get("check_runs") if isinstance(d, dict) else None
+    if not isinstance(runs, list) or len(runs) >= 100 or not all(isinstance(r, dict) and isinstance(r.get("app"), dict) for r in runs):
+        raise Stop(f"{what}：返回的内容不对或太多，核对不了", "隔几分钟{again}，还不行就在电脑上交给 Claude 会话看")
+    out = []
+    for app in sorted(apps):
+        mine = [r for r in runs if r.get("name") == name and r["app"].get("id") == app]
+        bad = sorted({str(r.get("conclusion") or r.get("status") or "?").upper() for r in mine
+                      if r.get("status") != "completed" or r.get("conclusion") != "success"})
+        if not mine:
+            out.append(f"{name}（没有要求的应用 {app} 发的）")
+        elif bad:
+            out.append(f"{name}（应用 {app} 发的：{'、'.join(bad)}）")
+    return out
 
 
 def require_protected_checks(p, repo, branch):
     """分支保护要求的每项检查必须在当前 HEAD 上真的 SUCCESS（#492）：require_ci_passed 把 SKIPPED、NEUTRAL 当不阻断，
-    GitHub 的分支保护也把被跳过的必需检查当通过，带条件跳过或 paths 过滤的 CI 会让测试整个没跑也能合，只能这里拦。"""
-    bad = unproven_checks(p, required_checks(repo, branch))
+    GitHub 的分支保护也把被跳过的必需检查当通过，带条件跳过或 paths 过滤的 CI 会让测试整个没跑也能合，只能这里拦。
+    要求里指定了应用的，还要是那个应用发的（#499）：别的应用发一个同名检查顶不上。两样都要过，名字这一关不因此放松。"""
+    need = required_checks(repo, branch)
+    bad = unproven_checks(p, sorted(need)) or [x for name in sorted(need) if need[name]
+                                               for x in unproven_apps(repo, p["headRefOid"], name, need[name])]
     if bad:
         raise Stop("分支保护要求的检查没有真正跑成功：" + "、".join(bad), "交回开这个 PR 的会话看 CI 为什么没跑或被跳过")
 

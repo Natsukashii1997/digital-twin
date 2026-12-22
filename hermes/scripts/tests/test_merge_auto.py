@@ -1778,6 +1778,86 @@ class Auto(Fixture, unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual((self.fake / "protection_flaky").read_text(), "0")
 
+    # ---------- 要求的检查认发它的应用（#499） ----------
+
+    def check_runs(self, reply):
+        (self.fake / "check_runs.json").write_text(json.dumps({"o/app": reply}))
+
+    @staticmethod
+    def run_by(app, conclusion="success", status="completed", name="test"):
+        return {"name": name, "status": status, "conclusion": conclusion, "app": {"id": app}}
+
+    def refused(self, why):
+        r = self.auto()
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn(why, r.stdout)
+        self.assertEqual(self.merges_called(), [])
+
+    def test_same_name_check_from_another_app_never_merges(self):
+        """#499：分支保护要求的是应用 15368 发的 test；别的应用发一个同名、成功的 test 顶不上。"""
+        self.sign()
+        self.check_runs({"total_count": 1, "check_runs": [self.run_by(999)]})
+        self.refused("test（没有要求的应用 15368 发的）")
+
+    def test_required_app_must_succeed_itself(self):
+        """#499：要求的应用自己发的那次要真的 SUCCESS，别的应用的成功不替它算。"""
+        self.sign()
+        for run, why in ((self.run_by(15368, "skipped"), "SKIPPED"), (self.run_by(15368, None, "in_progress"), "IN_PROGRESS")):
+            with self.subTest(why=why):
+                self.check_runs({"total_count": 2, "check_runs": [self.run_by(999), run]})
+                self.refused(f"test（应用 15368 发的：{why}）")
+
+    def test_ruleset_integration_id_is_checked(self):
+        """#499：规则集的 integration_id 同样核；经典分支保护和规则集对同名检查要求不同应用时，两个都要。"""
+        self.sign()
+        self.rulesets([{"type": "required_status_checks", "parameters": {
+            "required_status_checks": [{"context": "test", "integration_id": 777}]}}])
+        self.refused("test（没有要求的应用 777 发的）")
+        self.check_runs({"total_count": 2, "check_runs": [self.run_by(15368), self.run_by(777)]})
+        r = self.auto()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_no_app_required_still_goes_by_name(self):
+        """#499：没指定应用的（app_id 为空或 -1，规则集不写 integration_id）照旧按名字认，不多要求。"""
+        self.sign()
+        self.required([{"context": "test", "app_id": None}, {"context": "test", "app_id": -1}])
+        self.rulesets([{"type": "required_status_checks", "parameters": {"required_status_checks": [{"context": "test"}]}}])
+        self.check_runs({"total_count": 1, "check_runs": [self.run_by(999)]})
+        r = self.auto()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_other_app_failure_still_blocks(self):
+        """#499 只收紧：要求的应用成功了，同名的另一次运行没过，照旧不合（#498 的同名全部 SUCCESS 不变）。"""
+        self.sign()
+        self.update_pr(statusCheckRollup=[{"name": "test", "status": "COMPLETED", "conclusion": "SUCCESS"},
+                                          {"name": "test", "status": "COMPLETED", "conclusion": "NEUTRAL"}])
+        self.check_runs({"total_count": 1, "check_runs": [self.run_by(15368)]})
+        self.refused("test（NEUTRAL）")
+
+    def test_unreadable_app_identity_stops(self):
+        """#499：读不到检查运行、结构不对、一页装不下、要求里的应用号认不出，都停，不退回只按名字认。"""
+        self.sign()
+        full = {"total_count": 101, "check_runs": [self.run_by(15368)] * 100}
+        for reply in ([], {"message": "odd"}, {"check_runs": ["x"]}, full):
+            with self.subTest(reply=str(reply)[:40]):
+                self.check_runs(reply)
+                self.refused("读检查「test」是哪个应用发的")
+        (self.fake / "check_runs.json").unlink()
+        (self.fake / "check_runs_fail").touch()
+        self.refused("HTTP 502")
+        (self.fake / "check_runs_fail").unlink()
+        self.required([{"context": "test", "app_id": "15368"}])
+        self.refused("指定的应用认不出")
+
+    def test_check_name_is_escaped_in_query(self):
+        """#499：检查名带空格、括号、& 时照样查得到（agent-autoloop 的必需检查叫 check (ubuntu-latest)）。"""
+        self.sign()
+        name = "check (ubuntu-latest) & more"
+        self.required([name])
+        self.update_pr(statusCheckRollup=[{"name": name, "status": "COMPLETED", "conclusion": "SUCCESS"}])
+        r = self.auto()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
     # ---------- 绕过记录 ----------
 
     def test_merge_outside_executor_is_recorded_once(self):
