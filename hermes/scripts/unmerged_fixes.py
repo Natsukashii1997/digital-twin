@@ -20,7 +20,9 @@
   - 找不到 gh、gh 没登录、被限流、连不上 GitHub、累计 2 次超时：后面的仓库不再查（查也是同样结果），都标这个原因。
   - 整次扫描最多 SCAN_BUDGET 秒：周卡发出前同步等它，而 Hermes 前台命令 120 或 180 秒就被停掉，拖久了整张卡发不出去。
     每次调用的时限不超过剩余时间；用完就不再调 gh，没查的仓库标「没查到：超过总时限」，查到一半的标「只查了一部分」。
-    先取所有仓库的 PR 列表、再取 diff，所以时间不够时先少的是 b 类。
+    到点时还在跑的 gh 一起结束掉。先取所有仓库的 PR 列表、再取 diff，所以时间不够时先少的是 b 类。
+  - 最多 PARALLEL 个 gh 同时跑。上面说的「不再查」指不再发起新的，已经在跑的照样用它的结果；条目和原因按名册、PR 编号的
+    次序写，不看哪个先回来。
   - 其他错误（仓库不在、没权限、输出不是 JSON）只算这个仓库没查到，其余仓库照查。
   - 某个 PR 的 diff 取不到（例如改动太大）：这个仓库的 a 类照列，b 类写明哪个 PR 没比。
   - 开着的 PR 到了 LIST_LIMIT 上限：写明可能没列全。
@@ -34,13 +36,16 @@ import os
 import re
 import shutil
 import subprocess
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import netwait
 
 STALE_DAYS = 3
 SCAN_BUDGET = 45                     # 整次扫描的总时限（秒）
 GH_TIMEOUT = 15                      # 单次 gh 的时限；要明显小于总时限，一次卡住才不会让后面的仓库都没时间查
+PARALLEL = 4                         # 同时最多几个 gh；逐个查时 45 秒平时就查不全
 MAX_TIMEOUTS = 2
 LIST_LIMIT = 100
 MIN_CHARS = 16
@@ -57,7 +62,7 @@ GONE = re.compile(r"could not resolve to a (repository|pullrequest)|\b404\b|not 
 
 
 class GhError(Exception):
-    """gh 没取到。stop=True：后面的仓库查也是同样结果，不再查。"""
+    """gh 没取到。stop=True：不是这一次调用自己的问题（没登录、限流、连不上、时间用完、已经停了），后面的也不再查。"""
 
     def __init__(self, why, stop=False):
         super().__init__(why)
@@ -76,50 +81,65 @@ def find_gh():
 
 
 class Gh:
+    """一次扫描用一个，几个线程共用。down 和 timeouts 只在 lock 里改；down 记下第一个停止原因就不再变。"""
+
     def __init__(self, exe, timeout=None):
         self.exe, self.timeout = exe, timeout or GH_TIMEOUT
         self.down = None if exe else "找不到 gh 命令"
         self.timeouts = 0
-        self.deadline = time.monotonic() + SCAN_BUDGET   # 一个 Gh 只管一次扫描，从建好时算起
+        self.lock = threading.Lock()
+        self.deadline = time.monotonic() + SCAN_BUDGET   # 从建好时算起
+
+    def stop(self, why):
+        with self.lock:
+            self.down = self.down or why
+        return GhError(why, stop=True)
+
+    def timed_out(self):
+        """单次超时只算这一次没取到；满 MAX_TIMEOUTS 次后不再发起新的。"""
+        with self.lock:
+            self.timeouts += 1
+            if self.timeouts >= MAX_TIMEOUTS:
+                self.down = self.down or f"gh 已有 {MAX_TIMEOUTS} 次超过 {self.timeout} 秒没回应"
+        return GhError(f"gh 超过 {self.timeout} 秒没回应")
 
     def run(self, args):
         if self.down:
             raise GhError(self.down, stop=True)
         left = self.deadline - time.monotonic()
         if left <= 0:
-            self.out_of_time()
+            raise self.stop(f"超过总时限 {SCAN_BUDGET} 秒")
         try:
             r = subprocess.run([self.exe, *args], capture_output=True, text=True, encoding="utf-8", errors="replace",
-                               timeout=min(self.timeout, left))   # diff 里有非 UTF-8 字节时换成替换符，不抛错
+                               timeout=min(self.timeout, left))   # 到时限会结束子进程；diff 里有非 UTF-8 字节时换成替换符，不抛错
         except subprocess.TimeoutExpired:
             if left < self.timeout:                      # 只等了剩下的那点时间，不能说 gh 超过 self.timeout 秒没回应
-                self.out_of_time()
-            self.timeouts += 1
-            if self.timeouts >= MAX_TIMEOUTS:
-                self.down = f"gh 已有 {self.timeouts} 次超过 {self.timeout} 秒没回应"
-                raise GhError(self.down, stop=True)
-            raise GhError(f"gh 超过 {self.timeout} 秒没回应")
+                raise self.stop(f"超过总时限 {SCAN_BUDGET} 秒")
+            raise self.timed_out()
         except OSError as e:
-            self.down = f"gh 启动不了（{e.strerror or e}）"
-            raise GhError(self.down, stop=True)
+            raise self.stop(f"gh 启动不了（{e.strerror or e}）")
         if r.returncode:
             full = (r.stderr or r.stdout).strip() or f"退出码 {r.returncode}"
             last = " ".join(full.splitlines()[-1].split())
             msg = last if len(last) <= 120 else "…" + last[-119:]        # 归类看全文，显示取最后一行的结尾（原因多在后面）
             if AUTH.search(full):
-                self.down = f"gh 没登录或登录失效（{msg}）"
-            elif RATE.search(full):
-                self.down = f"被 GitHub 限流（{msg}）"
-            elif not GONE.search(full) and netwait.is_net_error(full):
-                self.down = f"连不上 GitHub（{msg}）"
-            if self.down:
-                raise GhError(self.down, stop=True)
+                raise self.stop(f"gh 没登录或登录失效（{msg}）")
+            if RATE.search(full):
+                raise self.stop(f"被 GitHub 限流（{msg}）")
+            if not GONE.search(full) and netwait.is_net_error(full):
+                raise self.stop(f"连不上 GitHub（{msg}）")
             raise GhError(f"gh 出错（{msg}）")
         return r.stdout
 
-    def out_of_time(self):
-        self.down = f"超过总时限 {SCAN_BUDGET} 秒"
-        raise GhError(self.down, stop=True)
+    def run_all(self, calls):
+        """最多 PARALLEL 个同时跑，按 calls 的次序返回每个的输出，没取到的那个位置是 GhError。"""
+        def one(args):
+            try:
+                return self.run(args)
+            except GhError as e:
+                return e
+        with ThreadPoolExecutor(max_workers=PARALLEL) as pool:
+            return list(pool.map(one, calls))
 
 
 # ---------- 判定（纯函数，回放也用这几个） ----------
@@ -230,23 +250,39 @@ def roster_repos(path):
     return [(r.split("/")[-1], r) for r in repos], None
 
 
+def missed(numbers, errs):
+    """哪些 PR 的 diff 没取到、为什么。errs：{编号: GhError}。并发时没取到的不一定是最后连着的一段，连着到底才写「从 #N 起」。"""
+    groups, out = {}, []
+    for n in numbers:
+        if n in errs:
+            groups.setdefault((errs[n].stop, errs[n].why), []).append(n)
+    for (stop, why), ns in groups.items():
+        if stop:
+            who = f"从 #{ns[0]} 起" if ns == numbers[numbers.index(ns[0]):] else "、".join(f"#{n}" for n in ns) + " "
+            out.append(f"{who}的改动没取到（{why}），重复改动没比完")
+        else:
+            out += [f"#{n} 的改动没取到（{why}），重复改动没比它" for n in ns]
+    return out
+
+
 def scan(repos, now, gh):
-    """逐个仓库查，一个仓库失败不影响其他仓库。先取完所有仓库的 PR 列表，再逐个取 diff：时间不够时少比的是重复改动，
+    """一个仓库失败不影响其他仓库。先取完所有仓库的 PR 列表，再取 diff：时间不够时少比的是重复改动，
     不会让名册里靠后的仓库整个轮不到。"""
     res = {"repos": [name for name, _ in repos], "stale": [], "dups": [], "failed": {}, "partial": {}}
     listed = []
-    for name, repo in repos:
+    lists = gh.run_all([["pr", "list", "-R", repo, "--state", "open", "--limit", str(LIST_LIMIT),
+                         "--json", "number,title,createdAt"] for _, repo in repos])
+    for (name, repo), out in zip(repos, lists):
+        if isinstance(out, GhError):
+            res["failed"][name] = out.why
+            continue
         try:
-            prs = json.loads(gh.run(["pr", "list", "-R", repo, "--state", "open", "--limit", str(LIST_LIMIT),
-                                     "--json", "number,title,createdAt"]) or "null")
+            prs = json.loads(out or "null")
             if not isinstance(prs, list):
                 raise TypeError("不是列表")
             for p in prs:
                 check_pr(p)
             stale = stale_fixes(prs, now)
-        except GhError as e:
-            res["failed"][name] = e.why
-            continue
         except (ValueError, KeyError, TypeError) as e:
             res["failed"][name] = f"gh 输出格式不对（{type(e).__name__}：{clip(e, 60)}）"
             continue
@@ -254,18 +290,14 @@ def scan(repos, now, gh):
             res["partial"].setdefault(name, []).append(f"开着的 PR 到了 {LIST_LIMIT} 个上限，可能没列全")
         res["stale"] += [{**s, "repo": name} for s in stale]
         if len(prs) >= 2:
-            listed.append((name, repo, prs))
-    for name, repo, prs in listed:
-        diffs = {}
-        for p in sorted(prs, key=lambda p: p["number"]):
-            try:
-                diffs[p["number"]] = gh.run(["pr", "diff", str(p["number"]), "-R", repo, "--color", "never"])
-            except GhError as e:
-                if e.stop:
-                    res["partial"].setdefault(name, []).append(f"从 #{p['number']} 起的改动没取到（{e.why}），重复改动没比完")
-                    break
-                res["partial"].setdefault(name, []).append(f"#{p['number']} 的改动没取到（{e.why}），重复改动没比它")
-        res["dups"] += [{**d, "repo": name} for d in duplicate_changes(diffs)]
+            listed.append((name, repo, sorted(p["number"] for p in prs)))
+    diffs = iter(gh.run_all([["pr", "diff", str(n), "-R", repo, "--color", "never"] for _, repo, ns in listed for n in ns]))
+    for name, _, ns in listed:
+        got = {n: next(diffs) for n in ns}
+        errs = {n: d for n, d in got.items() if isinstance(d, GhError)}
+        if errs:
+            res["partial"].setdefault(name, []).extend(missed(ns, errs))
+        res["dups"] += [{**d, "repo": name} for d in duplicate_changes({n: d for n, d in got.items() if n not in errs})]
     return res
 
 

@@ -3,9 +3,13 @@
 import _isolation  # noqa: F401  统一测试隔离（#212），必须是第一句：在导入任何被测脚本之前
 import datetime as dt
 import json
+import os
+import random
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -192,7 +196,23 @@ class Scan(unittest.TestCase):
         self.assertTrue(has)
         self.assertEqual(lines[1:], ["⚠️ 没查到（不是 0 条）：全部 3 个仓库——找不到 gh 命令"])
 
+    def one_by_one(self):
+        """「哪个之后不再查」要看先后，逐个查才确定；并发时的停止另有用例。"""
+        p = mock.patch.object(uf, "PARALLEL", 1, create=True)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_not_logged_in_with_parallel_calls(self):
+        self.repos = [(f"x{k}", f"o/x{k}") for k in range(10)]
+        for name, _ in self.repos:
+            self.mode(name, "auth")
+        res = self.scan()
+        self.assertLessEqual(len(self.calls()), 4)                   # 已经发起的最多 4 个，之后不再查
+        self.assertEqual(list(res["failed"]), [name for name, _ in self.repos])
+        self.assertEqual(len(uf.render(res)[0]), 2)                  # 原因相同，合成一行
+
     def test_not_logged_in_stops_after_first(self):
+        self.one_by_one()
         for r in ("chatgpt-clipper", "get-index", "trainee-hub"):
             self.mode(r, "auth")
         res = self.scan()
@@ -204,6 +224,7 @@ class Scan(unittest.TestCase):
         self.assertTrue(lines[1].startswith("⚠️ 没查到（不是 0 条）：全部 3 个仓库——gh 没登录或登录失效（To get started"))
 
     def test_rate_limited(self):
+        self.one_by_one()
         self.mode("get-index", "rate")
         res = self.scan()
         self.assertEqual(sorted(res["failed"]), ["get-index", "trainee-hub"])   # 限流之前查到的照列，之后的标同一原因
@@ -214,6 +235,7 @@ class Scan(unittest.TestCase):
         self.assertIn("- chatgpt-clipper#7 收藏存储：并发收藏不再互相覆盖（审计高危）（开了 6 天）", lines)
 
     def test_network_down(self):
+        self.one_by_one()
         self.mode("chatgpt-clipper", "net")
         res = self.scan()
         self.assertEqual(len(self.calls()), 1)
@@ -221,17 +243,18 @@ class Scan(unittest.TestCase):
         self.assertEqual(len(res["failed"]), 3)
 
     def test_timeout(self):
+        self.one_by_one()
         self.mode("chatgpt-clipper", "slow")
         self.mode("get-index", "slow")
         with mock.patch.object(uf, "MAX_TIMEOUTS", 2):
             res = self.scan(timeout=1)
         self.assertEqual(res["failed"]["chatgpt-clipper"], "gh 超过 1 秒没回应")     # 第 1 次超时只算这个仓库
-        self.assertEqual(res["failed"]["get-index"], "gh 已有 2 次超过 1 秒没回应")    # 第 2 次起不再查
-        self.assertEqual(res["failed"]["trainee-hub"], "gh 已有 2 次超过 1 秒没回应")
+        self.assertEqual(res["failed"]["get-index"], "gh 超过 1 秒没回应")
+        self.assertEqual(res["failed"]["trainee-hub"], "gh 已有 2 次超过 1 秒没回应")   # 满 2 次后不再查
         self.assertFalse([c for c in self.calls() if "o/trainee-hub" in c])        # 第 3 个仓库没再调 gh
         lines, has = uf.render(res)
         self.assertTrue(has)
-        self.assertIn("⚠️ 没查到（不是 0 条）：chatgpt-clipper——gh 超过 1 秒没回应", lines)
+        self.assertIn("⚠️ 没查到（不是 0 条）：chatgpt-clipper、get-index——gh 超过 1 秒没回应", lines)
 
     def test_one_repo_fails_others_still_checked(self):
         self.mode("chatgpt-clipper", "gone")
@@ -308,24 +331,49 @@ class Scan(unittest.TestCase):
 
 
 class FakeTime:
-    """假时钟加假 gh：每次调用按 cost(参数) 走掉几秒，超过给它的时限就抛 TimeoutExpired，不真等。"""
+    """假时钟加假 gh：每次调用按 cost(参数) 走掉几秒，超过给它的时限就抛 TimeoutExpired，不真等。
+    并发时按结束时间先后放行：等该同时在跑的都到齐了（最多 workers 个），才把时钟拨到最早结束的那个。
+    一直等不到齐（没有并发）就改成来一个放一个，免得卡死。"""
+    SETTLE = 10                                                      # 真实秒数，只在没有并发时等一次
 
-    def __init__(self, prs, cost, diffs=None):
+    def __init__(self, prs, cost, diffs=None, workers=1, budget=45):
         self.now, self.prs, self.cost, self.diffs, self.calls = 1000.0, prs, cost, diffs or {}, []
+        self.workers, self.end = workers, 1000.0 + budget
+        self.cond, self.running, self.gave_up = threading.Condition(), [], False
+        self.left = {"list": len(prs), "diff": 0}
+        self.peak, self.finished = {"list": 0, "diff": 0}, []
 
     def monotonic(self):
         return self.now
 
+    def ready(self, me):
+        if me != min(self.running):
+            return False
+        want = min(self.workers, self.left["list"] or self.left["diff"])
+        return self.gave_up or self.now >= self.end or len(self.running) >= want
+
     def run(self, cmd, timeout=None, **_):
         args = cmd[1:]
-        self.calls.append({"args": args, "at": self.now - 1000.0, "timeout": timeout})
-        cost = self.cost(args)
+        kind, repo, cost = args[1], args[args.index("-R") + 1].split("/")[-1], self.cost(args)
+        with self.cond:
+            me = (self.now + min(cost, timeout), len(self.calls))
+            self.calls.append({"args": args, "at": self.now - 1000.0, "timeout": timeout})
+            self.running.append(me)
+            self.peak[kind] = max(self.peak[kind], len(self.running))
+            self.cond.notify_all()
+            while not self.ready(me):
+                if not self.cond.wait(self.SETTLE):
+                    self.gave_up = True
+            self.running.remove(me)
+            self.now = max(self.now, me[0])
+            self.left[kind] -= 1
+            self.finished.append(me[1])
+            if kind == "list" and cost <= timeout and len(self.prs[repo]) >= 2:
+                self.left["diff"] += len(self.prs[repo])
+            self.cond.notify_all()
         if cost > timeout:
-            self.now += timeout
             raise subprocess.TimeoutExpired(cmd, timeout)
-        self.now += cost
-        repo = args[args.index("-R") + 1].split("/")[-1]
-        out = json.dumps(self.prs[repo]) if args[:2] == ["pr", "list"] else self.diffs.get((repo, int(args[2])), diff(TINY))
+        out = json.dumps(self.prs[repo]) if kind == "list" else self.diffs.get((repo, int(args[2])), diff(TINY))
         return subprocess.CompletedProcess(cmd, 0, out, "")
 
 
@@ -334,12 +382,14 @@ class Budget(unittest.TestCase):
     BUDGET = 45
     WHY = "超过总时限 45 秒"
 
-    def scan(self, cost, repos=9, prs=3, diffs=None):
+    def scan(self, cost, repos=9, prs=3, diffs=None, workers=1, timeout=None):
+        """workers=1：逐个查，结果只由时间决定，用来核对总时限；并发另见 Parallel。"""
         names = [f"r{k}" for k in range(1, repos + 1)]
         rows = [pr(n, "新功能", "2026-11-18T23:00:00Z") for n in range(1, prs + 1)]
-        self.t = FakeTime({n: rows for n in names}, cost, diffs)
-        with mock.patch("time.monotonic", self.t.monotonic), mock.patch.object(uf.subprocess, "run", self.t.run):
-            self.gh = uf.Gh("gh")
+        self.t = FakeTime({n: rows for n in names}, cost, diffs, workers)
+        with mock.patch("time.monotonic", self.t.monotonic), mock.patch.object(uf.subprocess, "run", self.t.run), \
+                mock.patch.object(uf, "PARALLEL", workers, create=True):
+            self.gh = uf.Gh("gh", timeout)
             res = uf.scan([(n, f"o/{n}") for n in names], NOW, self.gh)
         self.spent = self.t.now - 1000.0
         return res
@@ -412,6 +462,106 @@ class Budget(unittest.TestCase):
         self.assertTrue(has)
         self.assertFalse([l for l in lines if l.startswith("多个开着的 PR 里重复的同一处改动：没有")], lines)
         self.assertIn(f"⚠️ r1 只查了一部分：从 #3 起的改动没取到（{self.WHY}），重复改动没比完", lines)
+
+
+class Parallel(Budget):
+    """有上限的并发（第 2 轮审查前补）：逐个查时 45 秒平时就查不全。"""
+
+    def scan(self, cost, workers=4, **kw):
+        return super().scan(cost, workers=workers, **kw)
+
+    def test_at_most_four_at_once(self):
+        self.scan(lambda a: 2.4)
+        self.assertEqual(self.t.peak, {"list": 4, "diff": 4})
+
+    def test_limit_is_four_by_default(self):
+        self.assertEqual(getattr(uf, "PARALLEL", None), 4)
+
+    def test_every_call_slow_but_none_times_out(self):
+        # 同样 36 次 × 2.4 秒，逐个查要 86 秒、比不完；4 个同时在预算内比完
+        res = self.scan(lambda a: 2.4)
+        self.assertEqual((res["failed"], res["partial"]), ({}, {}))
+        self.assertEqual(len(self.t.calls), 36)
+        self.assertLessEqual(self.spent, self.BUDGET)
+        self.assertEqual(uf.render(res)[1], False)
+
+    def test_lists_come_before_diffs(self):
+        self.scan(lambda a: 2.4)
+        self.assertEqual([c["args"][1] for c in self.t.calls], ["list"] * 9 + ["diff"] * 27)
+
+    def test_no_call_after_budget_is_used_up(self):
+        res = self.scan(lambda a: 15)                                     # 9 个列表 3 轮正好 45 秒，diff 一个都不发起
+        self.assertEqual([c["args"][1] for c in self.t.calls], ["list"] * 9)
+        self.assertEqual(self.spent, self.BUDGET)
+        self.assertEqual(res["failed"], {})
+        self.assertEqual(res["partial"], {f"r{k}": [f"从 #1 起的改动没取到（{self.WHY}），重复改动没比完"] for k in range(1, 10)})
+        self.check_honest(res)
+
+    def test_hang_cut_short_by_budget(self):
+        # 只有 r1 的 #1 卡住：等到总时限为止；后面的 #2、#3 已经取到，不能写成「从 #1 起」都没取到
+        res = self.scan(lambda a: 999 if a[1] == "diff" and a[2] == "1" and "o/r1" in a else 1, timeout=100)
+        self.assertEqual(self.spent, self.BUDGET)
+        self.assertEqual((res["failed"], res["partial"]), ({}, {"r1": [f"#1 的改动没取到（{self.WHY}），重复改动没比完"]}))
+
+    def test_unfinished_compare_is_not_shown_as_none(self):
+        res = self.scan(lambda a: 15 if a[1] == "list" else 999, repos=1, prs=5, timeout=100)
+        self.assertEqual(res["partial"], {"r1": [f"从 #1 起的改动没取到（{self.WHY}），重复改动没比完"]})
+        self.assertEqual(len(self.t.calls), 5)                            # 1 个列表、4 个 diff；第 5 个没发起
+        self.assertFalse([l for l in uf.render(res)[0] if l.startswith("多个开着的 PR 里重复的同一处改动：没有")])
+
+    def test_result_does_not_depend_on_finish_order(self):
+        diffs = {(f"r{k}", n): diff(CI) if n != 2 else diff(TINY) for k in (2, 5, 8) for n in (1, 2, 3)}
+        want = None
+        for seed in range(5):
+            rnd = random.Random(seed)
+            cost = {(a, r, n): rnd.uniform(0.1, 3) for a in ("list", "diff") for r in range(1, 10) for n in range(4)}
+            res = self.scan(lambda a: cost[a[1], int(a[a.index("-R") + 1][3:]), int(a[2]) if a[1] == "diff" else 0], diffs=diffs)
+            self.assertNotEqual(self.t.finished, sorted(self.t.finished))      # 确实是乱序完成的
+            self.assertEqual([(d["repo"], d["prs"]) for d in res["dups"]], [("r2", [1, 3]), ("r5", [1, 3]), ("r8", [1, 3])])
+            want = want or (json.dumps(res), uf.render(res))
+            self.assertEqual((json.dumps(res), uf.render(res)), want)          # 连字典里仓库的先后都一样
+
+    def test_timeouts_at_the_same_moment(self):
+        # 4 个同时超时：计数不丢，之后不再发起；真等过的写「超过 15 秒」，没发起的写「已有 2 次」，不看谁先谁后
+        barrier, lock, tried = threading.Barrier(4), threading.Lock(), []
+
+        def run(cmd, timeout=None, **_):
+            with lock:
+                tried.append(cmd[cmd.index("-R") + 1].split("/")[-1])
+                early = len(tried) <= 4
+            if early:
+                try:
+                    barrier.wait(5)
+                except threading.BrokenBarrierError:
+                    pass
+            raise subprocess.TimeoutExpired(cmd, timeout)
+        names = [f"r{k}" for k in range(1, 13)]
+        with mock.patch.object(uf.subprocess, "run", run):
+            gh = uf.Gh("gh")
+            res = uf.scan([(n, f"o/{n}") for n in names], NOW, gh)
+        self.assertIn(len(tried), (4, 5))                                  # 第 1 个超时的线程可能赶在计到 2 之前又领了一个
+        self.assertEqual(gh.timeouts, len(tried))
+        self.assertEqual(res["failed"], {n: "gh 超过 15 秒没回应" if n in tried else "gh 已有 2 次超过 15 秒没回应" for n in names})
+
+    def test_running_calls_are_killed_at_the_deadline(self):
+        # 真的起子进程：到总时限时 4 个都还在跑，要一起结束掉，不等它们自己跑完
+        tmp = Path(tempfile.mkdtemp(prefix="dt-unmerged-"))
+        self.addCleanup(subprocess.run, ["rm", "-rf", str(tmp)], check=False)
+        exe = tmp / "gh"
+        exe.write_text(f'#!/bin/sh\necho $$ >> "{tmp}/pids"\nexec /bin/sleep 60\n', encoding="utf-8")
+        exe.chmod(0o755)
+        names = [f"r{k}" for k in range(1, 7)]
+        with mock.patch.object(uf, "SCAN_BUDGET", 3):
+            t = time.monotonic()
+            res = uf.scan([(n, f"o/{n}") for n in names], NOW, uf.Gh(str(exe)))
+            spent = time.monotonic() - t
+        self.assertLess(spent, 15)
+        self.assertEqual(res["failed"], {n: "超过总时限 3 秒" for n in names})
+        pids = [int(x) for x in (tmp / "pids").read_text().split()]
+        self.assertEqual(len(pids), 4)
+        for pid in pids:
+            with self.assertRaises(ProcessLookupError):
+                os.kill(pid, 0)
 
 
 if __name__ == "__main__":
