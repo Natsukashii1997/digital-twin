@@ -90,11 +90,14 @@ class ConfigTest(Base):
                 self.assertIn(f["executor"], cfg["executors"], f["id"])
         self.assertTrue(any(f["id"] == "workshop" and f["executor"] == "default" for f in cfg["features"]))
 
-    def test_agents_md_lists_every_feature(self):
-        agents = (SCRIPTS.parent.parent / "AGENTS.md").read_text(encoding="utf-8")
+    def test_ai_access_doc_lists_every_feature(self):
+        root = SCRIPTS.parent.parent
+        agents = (root / "AGENTS.md").read_text(encoding="utf-8")
         self.assertIn("## AI 接入", agents)
+        self.assertIn("](docs/AI接入.md)", agents, "AGENTS.md「AI 接入」一节要留着明细的链接")
+        detail = (root / "docs" / "AI接入.md").read_text(encoding="utf-8")
         for f in json.loads(REPO_CONFIG.read_text(encoding="utf-8"))["features"]:
-            self.assertIn(f"`{f['id']}`", agents, f"AGENTS.md「AI 接入」缺功能 {f['id']}")
+            self.assertIn(f"`{f['id']}`", detail, f"docs/AI接入.md 缺功能 {f['id']}")
 
     def test_default_then_switch(self):
         aa = self.module()
