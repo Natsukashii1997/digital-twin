@@ -4,6 +4,7 @@
 只发新的（#524）：以前哪张卡片都没编过号的才算新，按 key 认（同一条坑以后又再犯，还是那一条提案）。没有新提案的那周不发；
 有新的就只列新的，旧的只写一句「还有 N 条旧的没定」和查看命令。没提到的、回「延期」的都不再重列，随时能引用原来那张卡片定。
 归档（archive）给旧的标上「<日期> 归档，不再推送」：原来的记录不删，list --old 能查，也照样能定，只是不推送、不计入旧的几条。
+「再犯与待提升」超出 7 条没列上的没上过卡片，还是新的：不归档，下期接着列。
 没有新提案也会发的只有一种情况：「再犯与待提升」没取到，不知道有没有新的，照发一张写明原因。
 期号状态读不出来时停下报错，不当成空的：那样会把旧的全当新的重发，还会盖掉归档。
 
@@ -26,13 +27,14 @@
 「延期」记成「待定」，没提到的编号保持待决。采纳只记结论，不替常浩落地那条规则。
 
 用法：
-  proposal_digest.py [send] [--dry-run] [--force] 汇总并发卡片（不带子命令就是 send；没有新提案或本期已发时不输出，--dry-run 会说「这周不发」）
+  proposal_digest.py [send] [--dry-run] [--force] 汇总并发卡片（不带子命令就是 send；没有新提案或本期已发时不输出，--dry-run 会说「这周不发」；
+                                                  --force 只管本期已发也再发一次，没有新提案照样不发）
   proposal_digest.py draft                        打印本期新提案和原文摘录（JSON），给 Hermes 写推荐；没有新提案时不输出
   proposal_digest.py send --recommend 推荐.json    卡片每条带上 Hermes 的推荐（{提案 key: {verdict, why}}），常浩可回「按推荐」
   proposal_digest.py list [--issue N]             打印最近一期（或第 N 期）的编号、推荐和回复次数（Hermes 技能核对用）
   proposal_digest.py list --old                   打印旧的没定的和已归档的，每条带「第几期第几条」
   proposal_digest.py apply "采纳 1 3，否 2，延期 其余" [--issue N] [--dry-run]   写回结论，默认记最近一期（只在常浩本人私聊回复后由 Hermes 调用）
-  proposal_digest.py archive [--dry-run]          把现在旧的没定的（含超出 7 条没列上的）标成归档；先备份期号状态，跑第二次不再改
+  proposal_digest.py archive [--dry-run]          把旧的没定的标成归档（当天那期不算旧的）；先备份期号状态，跑第二次不再改
 
 回复的写法（脚本只认这一种，Hermes 技能先把常浩的话整理成这样）：动词后跟编号，动词有 采纳 / 否（否决）/ 延期（待定）；
 编号用空格、逗号或顿号隔开，可写范围「4-6」，「其余」指这一期还没点到的全部编号。
@@ -358,22 +360,14 @@ def collect(now):
 
 
 def places(state, skip_day=None):
-    """{key: (期号, 当时的记录)}：每条提案最近一次列在哪一期。只进过「超出没列」的，记录里没有编号 n。skip_day 那天的期不看。"""
-    out = {}
-    for issue in state["issues"]:
-        if issue["date"] == skip_day:
-            continue
-        for i in [*(issue.get("more") or []), *issue["items"]]:
-            if "n" in i or "n" not in out.get(i["key"], (0, {}))[1]:      # 编过号的，不被后来「超出没列」的盖掉
-                out[i["key"]] = (issue["no"], i)
-    return out
+    """{key: (期号, 当时的记录)}：每条提案最近一次编号列在哪一期。超出没列的（more）没上过卡片，不算。skip_day 那天的期不看。"""
+    return {i["key"]: (issue["no"], i) for issue in state["issues"] if issue["date"] != skip_day for i in issue["items"]}
 
 
 def split(items, state, day):
     """把还没定的分成 (新的, 旧的)。以前的卡片上编过号的是旧的，超出没列的不算列过；归档的两边都不进。
     day 当天那期不算「以前」：同一天先 draft 再 send、或 --force 重发，结果一样。"""
-    archived = state.get("archived") or {}
-    listed = {key for key, (_, i) in places(state, day).items() if "n" in i}
+    archived, listed = state.get("archived") or {}, places(state, day)
     live = [i for i in items if i["key"] not in archived]
     return [i for i in live if i["key"] not in listed], [i for i in live if i["key"] in listed]
 
@@ -706,7 +700,7 @@ def cmd_list(no=None):
     for note in issue.get("notes") or []:
         print(note)
     if issue.get("more"):
-        print(f"{GUARDS_GROUP}超出没列的 {len(issue['more'])} 条（不带编号，没归档的下期接着列）：")
+        print(f"{GUARDS_GROUP}超出没列的 {len(issue['more'])} 条（不带编号，下期接着列）：")
         for i in issue["more"]:
             print(f"- {i['id']} {i['title']}")
     for line in issue.get("unmerged") or []:
@@ -722,11 +716,11 @@ def cmd_list_old():
     items, err = collect(now)
     old = {i["key"] for i in split(items, state, now.date().isoformat())[1]}
     pending, archived, where = {i["key"] for i in items}, state.get("archived") or {}, places(state)
-    order = sorted(where, key=lambda k: (where[k][0], where[k][1].get("n", 1000)))     # 没编号的排在那一期最后
+    order = sorted(where, key=lambda k: (where[k][0], where[k][1]["n"]))
 
     def line(key):
         no, i = where[key]
-        return f"- 第 {no} 期{'第 %d 条' % i['n'] if 'n' in i else '超出没列、没有编号'}：{i['id']} {i['title']}{rec_text(i)}"
+        return f"- 第 {no} 期第 {i['n']} 条：{i['id']} {i['title']}{rec_text(i)}"
 
     if err:
         print(f"⚠️ {GUARDS_GROUP}没取到：{err}。这一类旧的还有几条不知道，没算在下面。")
@@ -739,19 +733,19 @@ def cmd_list_old():
         print(f"{mark}：{len(keys)} 条。")
         for k in keys:
             print(line(k) + ("" if err or k in pending else "（已经定了，或来源里没有了）"))
-    print("要定哪条，写明期号和编号：apply --issue 期号 \"采纳 编号\"。没有编号的记不了。")
+    print("要定哪条，写明期号和编号：apply --issue 期号 \"采纳 编号\"。")
     return 0
 
 
 def cmd_archive(dry_run=False):
-    """把旧的没定的标成归档。连超出 7 条没列上的一起，不然它们下周一会当新提案冒出来。各期记录原样不动。"""
+    """把旧的没定的标成归档，「旧的」和卡片上用同一个算法（split）：没上过卡片的不能悄悄归掉。各期记录原样不动。"""
     now, state = today(), read_state()
     items, err = collect(now)
     if err:
         print(f"没归档：{GUARDS_GROUP}没取到（{err}），分不清哪些还没定。一条都没标。")
         return 1
-    archived, where = state.get("archived") or {}, places(state)
-    todo = [i["key"] for i in items if i["key"] in where and i["key"] not in archived]
+    archived = state.get("archived") or {}
+    todo = [i["key"] for i in split(items, state, now.date().isoformat())[1]]
     if not todo:
         print(f"没有要归档的。已归档 {len(archived)} 条。")
         return 0

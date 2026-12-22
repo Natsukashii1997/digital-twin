@@ -668,6 +668,10 @@ class Digest(unittest.TestCase):
 
     # ---------- 只发新的、归档、查旧的和按期记（#524） ----------
 
+    def last_card(self):
+        call = self.calls()[-1]
+        return json.loads(call[call.index("--content") + 1])["body"]["elements"][0]["content"]
+
     def add_retro(self, *titles, run="2026-11-06_2026-11-15"):
         (self.tmp / "retro" / run).mkdir(parents=True)
         (self.tmp / "retro" / run / "提案.md").write_text("## A 规则提案\n\n" + "\n".join(
@@ -713,15 +717,14 @@ class Digest(unittest.TestCase):
         self.assertEqual(self.numbered(text), ["delta/L-14", "delta/L-15", "delta/L-16"])
         self.assertIn("还有 13 条旧的没定", text)
 
-    def test_places_takes_the_latest_numbered_record(self):
+    def test_only_numbered_proposals_count_as_listed(self):
         def rec(key, n=None):
             return {"key": key, **({"n": n} if n else {})}
         state = {"issues": [{"no": 1, "date": "2026-11-02", "items": [rec("a", 1), rec("b", 2)], "more": [rec("c"), rec("d")]},
                             {"no": 2, "date": "2026-11-09", "items": [rec("b", 1), rec("c", 2)], "more": [rec("a"), rec("d")]}]}
-        # a 后来只进了「超出没列」，仍按第 1 期的编号；d 一直没编号，取最近一期；老数据每期重列，b 取最近一期
-        self.assertEqual({k: (no, i.get("n")) for k, (no, i) in pd.places(state).items()},
-                         {"a": (1, 1), "b": (2, 1), "c": (2, 2), "d": (2, None)})
-        self.assertEqual({k: no for k, (no, _) in pd.places(state, "2026-11-09").items()}, {"a": 1, "b": 1, "c": 1, "d": 1})
+        # a 后来只进了「超出没列」，仍按第 1 期的编号；老数据每期重列，b 取最近一期；d 一直没编号，不算列过
+        self.assertEqual({k: (no, i["n"]) for k, (no, i) in pd.places(state).items()}, {"a": (1, 1), "b": (2, 1), "c": (2, 2)})
+        self.assertEqual({k: no for k, (no, _) in pd.places(state, "2026-11-09").items()}, {"a": 1, "b": 1})
         items = [{"key": k} for k in "abcde"]
         new, old = pd.split(items, {**state, "archived": {"b": "x"}}, "2026-11-16")
         self.assertEqual(("".join(i["key"] for i in new), "".join(i["key"] for i in old)), ("de", "ac"))
@@ -729,39 +732,57 @@ class Digest(unittest.TestCase):
     def test_archive_stops_pushing_and_keeps_records(self):
         self.weekly(WEEKLY)
         self.run_cli("send", lessons=None)
-        before, day = self.state.read_bytes(), "2026-11-10T09:00:00+08:00"
-        self.assertIn("将归档 16 条（2026-11-10 归档，不再推送）", self.run_cli("archive", "--dry-run", now=day, lessons=None).stdout)
+        before, day, later = self.state.read_bytes(), "2026-11-10T09:00:00+08:00", "2026-11-23T10:00:00+08:00"
+        self.assertIn("没有要归档的。已归档 0 条", self.run_cli("archive", lessons=None).stdout)   # 当天刚发的还不算旧的
+        self.assertIn("将归档 13 条（2026-11-10 归档，不再推送）", self.run_cli("archive", "--dry-run", now=day, lessons=None).stdout)
         self.assertEqual(self.state.read_bytes(), before)
         r = self.run_cli("archive", now=day, lessons=None)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn("已归档 16 条", r.stdout)                         # 编过号的 13 条 + 超出没列的 3 条
+        self.assertIn("已归档 13 条", r.stdout)                         # 只有编过号的；超出没列的 3 条没上过卡片，不能悄悄归掉
         done = self.state.read_bytes()
         state = json.loads(done)
         self.assertEqual(state["issues"], json.loads(before)["issues"])               # 各期记录一条没动
-        self.assertEqual((len(state["archived"]), set(state["archived"].values())), (16, {"2026-11-10 归档，不再推送"}))
-        self.assertIn("没有要归档的。已归档 16 条", self.run_cli("archive", now=day, lessons=None).stdout)
+        self.assertEqual((set(state["archived"]), set(state["archived"].values())),
+                         ({i["key"] for i in state["issues"][0]["items"]}, {"2026-11-10 归档，不再推送"}))
+        self.assertIn("没有要归档的。已归档 13 条", self.run_cli("archive", now=day, lessons=None).stdout)
         self.assertEqual(self.state.read_bytes(), done)
         (backup,) = self.state.parent.glob("digest.before-archive-*.json")            # 第二次没改，也不再备份
         self.assertEqual(backup.read_bytes(), before)
 
-        out = self.run_cli("send", "--dry-run", now=NEXT, lessons=None).stdout
-        self.assertEqual(out, "没有新提案，这周不发。\n已归档 16 条，不再推送。看清单：/usr/bin/python3 ~/.hermes/scripts/proposal_digest.py list --old\n")
-        self.add_retro("新来的一条")
-        self.run_cli("send", now=NEXT, lessons=None)
-        text = json.loads(self.calls()[-1][self.calls()[-1].index("--content") + 1])["body"]["elements"][0]["content"]
-        self.assertEqual(self.numbered(text), ["A1"])
-        for word in ("旧的没定", "另有", "delta/L-14"):
-            self.assertNotIn(word, text)
+        self.run_cli("send", now=NEXT, lessons=None)                                  # 下周：只列没上过卡片的 3 条
+        text = self.last_card()
+        self.assertEqual(self.numbered(text), ["delta/L-14", "delta/L-15", "delta/L-16"])
+        self.assertNotIn("旧的没定", text)                                            # 归档的不计入
         self.assertEqual(json.loads(self.state.read_text())["archived"], state["archived"])   # 发新一期不冲掉归档
+        self.assertIn("已归档 3 条（2026-11-17 归档，不再推送）", self.run_cli("archive", now="2026-11-17T09:00:00+08:00", lessons=None).stdout)
+        out = self.run_cli("send", "--dry-run", now=later, lessons=None).stdout
+        self.assertEqual(out, "没有新提案，这周不发。\n已归档 16 条，不再推送。看清单：/usr/bin/python3 ~/.hermes/scripts/proposal_digest.py list --old\n")
 
-        out = self.run_cli("list", "--old", now=NEXT, lessons=None).stdout            # 留底可查，也照样能定
-        self.assertIn("旧的没定 0 条。\n2026-11-10 归档，不再推送：16 条。\n- 第 1 期第 1 条：A1 给参考物时", out)
-        self.assertIn("- 第 1 期超出没列、没有编号：delta/L-16 ", out)
+        out = self.run_cli("list", "--old", now=later, lessons=None).stdout           # 留底可查，也照样能定
+        self.assertIn("旧的没定 0 条。\n2026-11-10 归档，不再推送：13 条。\n- 第 1 期第 1 条：A1 给参考物时", out)
+        self.assertIn("2026-11-17 归档，不再推送：3 条。\n- 第 2 期第 1 条：delta/L-14 ", out)
         self.assertIn("第 1 期（2026-11-09），共 13 条，其中 13 条已归档：", self.run_cli("list", "--issue", "1", lessons=None).stdout)
         self.assertEqual(self.run_cli("apply", "采纳 2", "--issue", "1", lessons=None).returncode, 0)
         self.assertIn("· 新增\n- 结论：采纳（", self.retro.read_text(encoding="utf-8"))
         self.assertIn("B1 Edit 未先 Read 会连续失败 · 新增（已经定了，或来源里没有了）",
-                      self.run_cli("list", "--old", now=NEXT, lessons=None).stdout)
+                      self.run_cli("list", "--old", now=later, lessons=None).stdout)
+
+    def test_force_resends_the_issue_but_needs_something_new(self):
+        self.run_cli("send", lessons=None)
+        self.run_cli("send", "--force", lessons=None)                                 # 同一天重发：还是第 1 期、那 6 条
+        self.assertEqual(len(self.calls()), 2)
+        self.assertEqual([(i["no"], len(i["items"])) for i in json.loads(self.state.read_text())["issues"]], [(1, 6)])
+        r = self.run_cli("send", "--force", now=NEXT, lessons=None)                   # 没有新提案，--force 也不发
+        self.assertEqual((r.returncode, r.stdout, len(self.calls())), (0, "", 2))
+
+    def test_missing_source_with_only_old_ones_still_sends(self):
+        self.run_cli("send", lessons=None)
+        (self.tmp / "fake/weekly-fail").write_text("1")
+        self.run_cli("send", now=NEXT, lessons=None)
+        text = self.last_card()
+        self.assertTrue(text.startswith("这期没查到新提案。\n\n⚠️ 再犯与待提升本期没取到：每周汇总出错"), text)
+        self.assertIn("还有 6 条旧的没定", text)
+        self.assertEqual(self.numbered(text), [])
 
     def test_archive_refuses_when_a_source_is_missing(self):
         self.weekly(WEEKLY)
