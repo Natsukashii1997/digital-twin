@@ -148,7 +148,7 @@ class DecisionTests(Base):
         return {"key": key, "source": "retro", "id": key.split(":")[-1], "title": title, "n": n, "file": "/x/提案.md", **kw}
 
     def test_proposals_latest_issue_minus_answered(self):
-        """结构照 proposal_digest.py：条目不回写 decided，常浩的回复在 answers[].applied；每期重列上期没定的。"""
+        """结构照 proposal_digest.py：条目不回写 decided，常浩的回复在 answers[].applied；只看最近一期。"""
         self.sources()
         (self.proposals / "digest.json").write_text(json.dumps({"issues": [
             {"no": 1, "date": "2026-11-02", "items": [self.item(1, "r:A1", "老一期"), self.item(2, "r:A2", "老一期没回")],
@@ -163,6 +163,15 @@ class DecisionTests(Base):
         self.assertEqual([(c["kind"], c["item"]) for c in out], [("proposal", "老一期没回"), ("proposal", "统计日后才回")])
         self.assertIn("Hermes 推荐：采纳（两次）", out[0]["evidence"])
         self.assertEqual(out[0]["source"], "proposals/digest.json 第 2 期第 1 条 A2")
+
+    def test_archived_proposals_are_not_candidates(self):
+        """归档过的（#524，proposal_digest.py archive 写顶层 archived）不再当拍板候选，同一期没归档的照旧。"""
+        self.sources()
+        (self.proposals / "digest.json").write_text(json.dumps({"issues": [
+            {"no": 7, "date": "2026-11-07", "items": [self.item(1, "r:A1", "归档了"), self.item(2, "r:A2", "没归档")],
+             "answers": []}], "archived": {"r:A1": "2026-11-08 归档，不再推送"}}))
+        self.assertEqual([c["item"] for c in pf.decisions(W, [], [], self.notes)], ["没归档"])
+        self.assertEqual(self.notes, [])
 
     def test_no_issue_before_day_end(self):
         self.sources()

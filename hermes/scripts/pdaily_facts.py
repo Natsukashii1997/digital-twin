@@ -201,14 +201,16 @@ def decisions(w, recs, acts, notes):
 
 
 def proposals(w, notes):
-    """待决提案：DigitalTwin/proposals/digest.json 里统计日结束前最近一期、到统计日结束还没回复的条目。
+    """待决提案：DigitalTwin/proposals/digest.json 里统计日结束前最近一期、到统计日结束还没回复也没归档的条目。
     proposal_digest.py 不回写条目的 decided：常浩的回复记在这一期的 answers[].applied（{序号: 采纳 / 否决 / 待定}），
-    回过的（包括待定，下周会再列一期）都不算待决。每期会把上期没定的重列，所以只看最近一期，按 key 去重。"""
+    回过的（包括待定）都不算待决。每期只列新提案（#524），日报也只跟最近一期，更早没定的用 proposal_digest.py list --old 看；
+    archived 里的 key 是归档过、不再推送的，跳过。按 key 去重。"""
     f = Path(os.environ.get("DT_PROPOSALS", "~/Library/Application Support/DigitalTwin/proposals")).expanduser() / "digest.json"
     if not f.exists():
         return []
     try:
-        issues = [i for i in json.loads(f.read_text(encoding="utf-8"))["issues"]
+        state = json.loads(f.read_text(encoding="utf-8"))
+        issues = [i for i in state["issues"]
                   if i.get("date") and i["date"] < w[1].date().isoformat()]   # 每周一 10:00 发，统计日结束后才发的期不算
         if not issues:
             return []
@@ -217,7 +219,7 @@ def proposals(w, notes):
         for a in iss.get("answers") or []:
             if a.get("at") and pdaily_data.parse_ts(a["at"]) < w[1]:
                 answered.update(str(n) for n in (a.get("applied") or {}))
-        out, seen = [], set()
+        out, seen = [], set(state.get("archived") or {})
         for it in iss.get("items") or []:
             key = it.get("key") or it.get("id")
             if str(it.get("n")) in answered or key in seen:

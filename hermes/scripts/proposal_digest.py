@@ -1,5 +1,12 @@
 #!/usr/bin/env python3
-"""每周提案收口（#61，《工程流程》第 8 节第 2 条）：把待决提案打包成选择题发到常浩私聊，常浩回复后写回结论。
+"""每周提案收口（#61，《工程流程》第 8 节第 2 条）：把新的待决提案打包成选择题发到常浩私聊，常浩回复后写回结论。
+
+只发新的（#524）：以前哪张卡片都没编过号的才算新，按 key 认（同一条坑以后又再犯，还是那一条提案）。没有新提案的那周不发；
+有新的就只列新的，旧的只写一句「还有 N 条旧的没定」和查看命令。没提到的、回「延期」的都不再重列，随时能引用原来那张卡片定。
+归档（archive）给旧的标上「<日期> 归档，不再推送」：原来的记录不删，list --old 能查，也照样能定，只是不推送、不计入旧的几条。
+「再犯与待提升」超出 7 条没列上的没上过卡片，还是新的：不归档，下期接着列。
+没有新提案也会发的只有一种情况：「再犯与待提升」没取到，不知道有没有新的，照发一张写明原因。
+期号状态读不出来时停下报错，不当成空的：那样会把旧的全当新的重发，还会盖掉归档。
 
 四类来源，各自的结论写回它原来的位置：
   会话复盘   ~/session-retro/*/提案.md 里的「### A1 …」条目；结论写成条目标题下一行「- 结论：采纳（日期，说明）」
@@ -16,15 +23,18 @@
              结论记在影子目录 guards-decisions.md（同上格式），不替常浩落地、不改各项目的坑记录
 卡片末尾另有一栏「已修未合并」（复盘 N3，常浩 2026-11-20 批，unmerged_fixes.py）：名册里写了 github 的仓库，开着超过 3 天的
 修复类 PR，和多个开着的 PR 里重复的同一处改动。只提醒、不编号、不用回复，Hermes 不写推荐；每次汇总都调 gh（只读）。
-没查到的仓库写明原因，不当成 0 条；只有这一栏有内容（查到条目或有没查到的）也照发，全查了且没有时不单独发。
-「延期」记成「待定」，下周一还会再列；没提到的编号保持待决。采纳只记结论，不替常浩落地那条规则。
+没查到的仓库写明原因，不当成 0 条；这一栏只跟着要发的卡片走，自己有内容也不单独发（#524）。
+「延期」记成「待定」，没提到的编号保持待决。采纳只记结论，不替常浩落地那条规则。
 
 用法：
-  proposal_digest.py [send] [--dry-run] [--force] 汇总并发卡片（不带子命令就是 send，定时任务每周一这样跑；没有待决提案或本期已发时不输出）
-  proposal_digest.py draft                        打印本期待决提案和原文摘录（JSON），给 Hermes 写推荐
+  proposal_digest.py [send] [--dry-run] [--force] 汇总并发卡片（不带子命令就是 send；没有新提案或本期已发时不输出，--dry-run 会说「这周不发」；
+                                                  --force 只管本期已发也再发一次，没有新提案照样不发）
+  proposal_digest.py draft                        打印本期新提案和原文摘录（JSON），给 Hermes 写推荐；没有新提案时不输出
   proposal_digest.py send --recommend 推荐.json    卡片每条带上 Hermes 的推荐（{提案 key: {verdict, why}}），常浩可回「按推荐」
-  proposal_digest.py list                         打印最近一期的编号、推荐和回复次数（Hermes 技能核对用）
-  proposal_digest.py apply "采纳 1 3，否 2，延期 其余" [--dry-run]   写回结论（只在常浩本人私聊回复后由 Hermes 调用）
+  proposal_digest.py list [--issue N]             打印最近一期（或第 N 期）的编号、推荐和回复次数（Hermes 技能核对用）
+  proposal_digest.py list --old                   打印旧的没定的和已归档的，每条带「第几期第几条」
+  proposal_digest.py apply "采纳 1 3，否 2，延期 其余" [--issue N] [--dry-run]   写回结论，默认记最近一期（只在常浩本人私聊回复后由 Hermes 调用）
+  proposal_digest.py archive [--dry-run]          把旧的没定的标成归档（当天那期不算旧的）；先备份期号状态，跑第二次不再改
 
 回复的写法（脚本只认这一种，Hermes 技能先把常浩的话整理成这样）：动词后跟编号，动词有 采纳 / 否（否决）/ 延期（待定）；
 编号用空格、逗号或顿号隔开，可写范围「4-6」，「其余」指这一期还没点到的全部编号。
@@ -72,6 +82,7 @@ GUARDS_MAX = 7          # 常浩 2026-11-18 定：再犯与待提升每期最多
 GUARDS_SCHEMA = 1       # agent-kit weekly-review.mjs --json 的 schema
 GUARDS_TIMEOUT = 60
 GUARDS_GROUP = "再犯与待提升"
+OLD_CMD = "/usr/bin/python3 ~/.hermes/scripts/proposal_digest.py list --old"
 BJ = dt.timezone(dt.timedelta(hours=8))
 OVERDUE_DAYS = 7
 TITLE_MAX = 48
@@ -150,7 +161,7 @@ def collect_retro():
             elif line.startswith("#"):
                 cur = None
             elif cur and line.startswith("- 结论："):
-                cur["decided"] = line[len("- 结论："):].startswith((ADOPT, REJECT))   # 延期的下周再列
+                cur["decided"] = line[len("- 结论："):].startswith((ADOPT, REJECT))   # 延期的仍算没定
             elif cur:
                 cur["body"].append(line)
     return [i for i in items if not i["decided"]]
@@ -301,10 +312,10 @@ def weekly_review():
 
 
 def collect_guards(now):
-    """再犯与待提升：返回 (列进卡片的, 超出 7 条没列的, 取不到的原因)。"""
+    """再犯与待提升：返回 (全部还没定的, 取不到的原因)。每期最多 7 条在 pick 里分完新旧再截。"""
     data, err = weekly_review()
     if err:
-        return [], [], err
+        return [], err
     decided = read_decisions(GUARDS_LEDGER)
     day = now.date().isoformat()
     items = []
@@ -338,20 +349,45 @@ def collect_guards(now):
                               f"升级行：{p.get('upgrade') or '（没带原文）'}",
                               "还没提升为全局 G-xx。采纳 = 同意提议提升，落地另开单。"]})
     except (KeyError, TypeError, ValueError) as e:
-        return [], [], f"每周汇总的条目格式不对（{type(e).__name__}：{e}）"
-    return items[:GUARDS_MAX], items[GUARDS_MAX:], None
+        return [], f"每周汇总的条目格式不对（{type(e).__name__}：{e}）"
+    return items, None
 
 
 def collect(now):
-    """返回 (待决提案, 再犯与待提升超出没列的, 卡片上的提示)。"""
-    guards, more, err = collect_guards(now)
+    """返回 (全部还没定的提案, 「再犯与待提升」取不到的原因)。不分新旧，也不截断。"""
+    guards, err = collect_guards(now)
+    return collect_retro() + collect_niuma() + collect_lessons(now) + guards, err
+
+
+def places(state, skip_day=None):
+    """{key: (期号, 当时的记录)}：每条提案最近一次编号列在哪一期。超出没列的（more）没上过卡片，不算。skip_day 那天的期不看。"""
+    return {i["key"]: (issue["no"], i) for issue in state["issues"] if issue["date"] != skip_day for i in issue["items"]}
+
+
+def split(items, state, day):
+    """把还没定的分成 (新的, 旧的)。以前的卡片上编过号的是旧的，超出没列的不算列过；归档的两边都不进。
+    day 当天那期不算「以前」：同一天先 draft 再 send、或 --force 重发，结果一样。"""
+    archived, listed = state.get("archived") or {}, places(state, day)
+    live = [i for i in items if i["key"] not in archived]
+    return [i for i in live if i["key"] not in listed], [i for i in live if i["key"] in listed]
+
+
+def pick(now, state):
+    """这一期：返回 (要列的新提案, 再犯与待提升超出没列的, 卡片上的提示, 要不要发)。"""
+    items, err = collect(now)
+    new, old = split(items, state, now.date().isoformat())
+    guards = [i for i in new if i["source"] == "guards"]     # 先分新旧再截 7 条：反过来旧的会占满名额，新的永远列不出来
+    more = guards[GUARDS_MAX:]
+    new = [i for i in new if i["source"] != "guards"] + guards[:GUARDS_MAX]
     notes = []
     if err:
-        notes.append(f"⚠️ {GUARDS_GROUP}本期没取到：{err}。其他来源照常。")
+        notes.append(f"⚠️ {GUARDS_GROUP}本期没取到：{err}。其他来源照常；这一类有没有新的、旧的还有几条，这期都不知道。")
     elif more:
         notes.append(f"{GUARDS_GROUP}另有 {len(more)} 条没列（每期最多 {GUARDS_MAX} 条），清单在 DigitalTwin/proposals/digest.json "
-                     "本期的 more，问 Hermes「其余待提升」可列出；前面的定了，下期往上补。")
-    return collect_retro() + collect_niuma() + collect_lessons(now) + guards, more, notes
+                     "本期的 more，问 Hermes「其余待提升」可列出；下期接着列。")
+    if old:
+        notes.append(f"还有 {len(old)} 条旧的没定，以前的卡片列过，这里不重复。要看就问 Hermes「旧提案」，或在电脑上运行 `{OLD_CMD}`。")
+    return new, more, notes, bool(new or err)
 
 
 def collect_unmerged(now):
@@ -381,7 +417,7 @@ def overdue(item, now):
 
 
 def build_card(issue_no, items, now, notes=(), unmerged=()):
-    lines = ["本期没有待决提案。", *(["", *notes] if notes else [])] if not items else card_lines(items, now, notes)   # 只有提示也照发
+    lines = card_lines(items, now, notes) if items else ["这期没查到新提案。", "", *notes]   # 没有新的也发，只会是有来源没取到
     if unmerged:
         lines += ["", *unmerged]                         # 已修未合并放最后：只提醒，不和要回复的编号混在一起
     return {"schema": "2.0",
@@ -392,7 +428,7 @@ def build_card(issue_no, items, now, notes=(), unmerged=()):
 
 def card_lines(items, now, notes):
     n_over = sum(1 for i in items if overdue(i, now))
-    lines = [f"共 {len(items)} 条{f'，其中 {n_over} 条已超过 7 天（⏰）' if n_over else ''}。《工程流程》第 8 节第 2 条：提案 7 天内要有结论。"]
+    lines = [f"新提案 {len(items)} 条{f'，其中 {n_over} 条已超过 7 天（⏰）' if n_over else ''}。《工程流程》第 8 节第 2 条：提案 7 天内要有结论。"]
     group = None
     for i in items:
         if i["group"] != group:
@@ -407,17 +443,28 @@ def card_lines(items, now, notes):
         lines += ["", "**直接回「按推荐」**就全部照推荐记；要改个别的：「按推荐，2 改否」；也可以逐条：「采纳 1 3，否 2，延期 其余」。"]
     else:
         lines += ["", "回复写法：**采纳 1 3，否 2，延期 4**（可写范围 4-6、「其余」）。"]
-    lines.append("请长按这张卡片选「回复」，Hermes 才知道你在回哪一期。没提到的编号下周一再列；采纳只记结论，落地另开单。")
+    lines.append("请长按这张卡片选「回复」，Hermes 才知道你在回哪一期。没提到的编号以后不再重复列，想定时引用这张卡片回复就行；采纳只记结论，落地另开单。")
     return lines
 
 
 # ---------- 状态 ----------
 
 def read_state():
+    """没有这个文件 = 还没发过。有但读不出来就抛 OSError 停下，不当成空的（见文件头）。"""
     try:
-        return json.loads(STATE.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        state = json.loads(STATE.read_text(encoding="utf-8"))
+    except FileNotFoundError:
         return {"issues": []}
+    except ValueError as e:                                  # JSON 坏了，或不是 UTF-8
+        raise OSError(f"期号状态 {STATE} 读不出来（{e}），没发也没写，先把它恢复好") from e
+    if not isinstance(state, dict) or not isinstance(state.get("issues"), list):
+        raise OSError(f"期号状态 {STATE} 里没有 issues 列表，没发也没写，先把它恢复好")
+    return state
+
+
+def find_issue(state, no=None):
+    """第 no 期；不写 no 就是最近一期。没有返回 None。"""
+    return next((i for i in reversed(state["issues"]) if no in (None, i["no"])), None)
 
 
 def write_state(state):
@@ -568,14 +615,14 @@ def write_item(item, verdict, day, note):
 # ---------- 命令 ----------
 
 def cmd_draft():
-    """给 Hermes 写推荐用：打印本期待决提案（含原文摘录）、卡片提示和已修未合并的条数（JSON）；三样都没有要看的时不输出。
+    """给 Hermes 写推荐用：打印本期新提案（含原文摘录）、卡片提示和已修未合并的条数（JSON）；这周不用发时不输出，也不去查 GitHub。
     已修未合并只给条数：PR 标题、路径、改动内容外人可写，不放进 Hermes 的提示，原文只在卡片上。"""
     now = today()
-    items, more, notes = collect(now)
+    items, more, notes, due = pick(now, read_state())
+    if not due:
+        return 0
     _, has_unmerged, counts = collect_unmerged(now)
     items = number(items)
-    if not items and not notes and not has_unmerged:
-        return 0
     print(json.dumps({"date": now.date().isoformat(), "items": [
         {"n": i["n"], "key": i["key"], "group": i["group"], "id": i["id"], "title": i["title"],
          "overdue": overdue(i, now), "body": "\n".join(i.get("body") or [])[:1500]} for i in items],
@@ -588,16 +635,17 @@ def cmd_send(dry_run=False, force=False, recommend=None):
     now = today()
     state = read_state()
     day = now.date().isoformat()
-    issues = state.setdefault("issues", [])
+    issues = state["issues"]
     if issues and issues[-1]["date"] == day and issues[-1].get("message_id") and not (force or dry_run):
         return 0
-    items, more, notes = collect(now)
-    unmerged, has_unmerged, _ = collect_unmerged(now)
-    items = number(items)
-    if not items and not notes and not has_unmerged:
+    items, more, notes, due = pick(now, state)
+    if not due:
         if dry_run:
-            print("没有待决提案，这周不发。")
+            n = len(state.get("archived") or {})
+            print("\n".join(["没有新提案，这周不发。", *notes, *([f"已归档 {n} 条，不再推送。看清单：{OLD_CMD}"] if n else [])]))
         return 0
+    unmerged, _, _ = collect_unmerged(now)
+    items = number(items)
     if recommend:
         try:
             items = load_recommend(recommend, items)
@@ -635,24 +683,24 @@ def cmd_send(dry_run=False, force=False, recommend=None):
     return 0
 
 
-def latest_issue():
-    issues = read_state().get("issues") or []
-    return issues[-1] if issues else None
+def rec_text(i):
+    return f"  → 推荐{verb_label(i['rec'])}：{i.get('why', '')}" if i.get("rec") else ""
 
 
-def cmd_list():
-    issue = latest_issue()
+def cmd_list(no=None):
+    state = read_state()
+    issue = find_issue(state, no)
     if not issue:
-        print("还没发过待决提案。")
+        print(f"没有第 {no} 期。" if state["issues"] else "还没发过待决提案。")
         return 1
-    print(f"第 {issue['no']} 期（{issue['date']}），共 {len(issue['items'])} 条：")
+    archived = sum(1 for i in issue["items"] if i["key"] in (state.get("archived") or {}))
+    print(f"第 {issue['no']} 期（{issue['date']}），共 {len(issue['items'])} 条{f'，其中 {archived} 条已归档' if archived else ''}：")
     for i in issue["items"]:
-        print(f"{i['n']}. [{i['source']}] {i['id']} {i['title']}"
-              + (f"  → 推荐{verb_label(i['rec'])}：{i.get('why', '')}" if i.get("rec") else ""))
+        print(f"{i['n']}. [{i['source']}] {i['id']} {i['title']}{rec_text(i)}")
     for note in issue.get("notes") or []:
         print(note)
     if issue.get("more"):
-        print(f"{GUARDS_GROUP}超出没列的 {len(issue['more'])} 条（不带编号，下期定了前面的再往上补）：")
+        print(f"{GUARDS_GROUP}超出没列的 {len(issue['more'])} 条（不带编号，下期接着列）：")
         for i in issue["more"]:
             print(f"- {i['id']} {i['title']}")
     for line in issue.get("unmerged") or []:
@@ -662,13 +710,62 @@ def cmd_list():
     return 0
 
 
-def cmd_apply(reply, dry_run=False):
-    state = read_state()
-    issues = state.get("issues") or []
-    if not issues:
-        print("没记下：还没发过待决提案，不知道编号对应哪条。")
+def cmd_list_old():
+    """旧提案：列过还没定的，和已归档的。每条写明第几期第几条，要定就 apply --issue。"""
+    now, state = today(), read_state()
+    items, err = collect(now)
+    old = {i["key"] for i in split(items, state, now.date().isoformat())[1]}
+    pending, archived, where = {i["key"] for i in items}, state.get("archived") or {}, places(state)
+    order = sorted(where, key=lambda k: (where[k][0], where[k][1]["n"]))
+
+    def line(key):
+        no, i = where[key]
+        return f"- 第 {no} 期第 {i['n']} 条：{i['id']} {i['title']}{rec_text(i)}"
+
+    if err:
+        print(f"⚠️ {GUARDS_GROUP}没取到：{err}。这一类旧的还有几条不知道，没算在下面。")
+    print(f"旧的没定 {len(old)} 条。")
+    for k in order:
+        if k in old:
+            print(line(k))
+    for mark in sorted(set(archived.values())):
+        keys = [k for k in order if archived.get(k) == mark]
+        print(f"{mark}：{len(keys)} 条。")
+        for k in keys:
+            print(line(k) + ("" if err or k in pending else "（已经定了，或来源里没有了）"))
+    print("要定哪条，写明期号和编号：apply --issue 期号 \"采纳 编号\"。")
+    return 0
+
+
+def cmd_archive(dry_run=False):
+    """把旧的没定的标成归档，「旧的」和卡片上用同一个算法（split）：没上过卡片的不能悄悄归掉。各期记录原样不动。"""
+    now, state = today(), read_state()
+    items, err = collect(now)
+    if err:
+        print(f"没归档：{GUARDS_GROUP}没取到（{err}），分不清哪些还没定。一条都没标。")
         return 1
-    issue = issues[-1]
+    archived = state.get("archived") or {}
+    todo = [i["key"] for i in split(items, state, now.date().isoformat())[1]]
+    if not todo:
+        print(f"没有要归档的。已归档 {len(archived)} 条。")
+        return 0
+    mark = f"{now.date().isoformat()} 归档，不再推送"
+    if dry_run:
+        print(f"将归档 {len(todo)} 条（{mark}）：" + "、".join(todo))
+        return 0
+    backup = STATE.with_name(f"digest.before-archive-{now:%Y%m%d-%H%M%S}.json")
+    shutil.copy2(STATE, backup)
+    write_state({**state, "archived": {**archived, **{k: mark for k in todo}}})
+    print(f"已归档 {len(todo)} 条（{mark}）。原来的期号状态备份在 {backup}。看清单：{OLD_CMD}")
+    return 0
+
+
+def cmd_apply(reply, dry_run=False, no=None):
+    state = read_state()
+    issue = find_issue(state, no)
+    if not issue:
+        print("没记下：" + (f"没有第 {no} 期。一条都没写。" if state["issues"] else "还没发过待决提案，不知道编号对应哪条。"))
+        return 1
     items = {i["n"]: i for i in issue["items"]}
     try:
         picks = parse_reply(reply, len(items), {n: i["rec"] for n, i in items.items() if i.get("rec")})
@@ -695,7 +792,7 @@ def cmd_apply(reply, dry_run=False):
     print(f"{head}第 {issue['no']} 期：" + "；".join(f"{verb_label(v)} " + "、".join(xs) for v, xs in by.items()) + "。")
     left = [n for n in items if n not in picks]
     if left:
-        print(f"没提到的 {len(left)} 条下周一再列：" + "、".join(map(str, left)) + "。")
+        print(f"没提到的 {len(left)} 条没动，以后的卡片不再重复列：" + "、".join(map(str, left)) + "。想定时引用这张卡片回复。")
     for n, item, why in failed:
         print(f"第 {n} 条（{item['id']}）没写进：{why}")
     if not dry_run:
@@ -715,9 +812,15 @@ def main(argv=None):
     s.add_argument("--force", action="store_true")
     s.add_argument("--recommend", help="Hermes 写的推荐文件（JSON）")
     sub.add_parser("draft")
-    sub.add_parser("list")
+    p = sub.add_parser("list")
+    g = p.add_mutually_exclusive_group()
+    g.add_argument("--issue", type=int, help="看第几期，默认最近一期")
+    g.add_argument("--old", action="store_true", help="看旧的没定的和已归档的")
     p = sub.add_parser("apply")
     p.add_argument("reply")
+    p.add_argument("--issue", type=int, help="记到第几期，默认最近一期")
+    p.add_argument("--dry-run", action="store_true")
+    p = sub.add_parser("archive")
     p.add_argument("--dry-run", action="store_true")
     a = a.parse_args(argv)
     try:
@@ -726,8 +829,10 @@ def main(argv=None):
         if a.cmd == "draft":
             return cmd_draft()
         if a.cmd == "list":
-            return cmd_list()
-        return cmd_apply(a.reply, a.dry_run)
+            return cmd_list_old() if a.old else cmd_list(a.issue)
+        if a.cmd == "archive":
+            return cmd_archive(a.dry_run)
+        return cmd_apply(a.reply, a.dry_run, a.issue)
     except OSError as e:
         print(f"提案收口没跑成：{e}")
         return 1
