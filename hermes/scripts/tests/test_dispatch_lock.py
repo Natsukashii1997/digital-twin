@@ -16,6 +16,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 HARNESS = HERE / "dispatch_harness.py"
@@ -223,6 +224,7 @@ class Base(unittest.TestCase):
         单靠它会误报还在跑（#529）。要在测试自己补杀之前查，不然补杀会把漏杀盖住。"""
         deadline = time.monotonic() + wait
         while True:
+            late = time.monotonic() > deadline           # 先看钟再查：ps 慢过了时限、进程又在这期间没了，会再查一圈，不误报
             try:
                 os.kill(pid, 0)
             except ProcessLookupError:
@@ -230,7 +232,7 @@ class Base(unittest.TestCase):
             stat = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True, timeout=30).stdout.strip()
             if stat.startswith("Z"):
                 return
-            if time.monotonic() > deadline:
+            if late:
                 self.fail(f"进程 {pid} 还在跑（ps 状态 {stat or '读不到'}）")
             time.sleep(0.05)
 
@@ -570,6 +572,26 @@ class IdentityTests(Base):
         self.runs_without_identity = then_write(self.runs_without_identity)
         self.recorded_workers = then_write(self.recorded_workers)
         self.sweep()
+        self.assert_gone(worker.pid, wait=1)
+
+    def test_sweep_waits_until_the_worker_is_really_gone(self):
+        """#529：信号发出去不等于进程没了。第一次没杀掉，收尾要接着杀、等它真没了才返回，不能发完信号就报收干净。"""
+        info = self.ledger / "D-still-there" / "out" / "worker.json"
+        info.parent.mkdir(parents=True)
+        worker = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True)
+        reaper = threading.Thread(target=worker.wait)    # 死了就回收，道理同上一条
+        reaper.start()
+        self.addCleanup(reaper.join)
+        self.addCleanup(worker.kill)
+        info.write_text(json.dumps({"pid": worker.pid, "pgid": worker.pid, "sid": worker.pid, "started": self.lstart(worker.pid)}))
+        killpg, sent = os.killpg, []
+
+        def first_one_lost(pgid, sig):
+            sent.append(pgid)
+            if len(sent) > 1:
+                killpg(pgid, sig)
+        with mock.patch.object(os, "killpg", first_one_lost):
+            self.sweep()
         self.assert_gone(worker.pid, wait=1)
 
     def test_identity_being_written_is_not_scanned(self):
