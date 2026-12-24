@@ -12,6 +12,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -98,7 +99,14 @@ class Base(unittest.TestCase):
         有一份记录坏了，其余核实过的车间照样先杀，坏的那份留到最后报失败。"""
         deadline = time.monotonic() + wait
         while True:
-            workers, problems = self.recorded_workers()
+            # 先问谁在跑却没登记，再列登记了的（#529）：反过来的话，车间正好在两次读取之间写出身份，
+            # 前一次没看到它、后一次又当它登记过了，车间还活着就报收干净
+            try:
+                unknown, problems = self.runs_without_identity(), []
+            except RuntimeError as e:
+                unknown, problems = [], [str(e)]
+            workers, unread = self.recorded_workers()
+            problems += unread
             left = []
             for w in workers:
                 try:
@@ -106,10 +114,6 @@ class Base(unittest.TestCase):
                         left.append(w)
                 except RuntimeError as e:
                     problems.append(str(e))
-            try:
-                unknown = self.runs_without_identity()
-            except RuntimeError as e:
-                unknown, problems = [], problems + [str(e)]
             for w in left:
                 try:
                     os.killpg(w["pgid"], signal.SIGKILL)
@@ -126,9 +130,14 @@ class Base(unittest.TestCase):
             time.sleep(0.05)
 
     def recorded_workers(self):
-        """测试目录下每份 worker.json → (读得懂的记录, 问题)。读不了、不是对象、pid / pgid / sid 不是正整数的记成问题，不跳过、也不挡别的记录。"""
+        """测试目录下每份 worker.json → (读得懂的记录, 问题)。读不了、不是对象、pid / pgid / sid 不是正整数的记成问题，不跳过、也不挡别的记录。
+        车间写身份用的临时目录（.ident-*）不进去：它随建随删，扫到一半没了会抛错；里面那份也还不算登记（#529）。"""
         found, problems = [], []
-        for f in self.root.glob("**/worker.json"):
+        for d, dirs, files in os.walk(self.root, onerror=lambda e: problems.append(f"扫不了身份记录：{e}")):
+            dirs[:] = [n for n in dirs if not n.startswith(".ident-")]
+            if "worker.json" not in files:
+                continue
+            f = Path(d) / "worker.json"
             try:
                 w = json.loads(f.read_text())
             except (OSError, ValueError) as e:
@@ -208,6 +217,22 @@ class Base(unittest.TestCase):
         except PermissionError:
             pass
         raise RuntimeError(f"ps 读不到进程 {pid} 的启动时间（退出码 {r.returncode}）")
+
+    def assert_gone(self, pid, wait=10):
+        """进程在 wait 秒内停了，否则测试失败。已经死了、只差父进程回收的（ps 状态 Z）算停了：kill(pid, 0) 对它照样成功，
+        单靠它会误报还在跑（#529）。要在测试自己补杀之前查，不然补杀会把漏杀盖住。"""
+        deadline = time.monotonic() + wait
+        while True:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return
+            stat = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True, timeout=30).stdout.strip()
+            if stat.startswith("Z"):
+                return
+            if time.monotonic() > deadline:
+                self.fail(f"进程 {pid} 还在跑（ps 状态 {stat or '读不到'}）")
+            time.sleep(0.05)
 
     @staticmethod
     def kill_one(pid, own):
@@ -354,15 +379,7 @@ class IdentityTests(Base):
         finally:
             self.reap(p, grace=0)
         self.assertIsNotNone(p.returncode)
-        deadline = time.monotonic() + 10
-        while time.monotonic() < deadline:
-            try:
-                os.kill(w["pid"], 0)
-            except ProcessLookupError:
-                break
-            time.sleep(0.05)
-        else:
-            self.fail(f"车间 {w['pid']} 还在跑")
+        self.assert_gone(w["pid"])
 
     def test_worker_left_behind_after_harness_dies_is_swept(self):
         """#405 第 8 轮 P3-01：测试桩自己先死了（这时 reap 看它已回收、直接返回），挂到 launchd 下的车间也要被清理兜底找到、停掉。"""
@@ -383,8 +400,7 @@ class IdentityTests(Base):
         finally:
             self.reap(p, grace=0)
         self.sweep()
-        with self.assertRaises(ProcessLookupError):
-            os.kill(w["pid"], 0)
+        self.assert_gone(w["pid"])
 
     def test_reap_stops_a_parent_that_keeps_forking(self):
         """#405 第 8 轮 P3-01：父进程在找后代的同时还在不停起新进程（每个都自成会话），收完后一个都不剩。"""
@@ -470,6 +486,7 @@ class IdentityTests(Base):
                 try:
                     if caught:
                         self.sweep(wait=wait)            # 等到身份出现、核对后整组杀掉
+                        self.assert_gone(json.loads(info.read_text())["pid"])
                     else:
                         with self.assertRaises(self.failureException) as ctx:
                             self.sweep(wait=wait)
@@ -484,10 +501,6 @@ class IdentityTests(Base):
                     o = json.loads(order.read_text())
                     o["status"] = "failed"               # 这张单不再算「在跑」，后面的收尾不再等它
                     order.write_text(json.dumps(o))
-                if caught:
-                    w = json.loads(info.read_text())
-                    with self.assertRaises(ProcessLookupError):
-                        os.kill(w["pid"], 0)
 
     def test_rerun_old_identity_does_not_hide_new_worker(self):
         """#405 第 12 轮 P3-01：同一张单跑第二次（结果目录复用、上一轮的 worker.json 还在），新车间写出身份之前测试桩就死了：
@@ -514,6 +527,9 @@ class IdentityTests(Base):
                 try:
                     if caught:
                         self.sweep(wait=wait)
+                        w = json.loads(info.read_text())
+                        self.assertNotEqual(w["pid"], first["pid"])
+                        self.assert_gone(w["pid"])
                     else:
                         with self.assertRaises(self.failureException) as ctx:
                             self.sweep(wait=wait)
@@ -527,11 +543,55 @@ class IdentityTests(Base):
                     o = self.order(a)
                     o["status"] = "failed"
                     (self.ledger / a / "order.json").write_text(json.dumps(o))
-                if caught:
-                    w = json.loads(info.read_text())
-                    self.assertNotEqual(w["pid"], first["pid"])
-                    with self.assertRaises(ProcessLookupError):
-                        os.kill(w["pid"], 0)
+
+    def test_identity_written_between_the_two_reads_is_not_missed(self):
+        """#529：收尾一圈读两次（谁在跑却没登记、登记了哪些车间），车间正好在两次之间写出身份，也要收掉，不能报收干净。"""
+        no = "D-between"
+        info, tokens = self.ledger / no / "out" / "worker.json", self.root / "run-tokens"
+        info.parent.mkdir(parents=True)
+        tokens.mkdir()
+        (tokens / no).write_text("这一轮")
+        (self.ledger / no / "order.json").write_text(json.dumps({"no": no, "status": "running", "dispatch_pid": 4242}))
+        worker = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True)
+        reaper = threading.Thread(target=worker.wait)    # 死了就回收：Linux 上没回收的仍然认得出是那个车间，收尾会一直等它
+        reaper.start()
+        self.addCleanup(reaper.join)
+        self.addCleanup(worker.kill)
+        ident = {"pid": worker.pid, "pgid": worker.pid, "sid": worker.pid, "started": self.lstart(worker.pid),
+                 "dispatch_pid": 4242, "run_token": "这一轮"}
+
+        def then_write(read):
+            def wrapped():
+                got = read()
+                if not info.exists():                    # 不管先读哪个：第一次读完、第二次读之前写出身份
+                    info.write_text(json.dumps(ident))
+                return got
+            return wrapped
+        self.runs_without_identity = then_write(self.runs_without_identity)
+        self.recorded_workers = then_write(self.recorded_workers)
+        self.sweep()
+        self.assert_gone(worker.pid, wait=1)
+
+    def test_identity_being_written_is_not_scanned(self):
+        """#529：车间先在结果目录里的临时目录写身份，写好才换成正式的。临时目录里那份不算登记，也不能因为它扫不了、读不懂就报错。"""
+        scratch = self.ledger / "D-writing" / "out" / ".ident-x"
+        scratch.mkdir(parents=True)
+        (scratch / "worker.json").write_text("{写到一半")
+        self.assertEqual(self.recorded_workers(), ([], []))
+
+    def test_assert_gone_tells_running_from_dead(self):
+        """#529：还活着的，到时限必须失败；杀掉了、还没回收的算停了（这时 kill(pid, 0) 仍然成功）。"""
+        p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        try:
+            with self.assertRaisesRegex(self.failureException, "还在跑"):
+                self.assert_gone(p.pid, wait=0.3)
+            p.kill()
+            self.assert_gone(p.pid)
+            os.kill(p.pid, 0)                            # 进程号还占着：上一句认出的是已死未回收，不是已经没了
+        finally:
+            p.kill()
+            p.wait()
+        self.assert_gone(p.pid, wait=0)
 
     def test_same_dispatch_pid_other_run_is_not_this_run(self):
         """#405 第 13 轮 P3-01：两轮的 dispatch 进程号碰巧一样（进程号被重用），上一轮的身份记录也不能冒充这一轮：认令牌。"""
@@ -571,8 +631,7 @@ class IdentityTests(Base):
             with self.assertRaises(self.failureException) as ctx:
                 self.sweep(wait=1)
             self.assertIn("读不了身份记录", str(ctx.exception))
-            with self.assertRaises(ProcessLookupError):
-                os.kill(w["pid"], 0)                     # 好的那个车间已经杀掉了
+            self.assert_gone(w["pid"])                   # 好的那个车间已经杀掉了
         finally:
             (bad / "worker.json").unlink()
             self.reap(p, grace=0)
