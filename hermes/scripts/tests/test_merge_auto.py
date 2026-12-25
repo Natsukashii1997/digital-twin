@@ -22,6 +22,59 @@ MP_CLI = HERE.parent / "merge_policy.py"
 
 EOF_NET = 'Post "https://api.github.com/graphql": EOF'
 
+# 假钟（#531）：交出时顺带核对别的 PR 有几秒的预算，验它的用例不看真实时间。机器忙的时候光起一个进程就要一两秒，
+# 拿真实的一两秒去验，过不过全看机器忙不忙。这段程序换掉 merge_act 看的钟，再照常跑它的命令，钟只在三种情况下往前走：
+#   FAKE_DIR/takes.json 写明要花几秒的命令（view_7 是读 PR 7，pgrep_7 是查 PR 7 的请求进程）：不真等，时限不够就当场超时；
+#   FAKE_DIR/view_hang_<号> 让假 gh 真的挂住的：真的等到时限、真的被杀掉，再把这几秒记到钟上；
+#   merge_act 自己 sleep 的：不真睡，直接记到钟上。
+# 没写明的，读 PR、查进程起得再慢也不算时间、不会超时；别的命令照常跑，时限照旧。
+# 钟从 1000 秒起走，不从 0 起：从 0 起的话，把截止时刻错当成还剩几秒也看不出来。
+# 结束时写 FAKE_DIR/clock.json：钟一共走了几秒，先后起过哪些读 PR、查进程的命令、各给了几秒时限。
+CLOCKED = r'''
+import json, os, subprocess, sys, time
+from pathlib import Path
+fake = Path(os.environ["FAKE_DIR"])
+sys.argv = sys.argv[1:]
+sys.path.insert(0, str(Path(sys.argv[0]).parent))
+import merge_act
+START = 1000.0
+class Clock:
+    now = START
+    def monotonic(self):
+        return self.now
+    def sleep(self, secs):
+        self.now += secs
+    def __getattr__(self, name):
+        return getattr(time, name)
+clock, asked, real_run = Clock(), [], subprocess.run
+takes = json.loads((fake / "takes.json").read_text()) if (fake / "takes.json").exists() else {}
+def run(cmd, *args, timeout=None, **kw):
+    hangs = False
+    if cmd[1:3] == ["pr", "view"]:
+        what, hangs = "view_" + cmd[3], (fake / ("view_hang_" + cmd[3])).exists()
+    elif cmd[1:2] == ["-f"] and cmd[2].startswith("pulls/"):
+        what = "pgrep_" + cmd[2].split("/")[1]
+    else:
+        return real_run(cmd, *args, timeout=timeout, **kw)
+    asked.append([what, timeout])
+    secs = takes.get(what, 0)
+    try:
+        if hangs:
+            return real_run(cmd, *args, timeout=timeout, **kw)
+        if timeout is not None and secs >= timeout:
+            raise subprocess.TimeoutExpired(cmd, timeout)
+    except subprocess.TimeoutExpired:
+        clock.now += max(timeout, 0)
+        raise
+    clock.now += secs
+    return real_run(cmd, *args, **kw)
+merge_act.time, subprocess.run = clock, run
+try:
+    sys.exit(merge_act.main())
+finally:
+    (fake / "clock.json").write_text(json.dumps([clock.now - START, asked]))
+'''
+
 
 class Auto(Fixture, unittest.TestCase):
     def setUp(self):
@@ -57,6 +110,22 @@ class Auto(Fixture, unittest.TestCase):
 
     def auto(self, ref="app#5", *args, env=None):
         return self.cli(ACT, "auto", ref, *args, env=env)
+
+    def takes(self, **secs):
+        """假钟上这些命令各要花几秒（见 CLOCKED），比如 view_7=1.6、pgrep_7=5。"""
+        f = self.fake / "takes.json"
+        f.write_text(json.dumps({**(json.loads(f.read_text()) if f.exists() else {}), **secs}))
+
+    def timed_auto(self, ref="app#5", budget=2):
+        """用假钟交出一次，顺带核对别的 PR 的预算是 budget 秒。返回值多两样：spent 是钟上一共走了几秒，
+        asked 是先后起过的读 PR、查进程的命令和各自的时限。"""
+        driver, out = self.tmp / "clocked.py", self.fake / "clock.json"
+        driver.write_text(CLOCKED, encoding="utf-8")
+        out.unlink(missing_ok=True)
+        r = self.cli(driver, str(ACT), "auto", ref, env={"DT_SETTLE_OTHERS_BUDGET": str(budget)})
+        self.assertTrue(out.exists(), r.stdout + r.stderr)
+        r.spent, r.asked = json.loads(out.read_text())
+        return r
 
     def book(self):
         f = self.dir / "auto-merges.jsonl"
@@ -859,14 +928,13 @@ class Auto(Fixture, unittest.TestCase):
         self.sign()
         self.unsettled_pr(7, "m-7", "2026-11-06T09:00:00+08:00")                  # 一直开着、版本没变：结不了，读起来还慢
         self.unsettled_pr(8, "m-8", "2026-11-06T10:00:00+08:00", state="MERGED", mergeCommit={"oid": "c" * 40})
-        (self.fake / "view_hang_7").write_text("20")
-        t = time.monotonic()
-        r = self.auto(env={"DT_SETTLE_OTHERS_BUDGET": "2"})
-        self.assertLess(time.monotonic() - t, 15, "读 PR 7 只等到截止时间，不等满 20 秒")
+        (self.fake / "view_hang_7").write_text("300")                               # 真的挂住，等不到它自己回来
+        r = self.timed_auto()
+        self.assertEqual(r.spent, 2, "读 PR 7 只等到截止时间就断掉")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)                     # 交出的 app#5 照常合并
         self.assertEqual(self.statuses(), {"m-7": "pending", "m-8": "pending", **{
             m["id"]: m["status"] for m in self.mp(MP.merges) if m["pr"] == "5"}})  # 时间耗在 PR 7 上，PR 8 这次没轮到
-        r = self.auto("app#5", env={"DT_SETTLE_OTHERS_BUDGET": "2"})              # 下一次交出：从 PR 7 后面接着来
+        r = self.timed_auto()                                                      # 下一次交出：从 PR 7 后面接着来
         self.assertIn("顺带只读核对：app#8", r.stdout)
         self.assertEqual((self.statuses()["m-7"], self.statuses()["m-8"]), ("pending", "merged_unknown"))
         self.assertTrue(r.stdout.rstrip().splitlines()[-1].startswith("app#5"), r.stdout)   # 最后一行是交出的这个 PR
@@ -878,12 +946,10 @@ class Auto(Fixture, unittest.TestCase):
         self.sign()
         self.unsettled_pr(7, "m-20261106090000-a7", "2026-11-06T09:00:00+08:00")
         self.unsettled_pr(8, "m-20261106100000-a8", "2026-11-06T10:00:00+08:00", state="MERGED", mergeCommit={"oid": "c" * 40})
-        (self.fake / "view_hang_7").write_text("1.6")
-        (self.fake / "view_hang_8").write_text("1.2")
-        budget = {"DT_SETTLE_OTHERS_BUDGET": "2"}
-        self.auto(env=budget)                                                      # #7 打头用掉 1.6 秒，#8 只剩 0.4 秒读不完
+        self.takes(view_7=1.6, view_8=1.2)
+        self.timed_auto()                                                          # #7 打头用掉 1.6 秒，#8 只剩 0.4 秒读不完
         self.assertEqual(self.statuses()["m-20261106100000-a8"], "pending")
-        r = self.auto("app#5", env=budget)                                         # 换 #8 打头，拿满 2 秒
+        r = self.timed_auto()                                                      # 换 #8 打头，拿满 2 秒
         self.assertIn("顺带只读核对：app#8", r.stdout)
         self.assertEqual(self.statuses()["m-20261106100000-a8"], "merged_unknown")
 
@@ -892,12 +958,10 @@ class Auto(Fixture, unittest.TestCase):
         self.unsettled_pr(7, "m-20261106090000-a7", "2026-11-06T09:00:00+08:00")
         self.unsettled_pr(9, "m-20261106093000-a9", "2026-11-06T09:30:00+08:00")
         self.unsettled_pr(8, "m-20261106100000-a8", "2026-11-06T10:00:00+08:00", state="MERGED", mergeCommit={"oid": "c" * 40})
-        (self.fake / "view_hang_7").write_text("2.5")
-        (self.fake / "view_hang_9").write_text("2.5")
-        budget = {"DT_SETTLE_OTHERS_BUDGET": "1.5"}
-        self.auto("app#7", env=budget)                                             # 跳过 #7，#9 打头，读不完
+        self.takes(view_7=2.5, view_9=2.5)
+        self.timed_auto("app#7", budget=1.5)                                       # 跳过 #7，#9 打头，读不完
         self.assertEqual(self.statuses()["m-20261106100000-a8"], "pending")
-        r = self.auto("app#9", env=budget)                                         # 从 #9 后面开始：#8 打头，结清
+        r = self.timed_auto("app#9", budget=1.5)                                   # 从 #9 后面开始：#8 打头，结清
         self.assertIn("顺带只读核对：app#8", r.stdout)
         self.assertEqual(self.statuses()["m-20261106100000-a8"], "merged_unknown")
 
@@ -906,26 +970,24 @@ class Auto(Fixture, unittest.TestCase):
         self.sign()
         self.unsettled_pr(7, "m-20261106090000-a7", "2026-11-06T09:00:00+08:00")
         self.unsettled_pr(8, "m-20261106100000-a8", "2026-11-06T10:00:00+08:00", state="MERGED", mergeCommit={"oid": "c" * 40})
-        pgrep = self.fake / "slow-pgrep"
-        pgrep.write_text("#!/bin/sh\ncase \"$2\" in *pulls/7/*) sleep 5;; esac\nexit 1\n")
-        pgrep.chmod(0o755)
-        env = {"DT_SETTLE_OTHERS_BUDGET": "2", "DT_PGREP": str(pgrep)}
-        self.auto(env=env)
+        self.takes(pgrep_7=5)
+        r = self.timed_auto()
+        self.assertEqual(r.spent, 2, "查进程也只等到截止时间")
+        self.assertNotIn("view_7", [what for what, _ in r.asked])                  # 没时间了，不去读 GitHub
         self.assertEqual(self.statuses()["m-20261106100000-a8"], "pending")
-        self.auto("app#5", env=env)
+        self.timed_auto()
         self.assertEqual(self.statuses()["m-20261106100000-a8"], "merged_unknown")
 
     def test_new_records_wait_for_the_next_round(self):
         """#509 第 4 轮审查 P2-01：每次都有新的结果不明进来，旧的也要在有限次数内轮到打头（一圈开始时定名单，新的等下一圈）。"""
         self.sign()
         self.unsettled_pr(8, "m-20261106080000-a8", "2026-11-06T08:00:00+08:00")       # 第一次轮到它时还开着
-        (self.fake / "view_hang_8").write_text("1.2")
-        budget = {"DT_SETTLE_OTHERS_BUDGET": "2"}
+        self.takes(view_8=1.2)
         for n in range(10, 15):
             self.unsettled_pr(n, f"m-2026110609{n}00-a{n}", f"2026-11-06T09:{n}:00+08:00",
                               state="MERGED", mergeCommit={"oid": "c" * 40})
-            (self.fake / f"view_hang_{n}").write_text("1.5")
-            self.auto(env=budget)
+            self.takes(**{f"view_{n}": 1.5})
+            self.timed_auto()
             if n == 10:
                 self.update_pr(8, state="MERGED", mergeCommit={"oid": "d" * 40})          # 之后才合上
             if self.statuses()["m-20261106080000-a8"] == "merged_unknown":
@@ -937,9 +999,9 @@ class Auto(Fixture, unittest.TestCase):
         self.sign()
         self.unsettled_pr(7, "m-20261106090000-a7", "2026-11-06T09:00:00+08:00")
         self.unsettled_pr(8, "m-20261106100000-a8", "2026-11-06T10:00:00+08:00", state="MERGED", mergeCommit={"oid": "c" * 40})
-        (self.fake / "view_hang_7").write_text("3")
-        for b in ("2", "0.05", "2"):
-            self.auto(env={"DT_SETTLE_OTHERS_BUDGET": b})
+        self.takes(view_7=3)
+        for budget in (2, 0.05, 2):
+            self.timed_auto(budget=budget)
         self.assertEqual(self.statuses()["m-20261106100000-a8"], "merged_unknown")
 
     def test_settle_drops_handoff_before_writing_result(self):
@@ -958,7 +1020,7 @@ class Auto(Fixture, unittest.TestCase):
         with unittest.mock.patch.dict(os.environ, env), unittest.mock.patch.object(mo, "GH", env["DT_GH"]), \
                 unittest.mock.patch.object(MP, "drop_handoff", broken):
             with self.assertRaises(OSError):
-                merge_act.reconcile_unsettled(remind=False, budget=5)
+                merge_act.reconcile_unsettled(remind=False, budget=600)            # 预算不是这条要验的：给足，不因为机器忙就没做到那一步
         self.assertEqual(self.statuses()["m-7"], "pending")                        # 没记「没合上」：仍挡着合并
         self.assertEqual([h["pr"] for h in self.handoffs()], ["7"])
         self.update_pr(7, state="OPEN")                                            # 原版本重新打开
@@ -1112,16 +1174,16 @@ class Auto(Fixture, unittest.TestCase):
         self.unsettled_pr(7, "m-20261106090000-a7", "2026-11-06T09:00:00+08:00", state="MERGED", mergeCommit={"oid": "c" * 40})
         self.dir.mkdir(exist_ok=True)
         (self.dir / "handoffs.json").write_text(json.dumps(
-            {"handoffs": [], "settle_cursor": {"head": "m-20261106095000-x", "upto": "z"}}))
+            {"handoffs": [], "settle_cursor": {"head": "m-20261106095000-x", "upto": "m-z"}}))   # 样子合法：不合法的一读就去掉，走不到作废这一步
         for n in range(10, 13):                                                    # 每次都有一条新的、读得慢、结不了的
             self.unsettled_pr(n, f"m-2026110610{n}00-a{n}", f"2026-11-06T10:{n}:00+08:00")
-            (self.fake / f"view_hang_{n}").write_text("2.5")
-            self.auto(env={"DT_SETTLE_OTHERS_BUDGET": "2"})
+            self.takes(**{f"view_{n}": 2.5})
+            self.timed_auto()
             if self.statuses()["m-20261106090000-a7"] == "merged_unknown":
                 break
         self.assertEqual(self.statuses()["m-20261106090000-a7"], "merged_unknown")
         cur = json.loads((self.dir / "handoffs.json").read_text())["settle_cursor"]
-        self.assertNotEqual(cur["upto"], "z")                                      # 坏上界不再写回去
+        self.assertNotEqual(cur["upto"], "m-z")                                    # 坏上界不再写回去
 
     def test_auto_failure_names_the_pr(self):
         """#509 第 5 轮审查 P3-01：交出失败的输出说清是哪个 PR（顺带核对了别的 PR 时，末尾不能只剩别的 PR 号）。"""
