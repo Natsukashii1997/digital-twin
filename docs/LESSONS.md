@@ -142,3 +142,29 @@
 - 证据：`~/.hermes/logs/gateway.log` 2026-11-22 09:38:30～09:40:51；`DigitalTwin/daily/2026-11-21.build.json`。
 - 升级：〔提醒〕未升级。
 - 触发：`launchctl kickstart`、重启网关、`ai.hermes.gateway`
+
+## L-11 限时测试拿真实秒数卡预算，机器一忙，起进程就把预算吃光，偶发失败（2026-12-12 写入，12-25 查清）
+
+- 现象：12-25 凌晨本机全量跑了两次，各挂 1 条，都在 `test_merge_auto.py`：`test_handoff_check_of_others_has_a_hard_deadline_and_rotates` 总耗时 15.307 秒，上限 15 秒；`test_new_records_wait_for_the_next_round` 第 5 次交出了还没轮到。单独跑都过，被测的 `merge_act.py` 没问题。
+- 根因：预算只有 1.5～2 秒，假 `gh` 自己又故意睡 1.2～1.6 秒，留给起进程的只剩零点几秒。另一条拿整次交出的总耗时和 15 秒比，而一次交出要起 27 个进程。人造高负载下，起一次假 `gh` 的中位耗时是 0.4～3.1 秒。
+- 正确做法：
+  - 验「到时限就停」「预算怎么分」，用测试自己的钟，不看真实时间：子进程里把被测脚本看的钟换掉，只有写明要花几秒的命令、真的挂到时限的命令和 `sleep` 才让钟走。现成的是 `test_merge_auto.py` 的 `CLOCKED`、`takes()`、`timed_auto()`；断言写「正好用完 2 秒」，不写「不到 15 秒」。
+  - 假钟要接管 `sleep`，也不从 0 起走：漏了 `sleep`，被测脚本超时后多睡 20 秒也照样过；从 0 起走，把截止时刻错当成还剩几秒也看不出来。
+  - 「真的挂住、到点真的被杀掉」至少留一条真跑，假钟验不了。
+  - 不靠放宽秒数。复现时让每次启动假 `gh` 多等 1.2 秒，旧写法两条各跑 6 次挂 6 次。
+- 证据：写入见 PR #510 `7577dd5`；查清和改法见 #531、PR #534 `24fa98f`（人造高负载下，改前 18 次挂 3 次，改后 54 次 0 挂；把实现改坏 13 种，每种都有用例失败）。
+- 再犯：G-30
+- 升级：〔提醒〕未升级。全局那条的触发词原来只认 Rust 和 JS 的写法，写 PR #510 时提醒不到；2026-12-25 加了 Python 写法并装机（agent-kit#334，PR 335 `54d8c74`）。本仓库还有 10 处拿真实耗时卡上限的断言没改：同样的高负载下各跑 2 次都过，眼下没有要改的证据，清单在 PR #534。
+- 触发：`assertLess(time.monotonic()`、`DT_SETTLE_OTHERS_BUDGET`、`timed_auto`
+
+## L-12 先后读两份清单判断有没有漏网，读到一半挪过去的两头都漏：派单锁测试的收尾函数在车间还活着时就报收干净（2026-12-02 写入，12-25 查清）
+
+- 现象：12-24 主干 `57fe62e` 的 CI 第 1 次失败，只重跑就过，报 `ProcessLookupError not raised`（`test_dispatch_lock.py`）。收尾函数 `sweep` 说收干净了，车间其实还活着。在 CI 同款的 Linux 上，改前不加干预跑 2640 次挂 21 次：16 次是这句报错，5 次是扫目录时临时目录刚好被删，抛 `FileNotFoundError`。
+- 根因：`sweep` 一圈读两次，先列有哪些身份记录，再问谁在跑却没登记。车间正好在两次之间写出身份：第一次读时还没有，第二次读时已经登记，两次都当没事。
+- 正确做法：
+  - 东西会从甲清单挪到乙清单时，先读甲、再读乙：读到一半挪过去的，会落进后一次。这里就是先问谁还没登记，再列登记了的。
+  - 「进程没了」的断言偶发失败，先查是不是真的漏杀，不直接改成「等一会儿」：测试自己后面还会补杀，原地改成等待，补杀会把漏杀盖住（试了 3 次漏杀，3 次都通过）。断言放在补杀之前，用 `assert_gone`。
+  - 限时等待，每圈先记下过没过时限，再查状态；过了时限也要查完这一次，仍在跑才判失败（照 `assert_gone`）。先查后看钟，或者一过时限就直接判失败，碰上查一次就过时限的时候，都会把已经停了的进程报成还在跑。
+- 证据：#529、PR #530 `f9f1a8f`；Linux 压测[改前](https://github.com/Natsukashii1997/digital-twin/actions/runs/51623768666)、[改后](https://github.com/Natsukashii1997/digital-twin/actions/runs/51630034613)（受影响的两条各跑 1674 次，失败 0）。
+- 升级：〔机检〕部分升级（2026-12-25，#529）：这一处由 `test_dispatch_lock.py` 的 `test_identity_written_between_the_two_reads_is_not_missed`、`test_sweep_waits_until_the_worker_is_really_gone` 在 CI 里守着；别处同样的写法没有检查。
+- 触发：`runs_without_identity`、`recorded_workers`、`assert_gone`
