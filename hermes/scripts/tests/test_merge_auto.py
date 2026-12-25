@@ -23,10 +23,12 @@ MP_CLI = HERE.parent / "merge_policy.py"
 EOF_NET = 'Post "https://api.github.com/graphql": EOF'
 
 # 假钟（#531）：交出时顺带核对别的 PR 有几秒的预算，验它的用例不看真实时间。机器忙的时候光起一个进程就要一两秒，
-# 拿真实的一两秒去验，过不过全看机器忙不忙。这段程序换掉 merge_act 看的钟，再照常跑它的命令，钟只在两种情况下往前走：
+# 拿真实的一两秒去验，过不过全看机器忙不忙。这段程序换掉 merge_act 看的钟，再照常跑它的命令，钟只在三种情况下往前走：
 #   FAKE_DIR/takes.json 写明要花几秒的命令（view_7 是读 PR 7，pgrep_7 是查 PR 7 的请求进程）：不真等，时限不够就当场超时；
-#   FAKE_DIR/view_hang_<号> 让假 gh 真的挂住的：真的等到时限、真的被杀掉，再把这几秒记到钟上。
+#   FAKE_DIR/view_hang_<号> 让假 gh 真的挂住的：真的等到时限、真的被杀掉，再把这几秒记到钟上；
+#   merge_act 自己 sleep 的：不真睡，直接记到钟上。
 # 没写明的，读 PR、查进程起得再慢也不算时间、不会超时；别的命令照常跑，时限照旧。
+# 钟从 1000 秒起走，不从 0 起：从 0 起的话，把截止时刻错当成还剩几秒也看不出来。
 # 结束时写 FAKE_DIR/clock.json：钟一共走了几秒，先后起过哪些读 PR、查进程的命令、各给了几秒时限。
 CLOCKED = r'''
 import json, os, subprocess, sys, time
@@ -35,10 +37,13 @@ fake = Path(os.environ["FAKE_DIR"])
 sys.argv = sys.argv[1:]
 sys.path.insert(0, str(Path(sys.argv[0]).parent))
 import merge_act
+START = 1000.0
 class Clock:
-    now = 0.0
+    now = START
     def monotonic(self):
         return self.now
+    def sleep(self, secs):
+        self.now += secs
     def __getattr__(self, name):
         return getattr(time, name)
 clock, asked, real_run = Clock(), [], subprocess.run
@@ -67,7 +72,7 @@ merge_act.time, subprocess.run = clock, run
 try:
     sys.exit(merge_act.main())
 finally:
-    (fake / "clock.json").write_text(json.dumps([clock.now, asked]))
+    (fake / "clock.json").write_text(json.dumps([clock.now - START, asked]))
 '''
 
 
