@@ -45,8 +45,9 @@
 | PostPane 驿窗 | postpane |
 | Agent Autoloop 执行中台 | agent-autoloop |
 | Personal AI OS 个人 AI 底座 | personal-ai-os |
+| DiskSlim 磁盘瘦身 | disk-slim |
 | 知识库 | Obsidian Vault（不在名册里，日报里出现时用这个名字） |
 
-2026-12-02 名册精简后，GitHub Tidings、ChatGPT Clipper、DiskSlim、GET Index、Little Steps、Obsidian KB、UI System、Hermes 本体补丁移到名册 inventory（冻结），不再单列；日报里出现时写「其他」。
+2026-12-02 名册精简后，GitHub Tidings、ChatGPT Clipper、GET Index、Little Steps、Obsidian KB、UI System、Hermes 本体补丁移到名册 inventory（冻结），不再单列；日报里出现时写「其他」。DiskSlim 2026-12-25 挪回名册。
 
 注意：公司里的「数字人 / 销售侧边栏」归 AI协同 或 中台，不要写成「数字分身」。
