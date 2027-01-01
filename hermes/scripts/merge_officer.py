@@ -101,6 +101,15 @@ def retryable(text):
     return bool(NET_ERR.search(text) or SERVER_ERR.search(text) or AUTH_ERR.search(text))
 
 
+RATE_ERR = re.compile(r"rate limit", re.I)
+
+
+def unread(text):
+    """只是这次没读到：断网、GitHub 出错、登录偶发失效，还有超出频率限制。限流隔几秒再读没用，所以不算 retryable，
+    但同样不能说成「不在覆盖范围」、不能当例外（#538 审查 P2-01）。"""
+    return retryable(text) or bool(RATE_ERR.search(text))
+
+
 def retry_waits():
     """只读调用每次重试前等几秒：DT_GH_RETRY_WAITS，逗号分隔，默认 3、5 秒各一次。"""
     return [float(x) for x in os.environ.get("DT_GH_RETRY_WAITS", "3,5").split(",") if x.strip()]
@@ -339,7 +348,7 @@ def full_facts(repo, p, rules):
                 f["decided"][x] = ask
                 relaxed += [] if ask else [f"{x} {t}" for t in fine]
     except GhError as e:
-        if retryable(str(e).split("：", 1)[-1]):
+        if unread(str(e).split("：", 1)[-1]):
             raise
     if rules.get("merge_safe_names"):
         plain = {k: v for k, v in rules.items() if k != "merge_safe_names"}
@@ -539,7 +548,7 @@ def trusted_roster():
         return [], f"读不了本机的项目名册（{type(e).__name__}）"
     except GhError as e:
         why = str(e).split("：", 1)[-1]
-        return [], (Unreachable if retryable(why) else str)(f"取不到 GitHub 上最新的项目名册（{why}），先不按名册合并")
+        return [], (Unreachable if unread(why) else str)(f"取不到 GitHub 上最新的项目名册（{why}），先不按名册合并")
     if latest != local:
         return [], "本机项目名册和 GitHub 上最新的不一致（有没提交、没推送或没拉齐的改动），先拉齐名册"
     try:
@@ -598,6 +607,11 @@ def roster_changes(rules, before, after):
     out = []
     if a_cov - b_cov:
         out.append(f"合并执行器会多覆盖 {'、'.join(sorted(a_cov - b_cov))}：新项目准入要常浩确认")
+        for g in sorted(a_cov - b_cov):                     # 它自带的必过检查登记一并生效，说出来（#538 审查 P3-05）
+            need = a_view[g].get("required_checks")
+            if need:
+                names = "、".join(str(c.get("context")) if isinstance(c, dict) else str(c) for c in need) if isinstance(need, list) else str(need)
+                out.append(f"{g} 自带必过检查登记（{names}），准入后私有仓库按它合：一并确认")
     if b_cov - a_cov:
         out.append(f"合并执行器会不再覆盖 {'、'.join(sorted(b_cov - a_cov))}：退出覆盖要常浩确认")
     moved = sorted(g for g in b_cov & a_cov if b_view.get(g) != a_view.get(g))

@@ -53,6 +53,7 @@
   merge_policy.py off [--source 来源] [--reason 原因]
 """
 import argparse
+import collections
 import contextlib
 import datetime as dt
 import fcntl
@@ -80,11 +81,17 @@ HISTORY_KEEP = 50
 USED_KEEP_DAYS = 30
 LOCK_WAIT = float(os.environ.get("DT_MERGE_LOCK_WAIT", "180"))      # 等合并锁最多几秒（自测时调小）
 DONE = ("merged", "failed", "unsure", "merged_unknown", "not_merged")
+REVERT_EVENTS = ("revert_intent", "revert_opened", "revert_unsure", "revert_quiet", "revert_checked")
+EVENTS = ("intent", "started", *DONE, *REVERT_EVENTS, "bypass", "bypass_unknown", "bypass_cleared")     # 写进账本的只有这些（#512）；加新的要先装读的一方
 SIG_FIELDS = ("scope_sha256", "rules_version", "message_id", "open_id", "signed_at")
 
 
 class Rejected(Exception):
     """签不了、状态文件有问题。"""
+
+
+class Busy(Rejected):
+    """锁被别的合并或巡视占着：隔一会儿再来就行。别的 Rejected 是文件坏了，等多久都不会好（#538 审查 P2-02）。"""
 
 
 def home():
@@ -130,7 +137,7 @@ def locked(wait=None, name="auto.lock"):
                 break
             except BlockingIOError:
                 if time.monotonic() >= deadline:
-                    raise Rejected(f"{'另一个按策略合并正在跑' if name == 'auto.lock' else '策略记录正被另一个进程改'}（等锁超过 {wait:g} 秒）")
+                    raise Busy(f"{'另一个按策略合并正在跑' if name == 'auto.lock' else '策略记录正被另一个进程改'}（等锁超过 {wait:g} 秒）")
                 time.sleep(0.1)
         yield
     finally:
@@ -363,16 +370,17 @@ def lines(path=None):
 
 
 def merges(path=None):
-    """按 id 把 intent 和结果合成一条（结果覆盖同名字段，at 留 intent 的、结果时间放 done_at）。
+    """按 id 把 intent 和结果合成一条（后一条结果覆盖前一条的同名字段，结果时间放 done_at；「要合」自己写的字段一概不动：
+    结果行里夹带的仓库、PR 号、版本改不了这次合的是谁，#512）。
     还没有结果的 status 是 pending：结果不明。按 intent 的时间排序。"""
-    by, revert, checked = {}, {}, {}
+    by, own, revert, checked = {}, {}, {}, {}
     for r in lines(path)[0]:
         if r["event"] == "intent":
             if not r.get("id"):                                    # 缺记录号的坏行：跳过，不让整本账读不出来
                 continue
-            by[r["id"]] = {**r, "status": "pending"}
+            by[r["id"]], own[r["id"]] = {**r, "status": "pending"}, set(r)
         elif r["event"] in DONE and r.get("id") in by:
-            by[r["id"]].update({k: v for k, v in r.items() if k not in ("at", "event")}, status=r["event"], done_at=r["at"])
+            by[r["id"]].update({k: v for k, v in r.items() if k not in own[r["id"]] | {"at"}}, status=r["event"], done_at=r.get("at"))
         elif r["event"] == "started" and r.get("id") in by:
             by[r["id"]]["started"] = {k: r.get(k) for k in ("at", "pid", "limit")}
         elif r["event"] == "revert_opened":
@@ -381,10 +389,10 @@ def merges(path=None):
         elif r["event"] == "revert_checked":                       # 开出时内容没核成、后来再核的结论
             checked[r.get("id")] = r
         elif r["event"] == "revert_intent" and r.get("id") in by:   # 又要开一次：静默期重新算；first_at 留第一次的
-            first = (by[r["id"]].get("revert_intent") or {}).get("first_at") or r["at"]
-            by[r["id"]]["revert_intent"] = {"at": r["at"], "first_at": first, "reason": r.get("reason")}
+            first = (by[r["id"]].get("revert_intent") or {}).get("first_at") or r.get("at")
+            by[r["id"]]["revert_intent"] = {"at": r.get("at"), "first_at": first, "reason": r.get("reason")}
         elif r["event"] in ("revert_unsure", "revert_quiet") and by.get(r.get("id"), {}).get("revert_intent"):
-            by[r["id"]]["revert_intent"]["quiet_at"] = r["at"]
+            by[r["id"]]["revert_intent"]["quiet_at"] = r.get("at")
     for i, r in revert.items():
         if i in by:
             by[i]["revert"] = {k: r.get(k) for k in ("at", "revert_pr", "revert_url", "reason", "revert_head", "head_unverified",
@@ -392,31 +400,87 @@ def merges(path=None):
             c = checked.get(i)
             if c:
                 by[i]["revert"].update(head_pending=None, revert_head=c.get("revert_head"), head_unverified=c.get("head_unverified"))
-    return sorted(by.values(), key=lambda r: r["at"])
+    return sorted(by.values(), key=lambda r: str(r.get("at") or ""))
+
+
+def time_ok(v):
+    """账本里的时间说得通：真有这一天，带时区。"""
+    try:
+        return isinstance(v, str) and dt.datetime.fromisoformat(v).tzinfo is not None
+    except ValueError:
+        return False
+
+
+def _basis_ok(r, intent):
+    """「没合上」要有依据才算数（和 merge_act.reconcile_unsettled 结算的条件一致）：PR 关着，或还开着但换成了另一个完整的版本。"""
+    now = r.get("head_now")
+    return r.get("state_now") == "CLOSED" or (r.get("state_now") == "OPEN" and isinstance(now, str) and bool(SHA40.match(now))
+                                              and now != intent.get("head"))
+
+
+def review_ledger(path=None):
+    """把账本从头到尾对一遍（#509 第 7 轮审查、#512），返回 (问题列表, 对不上的记录号集合)。
+    每一种问题都可能是某次已经发出的合并请求，账本里却看不出它结果不明。改成另一个前后自洽的合法值、整条记录被删掉而又
+    没有别的证据的，查不出来（见文件开头）。按文件里的先后看：执行器总是先记「要合」，再记请求起点（至多一次），再记结果。"""
+    recs, bad = lines(path)
+    intents, started, results, suspect = {}, set(), {}, set()
+    n = collections.Counter()
+
+    def flag(kind, mid=None):
+        n[kind] += 1
+        if isinstance(mid, str):
+            suspect.add(mid)
+
+    for r in recs:
+        event, mid = r["event"], r.get("id") or None
+        if event not in EVENTS:
+            flag("event", mid)
+            continue
+        if not time_ok(r.get("at")):
+            flag("time", mid)
+        if event == "intent":
+            if mid is None:
+                flag("no_id")
+                continue
+            if mid in intents:
+                flag("dup", mid)
+            if not CURSOR_ID.match(mid):
+                flag("id", mid)
+            if not intent_ok(r):
+                flag("odd", mid)
+            intents[mid] = r
+        elif event == "started" or event in DONE or event in REVERT_EVENTS:
+            if mid not in intents:
+                flag("orphan", mid)
+                continue
+            own = intents[mid]
+            if any(k in r and str(r[k]) != str(own.get(k)) for k in ("repo", "pr", "head")):
+                flag("who", mid)
+            if event == "started":
+                if mid in started or mid in results:
+                    flag("order", mid)
+                started.add(mid)
+            elif event in DONE:
+                results.setdefault(mid, []).append(event)
+                if event == "not_merged" and not _basis_ok(r, own):
+                    flag("basis", mid)
+    for mid, seq in results.items():
+        if not (len(seq) == 1 or (len(seq) == 2 and seq[0] == "unsure" and seq[1] in ("merged_unknown", "not_merged"))):
+            flag("clash", mid)
+    say = (("no_id", "条「要合」缺记录号"), ("dup", "个记录号重复"), ("id", "个记录号格式不对"),
+           ("odd", "条「要合」的仓库、PR 号、版本或链接对不上"), ("orphan", "条请求起点或结果找不到它的「要合」"),
+           ("who", "条结果写的仓库、PR 号或版本和它的「要合」不一样"), ("order", "条请求起点重复或排在结果后面"),
+           ("clash", "次合并的结果前后矛盾"), ("basis", "条「没合上」缺依据"), ("event", "行的事件名不认识"), ("time", "行的时间不对"))
+    return ([f"有 {bad} 行读不出"] if bad else []) + [f"有 {n[k]} {text}" for k, text in say if n[k]], suspect
 
 
 def ledger_problem(path=None):
-    """合并账本完不完整（#509 第 7 轮审查）：有读不出的行、缺记录号的「要合」、找不到「要合」的请求起点或结果，
-    都可能正好是某次已经发出的合并请求，账本里却看不到它结果不明。有就返回说明，没有返回 None。
-    调用方（merge_act.auto_try）据此不发新的合并请求，只读核对照做；要人在电脑上核对账本后处理。"""
-    recs, bad = lines(path)
-    ids = [r.get("id") for r in recs if r["event"] == "intent" and r.get("id")]
-    intents = set(ids)
-    no_id = sum(1 for r in recs if r["event"] == "intent" and not r.get("id"))
-    dup = len(ids) - len(intents)
-    odd = sum(1 for r in recs if r["event"] == "intent" and not intent_ok(r))
-    orphan = sum(1 for r in recs if r["event"] in ("started", *DONE) and r.get("id") not in intents)
-    results = {}
-    for r in recs:
-        if r["event"] in DONE and r.get("id") in intents:
-            results.setdefault(r["id"], []).append(r["event"])
-    clash = sum(1 for seq in results.values() if not (len(seq) == 1 or
-                                                      (len(seq) == 2 and seq[0] == "unsure" and seq[1] in ("merged_unknown", "not_merged"))))
-    why = [f"有 {bad} 行读不出" if bad else "", f"有 {no_id} 条「要合」缺记录号" if no_id else "",
-           f"有 {dup} 个记录号重复" if dup else "", f"有 {odd} 条「要合」的仓库、PR 号、版本或链接对不上" if odd else "",
-           f"有 {orphan} 条请求起点或结果找不到它的「要合」" if orphan else "",
-           f"有 {clash} 次合并的结果前后矛盾" if clash else ""]
-    return "，".join(w for w in why if w) or None
+    """合并账本、交出登记完不完整。有问题就返回说明，没有返回 None。调用方（按策略合并、卡片合并）据此不发新的合并请求，
+    只读核对照做；要人在电脑上核对后处理。path：只看别处的那本账（日报取数），不看交出登记。"""
+    why = review_ledger(path)[0]
+    if path is None:
+        why += [w for w in (handoff_problem(),) if w]
+    return "，".join(why) or None
 
 
 SHA40 = re.compile(r"[0-9a-f]{40}\Z")
@@ -443,16 +507,17 @@ def unsettled(repo=None, pr=None):
 
 def merged_count(day):
     """这一天（北京时间日历日）占了几个上限名额（#260-P2-12）：合上的、核对出「已合并、来源不明」的，按有了这个结果的
-    那一天算（不按发请求那天：跨零点的合并占的是合上那天的名额）；结果不明的不管哪天发的，没结清就一直占一个。"""
+    那一天算（不按发请求那天：跨零点的合并占的是合上那天的名额）；结果不明的不管哪天发的，没结清就一直占一个。
+    时间坏了、算不出是哪天的也占一个（#512）：宁可少合。"""
     return sum(1 for m in merges() if m["status"] in ("pending", "unsure")
-               or (m["status"] in ("merged", "merged_unknown") and m["done_at"][:10] == day))
+               or (m["status"] in ("merged", "merged_unknown") and (not time_ok(m["done_at"]) or m["done_at"][:10] == day)))
 
 
 def failed_today(repo, pr, head, day):
     """这个版本最近一次按策略合并是不是今天被永久性地拒绝了（登录失效、权限不够、分支规则不让合：等多久都不会自己好）。
     是的话合并官今天不再对它发请求（#260-P2-13）；第二天再试一次，或会话重新交出时当场试。"""
     hits = [m for m in merges() if (m["repo"], str(m["pr"]), m.get("head")) == (repo, str(pr), head)]
-    return bool(hits) and hits[-1]["status"] == "failed" and bool(hits[-1].get("permanent")) and hits[-1]["done_at"][:10] == day
+    return bool(hits) and hits[-1]["status"] == "failed" and bool(hits[-1].get("permanent")) and str(hits[-1]["done_at"])[:10] == day
 
 
 def find_merged(repo, pr, statuses=("merged",)):
@@ -577,8 +642,9 @@ def note_attempt(rec):
         pass
 
 
-def last_attempt(repo, pr):
-    """这个 PR 最近一次没合成的交出；没有、读不出返回 None。坏行跳过。"""
+def last_attempt(repo, pr, before=None):
+    """这个 PR 最近一次没合成的交出；没有、读不出返回 None。坏行跳过。before：只看这个时间之前的（合并之后又交了一次的，
+    不能盖掉合并之前那次，#538 审查 P2-04）。"""
     try:
         raw = attempts_path().read_bytes()
     except OSError:
@@ -588,7 +654,8 @@ def last_attempt(repo, pr):
             r = json.loads(chunk.decode("utf-8"))
         except ValueError:
             continue
-        if isinstance(r, dict) and (r.get("repo"), str(r.get("pr"))) == (repo, str(pr)):
+        if (isinstance(r, dict) and (r.get("repo"), str(r.get("pr"))) == (repo, str(pr))
+                and not (before and merged_since(r.get("at"), before))):
             return r
     return None
 
@@ -608,8 +675,28 @@ def _handoff_doc():
     return d
 
 
+def handoff_ok(h):
+    return (isinstance(h, dict) and isinstance(h.get("repo"), str) and bool(re.fullmatch(r"[^/\s]+/[^/\s]+", h["repo"]))
+            and bool(re.fullmatch(r"[1-9][0-9]*", str(h.get("pr")))) and isinstance(h.get("head"), str) and bool(SHA40.match(h["head"]))
+            and isinstance(h.get("by"), str) and isinstance(h.get("at"), str))
+
+
 def handoffs():
-    return _handoff_doc()["handoffs"]
+    """交出登记里写得全的那些。缺项、写坏的留在文件里不动、也不拿来用，由 handoff_problem 说出来（#512）。"""
+    return [h for h in _handoff_doc()["handoffs"] if handoff_ok(h)]
+
+
+def handoff_problem():
+    """交出登记有没有坏的：说明或 None。它是「这个 PR 交出的是哪个版本」的对照依据，坏了就不发新的合并请求、不结算「没合上」。"""
+    try:
+        broken = sum(1 for h in _handoff_doc()["handoffs"] if not handoff_ok(h))
+    except Rejected as e:
+        return str(e)
+    return f"交出登记有 {broken} 条缺项或写坏" if broken else None
+
+
+def _same_pr(h, repo, pr):
+    return isinstance(h, dict) and (h.get("repo"), str(h.get("pr"))) == (repo, str(pr))
 
 
 def _save_handoffs(d):
@@ -619,8 +706,8 @@ def _save_handoffs(d):
 def add_handoff(repo, pr, head, by):
     """登记交出（同一个 PR 只留最新的版本）。调用方持合并锁。"""
     d = _handoff_doc()
-    keep = [h for h in d["handoffs"] if (h["repo"], str(h["pr"])) != (repo, str(pr))]
-    old = next((h for h in d["handoffs"] if (h["repo"], str(h["pr"]), h["head"]) == (repo, str(pr), head)), None)
+    keep = [h for h in d["handoffs"] if not _same_pr(h, repo, pr)]
+    old = next((h for h in d["handoffs"] if handoff_ok(h) and _same_pr(h, repo, pr) and h["head"] == head), None)
     d["handoffs"] = keep + [old or {"repo": repo, "pr": str(pr), "head": head, "by": by, "at": mo.now()}]
     _save_handoffs(d)
     return d["handoffs"][-1]
@@ -628,7 +715,7 @@ def add_handoff(repo, pr, head, by):
 
 def drop_handoff(repo, pr):
     d = _handoff_doc()
-    keep = [h for h in d["handoffs"] if (h["repo"], str(h["pr"])) != (repo, str(pr))]
+    keep = [h for h in d["handoffs"] if not _same_pr(h, repo, pr)]
     if len(keep) != len(d["handoffs"]):
         d["handoffs"] = keep
         _save_handoffs(d)
@@ -704,7 +791,7 @@ def describe(st):
     for h in st["handoffs"]:
         out.append(f"等着合：{h['repo']}#{h['pr']}@{h['head'][:7]}（{h['by']} {h['at'][:16]} 交出）")
     for m in st["unsettled"]:
-        out.append(f"结果不明，不再自动重试：{m['repo']}#{m['pr']}@{str(m['head'])[:7]}（{m['at'][:16]}）。到 GitHub 上看合上没有；"
+        out.append(f"结果不明，不再自动重试：{m['repo']}#{m['pr']}@{str(m['head'])[:7]}（{str(m['at'])[:16]}）。到 GitHub 上看合上没有；"
                    "还开着的话不会自己放开，要合就推一个新提交再重新交出")
     if st.get("ledger_problem"):                            # 账本不完整：按策略合并、卡片合并都不发新的请求（#509）
         out.append(f"⚠️ 合并账本不完整（{st['ledger_problem']}），按策略合并和卡片合并都暂停发新的合并请求，只读核对照做。"

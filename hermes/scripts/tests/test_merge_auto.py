@@ -190,6 +190,16 @@ class AutoTools(Fixture):
         with unittest.mock.patch.dict(os.environ, {"DT_MERGE_DIR": str(self.dir)}):
             return fn(*args)
 
+    def unsettled_pr(self, number, mid, at, **kw):
+        """账本里给 o/app#number 记一条只有「要合」的结果不明；kw 是 GitHub 上这个 PR 现在的样子。"""
+        data = json.loads((self.fake / "prs.json").read_text())
+        data["o/app"][str(number)] = self.pr(number, str(number) * 40, [f"docs/{number}.md"], **kw)
+        self.set_prs(data)
+        self.dir.mkdir(exist_ok=True)
+        with unittest.mock.patch.dict(os.environ, {"DT_MERGE_DIR": str(self.dir), "DT_NOW": at}):
+            MP.append({"event": "intent", "id": mid, "repo": "o/app", "pr": str(number), "head": str(number) * 40,
+                       "title": f"PR {number}"})
+
     def gh_fails(self, **plan):      # 不叫 fail：那会盖住 unittest 自己的 fail，断言失败会变成 TypeError
         (self.fake / "fail.json").write_text(json.dumps(plan))
 
@@ -913,16 +923,6 @@ class Auto(AutoTools, unittest.TestCase):
         r = self.auto("app#5")                                                     # 默认预算：结清
         self.assertIn("顺带只读核对：app#7", r.stdout)
         self.assertEqual({m["id"]: m["status"] for m in self.mp(MP.merges)}["m-7"], "merged_unknown")
-
-    def unsettled_pr(self, number, mid, at, **kw):
-        """账本里给 o/app#number 记一条只有「要合」的结果不明；kw 是 GitHub 上这个 PR 现在的样子。"""
-        data = json.loads((self.fake / "prs.json").read_text())
-        data["o/app"][str(number)] = self.pr(number, str(number) * 40, [f"docs/{number}.md"], **kw)
-        self.set_prs(data)
-        self.dir.mkdir(exist_ok=True)
-        with unittest.mock.patch.dict(os.environ, {"DT_MERGE_DIR": str(self.dir), "DT_NOW": at}):
-            MP.append({"event": "intent", "id": mid, "repo": "o/app", "pr": str(number), "head": str(number) * 40,
-                       "title": f"PR {number}"})
 
     def statuses(self):
         return {m["id"]: m["status"] for m in self.mp(MP.merges)}

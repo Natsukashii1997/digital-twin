@@ -182,6 +182,8 @@ if args[:3] == ["api", "-X", "PUT"]:
     hang("merge_hang")
 if args[:2] == ["pr", "revert"]:
     hang("revert_hang")
+if args[:2] in (["pr", "merge"], ["pr", "comment"]):          # 卡片合并、退回留言（#284）
+    hang("card_hang")
 if args[:2] == ["pr", "view"] and len(args) > 2:
     hang(f"view_hang_{args[2]}")
 prs = json.loads((root / "prs.json").read_text(encoding="utf-8"))
@@ -1018,12 +1020,23 @@ class CustodyCredential(unittest.TestCase):
         self.assertIn("***", out["why"])
 
     def test_owner_merge_uses_local_login(self):
-        run, calls = self.fake()
-        with unittest.mock.patch.object(self.ma.subprocess, "run", run):
+        """卡片合并用本机 gh 登录（不另给环境变量），经看门进程发一次（#284）。"""
+        calls = []
+
+        class Done:
+            pid, returncode = 1, 0
+
+            def communicate(self, timeout=None):
+                return "", ""
+
+        def start(cmd, env=None):
+            calls.append((cmd, env))
+            return Done()
+        with unittest.mock.patch.object(self.ma, "_gh_start", start):
             out = self.ma.run_owner_merge(self.card())
         self.assertEqual(out["identity"], "owner")
         self.assertEqual([(c[0][1:3], c[1]) for c in calls], [(["pr", "merge"], None)])
-        self.assertEqual(out["returncode"], 0)
+        self.assertEqual((out["returncode"], sorted(out)), (0, ["identity", "launched", "returncode", "timed_out", "why"]))
 
 
 if __name__ == "__main__":

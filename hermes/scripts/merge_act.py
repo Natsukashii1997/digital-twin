@@ -91,8 +91,7 @@ REF = re.compile(r"^([\w.-]+)#(\d+)@([0-9a-f]{7,40})$")
 COLOR = {mo.MERGE: "green", mo.RETURN: "orange", mo.ASK: "red"}
 CHECK_OK = {"SUCCESS", "NEUTRAL", "SKIPPED"}
 CHECK_WAIT = {"PENDING", "EXPECTED", "QUEUED", "IN_PROGRESS", "WAITING", "REQUESTED"}
-NET_ERR, AUTH_ERR, SERVER_ERR = mo.NET_ERR, mo.AUTH_ERR, mo.SERVER_ERR
-RATE_ERR = re.compile(r"rate limit", re.I)
+NET_ERR, AUTH_ERR, SERVER_ERR, RATE_ERR = mo.NET_ERR, mo.AUTH_ERR, mo.SERVER_ERR, mo.RATE_ERR
 # 免费账号的私有仓库没有分支保护和规则集，GitHub 固定这样回 403（#537，trainee-hub L-26）。只认这一句原文：
 # 别的 403（令牌失效、范围不够、被组织限制）仍是权限不足，不能当成「没有保护」。
 PLAN_ERR = re.compile(r"Upgrade to GitHub \w+ or make this repository public to enable this feature\b.*\(HTTP 403\)", re.I)
@@ -133,7 +132,8 @@ def at(step):
 
 class Stop(Exception):
     """核对没过或出错：不合并、不退回。按四段告诉常浩：卡在哪一步（创建时的 STEP）、为什么、现在的状态、怎么办。
-    todo 里的 {again} 输出时换成「再点一次合并」或「再说一次「退回 原因」」。
+    todo 里的 {again} 输出时换成「再点一次合并」或「再说一次「退回 原因」」；{next} 是改完之后怎么接着走：
+    从卡片来的换成「会有新卡片」，会话交出的换成「重新交出」（策略开着时，不是例外的 PR 不发卡片，#538 审查 P2-05）。
     soon：等一会儿自己会好的（CI 在跑、断网、限流、GitHub 出错）。只有这种才能说「会再试」，别的要有人先处理（#537）。"""
 
     def __init__(self, why, todo, state=UNCHANGED, verdict=None, soon=False):
@@ -144,7 +144,7 @@ class Stop(Exception):
 def fail_text(verb, e):
     again = "再点一次合并" if verb == "merge" else "再说一次「退回 原因」"
     head = e.verdict or ("没合并" if verb == "merge" else "没退回")
-    return f"{head}：在『{e.step}』这一步{e.why}。{e.state}。{e.todo.replace('{again}', again)}。"
+    return f"{head}：在『{e.step}』这一步{e.why}。{e.state}。{e.todo.replace('{again}', again).replace('{next}', '会有新卡片')}。"
 
 
 def clip(text, n=80):
@@ -392,7 +392,7 @@ def roster_growth(repo, f, rules):
     try:
         before, after = (json.loads(mo.roster_on_github(src, rel, sha))["projects"] for sha in (f["base_sha"], f["head_sha"]))
     except (mo.GhError, ValueError, KeyError, TypeError) as e:
-        if isinstance(e, mo.GhError) and mo.retryable(str(e)):    # 只是没读到：不当成例外去找常浩（#537）
+        if isinstance(e, mo.GhError) and mo.unread(str(e)):    # 只是没读到：不当成例外去找常浩（#537）
             raise gh_stop(str(e).split("：", 1)[-1])
         return [f"改了项目名册，核对不了它会不会改合并执行器的覆盖范围（{str(e)[-120:] or type(e).__name__}）"]
     return [f"改了项目名册，{x}" for x in mo.roster_changes(rules, before, after)]
@@ -417,7 +417,7 @@ def require_ci_passed(p):
     at("跑测试")
     checks = p.get("statusCheckRollup") or []
     if not checks:
-        raise Stop("这个版本没有任何 CI 检查结果（该有 CI 却没跑）", "刚推的等一两分钟{again}；一直没有，在电脑上交给 Claude 会话看 CI 为什么没跑",
+        raise Stop("这个版本没有任何 CI 检查结果（刚推的要等一两分钟；一直没有就是 CI 没被触发）", "刚推的等一两分钟{again}；一直没有，在电脑上交给 Claude 会话看 CI 为什么没跑",
                    soon=True)
     failed, waiting = [], []
     for c in checks:
@@ -429,7 +429,7 @@ def require_ci_passed(p):
         elif result not in CHECK_OK:
             failed.append(f"{name}（{result}）")
     if failed:
-        raise Stop("CI 没过：" + "、".join(failed), "交回开这个 PR 的会话修，修好会有新卡片")
+        raise Stop("CI 没过：" + "、".join(failed), "交回开这个 PR 的会话修，修好{next}")
     if waiting:
         raise Stop("CI 还在跑：" + "、".join(waiting), "等 CI 跑完{again}", soon=True)
 
@@ -478,7 +478,7 @@ def check_pr(card, rules, main, ci=False, change_list=True, protected=True):
     if p.get("baseRefName") != main:
         raise Stop(f"PR 不是合进 {main}（是 {p.get('baseRefName')}）", "在电脑上交给 Claude 会话看")
     if p.get("isDraft"):
-        raise Stop("PR 还是草稿", "等开 PR 的会话转成正式 PR、发了新卡片再决定")
+        raise Stop("PR 还是草稿", "等开 PR 的会话转成正式 PR，之后{next}")
     if change_list:
         require_change_list(p, card["repo"])
         at("核对版本")
@@ -487,9 +487,9 @@ def check_pr(card, rules, main, ci=False, change_list=True, protected=True):
         raise Stop("改动碰了敏感路径（L3），飞书里不合并", "在电脑上交给 Claude 会话处理")
     state = p.get("mergeStateStatus")
     if p.get("mergeable") == "CONFLICTING" or state == "DIRTY":
-        raise Stop("和主分支有冲突", "在电脑上交给开这个 PR 的会话变基，变基后会有新卡片")
+        raise Stop("和主分支有冲突", "在电脑上交给开这个 PR 的会话并入主分支、解掉冲突，推上去后{next}")
     if state == "BEHIND":
-        raise Stop("落后主分支", "在电脑上交给开这个 PR 的会话变基，变基后会有新卡片")
+        raise Stop("落后主分支", "在电脑上交给开这个 PR 的会话并入主分支，推上去后{next}")
     if ci:
         require_ci_passed(p)                          # CI 没过或在跑时 GitHub 报 UNSTABLE，先说清楚是 CI
         if protected:
@@ -694,8 +694,8 @@ def run_owner_merge(card, title=""):
     """卡片合并（B 档，常浩本人点的）：用本机 gh 登录。托管合并不能走这里，用 run_custody_merge。"""
     cmd = [mo.GH, "pr", "merge", str(card["pr"]), "--repo", card["repo"], "--squash", "--match-head-commit", card["head"],
            *(["--subject", title] if title else [])]
-    res = _gh_write(cmd, None)
-    res.pop("stdout"), res.pop("detail")
+    res = _gh_finish(_gh_start(cmd))                        # 经看门进程发：发起方被杀掉，请求也到点收场（#284）
+    res.pop("stdout"), res.pop("detail"), res.pop("ended")
     return {**res, "identity": "owner"}
 
 
@@ -1070,13 +1070,12 @@ def cmd_return(ref, reason):
     if p.get("state") != "OPEN":
         raise Stop(f"PR 已经是 {p.get('state')}", "不用退回了")
     body = f"常浩在飞书退回（Hermes 代发）：{reason}\n\n针对的版本：`{card['head']}`"
-    r = subprocess.run([mo.GH, "pr", "comment", str(card["pr"]), "--repo", card["repo"], "--body", body],
-                       capture_output=True, text=True, timeout=mo.TIMEOUT)
-    if r.returncode != 0:
+    r = _gh_finish(_gh_start([mo.GH, "pr", "comment", str(card["pr"]), "--repo", card["repo"], "--body", body]))      # 经看门进程发（#284）
+    if r["returncode"] != 0:
         at("留言退回")
-        last = ((r.stderr or r.stdout or "").strip().splitlines() or ["没有输出"])[-1]
+        last = r["why"]
         stop = gh_stop(last, other="留言没发出去")
-        if NET_ERR.search(last):                      # 留言不重试：请求可能已经到了 GitHub
+        if r["timed_out"] or NET_ERR.search(last):                      # 留言不重试：请求可能已经到了 GitHub
             stop.state = "不确定留言发出去没有"
             stop.todo = "先在 GitHub 的 PR 页面看一眼这条留言在不在，不在再说一次「退回 原因」"
         raise stop
@@ -1200,12 +1199,12 @@ def auto_try(repo, pr, by, rules, want=None, register=True):
 
     def held(e):
         """机械检查没过：会自己好的才说会再试；要人处理的说清怎么处理，不让会话干等（#537）。"""
-        again = f"再跑一次 merge_act.py auto {ref}@{head[:7]}"
+        again = f"再跑一次 merge_act.py auto {ref}@{head}"     # 给完整的版本号：会话里照抄，钩子才认（#538 审查 P3-06）
         if e.soon:
             tail = (f"已登记交出，条件满足就合：合并官每轮巡视会再试（夜里不巡）；想当场等到合上，{again} --wait。"
                     "PR 有新提交要重新交出。" if ready else "")
         else:
-            todo = e.todo.replace("{again}", again)
+            todo = e.todo.replace("{again}", again).replace("{next}", "重新交出")
             tail = (f"干等不会好，要先处理：{todo or '按上面这句处理，之后' + again}。" if register else "")
             tail += "已登记交出，处理好后合并官巡视时也会再试；PR 有新提交要重新交出。" if ready and register else ""
         return _res("waiting" if e.soon else "blocked", f"{ref}@{head[:7]} 现在还不能合：在『{e.step}』这一步{e.why}。{tail}",
@@ -1311,6 +1310,9 @@ def others_budget():
 
 
 def _age(stamp):
+    """过了几秒。时间坏了算不出来的当成很久以前（#512）：该提醒的照样提醒，别让整轮巡视停在这里。"""
+    if not MP.time_ok(stamp):
+        return math.inf
     return (dt.datetime.fromisoformat(mo.now()) - dt.datetime.fromisoformat(stamp)).total_seconds()
 
 
@@ -1340,7 +1342,9 @@ def reconcile_unsettled(repo=None, pr=None, remind=True, skip=None, budget=None)
         if remind and budget is None and _age(m["at"]) >= SETTLE_HOLD and MP.note_once(f"{kind}:{m['id']}", day):
             said.append(text)
 
-    todo = MP.unsettled(repo, pr)
+    # 账本自己都对不上的记录不拿去核对、更不结算（#512）：它写的是哪个 PR、哪个版本都不可信，等人核对账本
+    suspect = MP.review_ledger()[1]
+    todo = [m for m in MP.unsettled(repo, pr) if m["id"] not in suspect]
     deadline = None
     if budget is not None:
         if budget < MIN_TURN:
@@ -1400,7 +1404,8 @@ def reconcile_unsettled(repo=None, pr=None, remind=True, skip=None, budget=None)
                             "不要了就关掉 PR。")
         elif not (state == "CLOSED" or (state == "OPEN" and isinstance(now_head, str) and SHA40.fullmatch(now_head))):
             continue                                       # 状态或版本没读全：没有依据，不结算，下一轮再核对
-        elif any((h["repo"], str(h["pr"])) == (m["repo"], str(m["pr"])) and h["head"] != m["head"] for h in MP.handoffs()):
+        elif MP.handoff_problem() or any((h["repo"], str(h["pr"])) == (m["repo"], str(m["pr"])) and h["head"] != m["head"]
+                                         for h in MP.handoffs()):
             continue                                       # 交出登记的版本和账本里这次请求的版本对不上（第 8 轮审查 P1-02）：
             #                                                结果不明期间这个 PR 不会再登记新版本，对不上说明有一边坏了，不结算
         else:
@@ -1422,8 +1427,8 @@ BYPASS_NOTE = "PR 已合并，账本里没有合并执行器的记录（会话�
 def handed_before(r):
     """绕过记录里带上「合之前交出过没有、当时为什么没合」（#537）：例外经常浩点头后手动合的，和从没交出过的，是两回事。
     只按本机的交出记录写，证明不了常浩点没点过头。合并之后才有的记录不算。"""
-    a = MP.last_attempt(r["repo"], r["pr"])
-    if not a or not isinstance(a.get("at"), str) or (r["outcome_at"] and MP.merged_since(a["at"], r["outcome_at"])):
+    a = MP.last_attempt(r["repo"], r["pr"], before=r["outcome_at"])
+    if not a or not isinstance(a.get("at"), str):
         return {}
     return {"handed": {k: a.get(k) for k in ("at", "by", "head", "status", "why")}}
 
@@ -1503,7 +1508,8 @@ def auto_scan(rules, open_now, settled):
         record_bypasses(rules, settled, since)             # 2. 已合并却没经合并执行器的：留一条记录
     now_open = {(f["repo"], str(f["pr"])): f for f in open_now}
     hand, todo = {}, []                                    # todo：这一轮要试的 (仓库, 号, 版本, 交出登记)
-    for h in list(MP.handoffs()):                          # 3. 交出登记：确认 PR 关了、合了或有了新提交才作废（#260-P2-10）
+    for h in [] if broken else list(MP.handoffs()):        # 3. 交出登记：确认 PR 关了、合了或有了新提交才作废（#260-P2-10）；
+        #                                                     账本或登记有坏的就先不动它，那是核对账本要用的对照（#512）
         key = (h["repo"], str(h["pr"]))
         f = now_open.get(key)
         if f is None or f["head_sha"] != h["head"]:         # 锁外快照可能早于交出，逐个核实后才能作废
@@ -1576,16 +1582,21 @@ def cmd_auto(ref, by, wait=0):
         res, stop = {}, None
         try:
             res = auto_once(name, pr, want, by)
-        except (Stop, MP.Rejected) as e:                   # Rejected：合并锁没等到，别的合并或巡视正在跑
+        except (Stop, MP.Rejected) as e:                   # Busy：合并锁没等到，别的合并或巡视正在跑；其余 Rejected 是文件坏了，等不好
             stop = e
-        soon = res.get("status") == "waiting" or isinstance(stop, MP.Rejected) or getattr(stop, "soon", False)
+        soon = res.get("status") == "waiting" or isinstance(stop, MP.Busy) or getattr(stop, "soon", False)
         if not soon or time.monotonic() >= deadline:
             break
         why = res.get("why") or str(stop)
         if why != told:
             print(f"{name}#{pr} 还不能合：{why}。在等，最多再等 {max(1, round((deadline - time.monotonic()) / 60))} 分钟。", flush=True)
             told = why
-        if not wait_ready(res.get("repo"), pr, want, begin, deadline):
+        ready = wait_ready(res.get("repo"), pr, want, begin, deadline)
+        if ready is None:
+            print(f"{name}#{pr} 推上去好一阵了还一项检查都没有，不等了：CI 没被触发，先看它为什么没跑（工作流文件、触发条件、有没有冲突），"
+                  f"处理好后再跑一次 merge_act.py auto {name}#{pr}@{want}。已登记的交出留着，合并官巡视时也会再试。")
+            return AUTO_EXIT["blocked"]
+        if not ready:
             break
     if stop:
         raise stop
@@ -1597,7 +1608,7 @@ def cmd_auto(ref, by, wait=0):
 
 def wait_ready(repo, pr, head, begin, deadline):
     """不拿锁，隔 WAIT_STEP 秒看一眼 PR，直到值得再交一次：CI 都跑完了、PR 换了版本或不再开着。
-    返回 False 表示不用再等：时间到了，或推上去好一阵了还一项检查都没有。还没读到过 PR（上次断网）的，歇一会儿就再交一次。"""
+    返回 False 表示时间到了；None 表示推上去好一阵了还一项检查都没有，再等也没用。还没读到过 PR（上次断网）的，歇一会儿就再交一次。"""
     step = float(os.environ.get("DT_MERGE_WAIT_STEP") or WAIT_STEP)
     while True:
         left = deadline - time.monotonic()
@@ -1617,7 +1628,7 @@ def wait_ready(repo, pr, head, begin, deadline):
         checks = p.get("statusCheckRollup") or []
         if not checks:
             if time.monotonic() - begin >= NO_CHECK_GRACE:
-                return False
+                return None
             continue
         if all(str(c.get("status") or "COMPLETED").upper() == "COMPLETED"
                and str(c.get("conclusion") or c.get("state") or "").upper() not in CHECK_WAIT | {""} for c in checks):
@@ -1997,8 +2008,15 @@ def ask_return(card):
     update_cards(mark)
 
 
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        """参数写错返回 1：argparse 默认的 2 在 auto 里是「已登记，等一会儿自己会好」（#538 审查 P3-01）。"""
+        self.print_usage(sys.stderr)
+        self.exit(1, f"参数不对：{message}\n")
+
+
 def main(argv=None):
-    a = argparse.ArgumentParser(description="飞书一句话合并：按常浩对卡片的回复合并或退回 PR")
+    a = Parser(description="飞书一句话合并：按常浩对卡片的回复合并或退回 PR")
     sub = a.add_subparsers(dest="cmd", required=True)
     sub.add_parser("cards")
     m = sub.add_parser("merge")
@@ -2037,7 +2055,7 @@ def main(argv=None):
         return with_merge_lock(cmd_return, a.ref, " ".join(a.reason))
     except Stop as e:
         if a.cmd in ("auto", "revert"):                  # 这两个不是从卡片来的，不套「再点一次」的说法
-            todo = e.todo.replace("{again}", "再跑一次同一条命令")      # 怎么办也要说（原来这两条命令只说了卡在哪、为什么）
+            todo = e.todo.replace("{again}", "再跑一次同一条命令").replace("{next}", "重新交出")      # 怎么办也要说（原来这两条命令只说了卡在哪、为什么）
             print((f"{a.ref.strip()} 没合并" if a.cmd == "auto" else "没撤回")      # 交出：说清是哪个 PR（第 5 轮审查 P3-01）
                   + f"：在『{e.step}』这一步{e.why}。{e.state}。" + (f"{todo}。" if todo else ""))
             return 1
