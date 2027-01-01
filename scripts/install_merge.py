@@ -143,8 +143,8 @@ def plan(ref):
         name = NEXT if staged else RULES
         if rules != current(name):
             todo[name] = rules
-    if rules is not None and not staged and current(NEXT) is not None:
-        todo[NEXT] = None                                   # 仓库里的规则和装着的范围一样了：待签的那份已经撤回，不能再让常浩去签
+    if rules is not None and not staged and current(NEXT) is not None and current(NEXT) != blob("origin/main", RULES):
+        todo[NEXT] = None                                   # main 上还是待签的这一版，就只是 --ref 指到了旧提交，不删（#540 审查 P3-04）。仓库里的规则和装着的范围一样了：待签的那份已经撤回，不能再让常浩去签
     return todo
 
 

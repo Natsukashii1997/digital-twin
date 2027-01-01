@@ -16,7 +16,7 @@ sys.path.insert(0, str(HERE))
 import merge_act as A  # noqa: E402
 import merge_policy as MP  # noqa: E402
 from test_merge_act import ACT, Fixture  # noqa: E402,F401
-from test_merge_auto import AutoTools  # noqa: E402
+from test_merge_auto import OFFICER, AutoTools  # noqa: E402
 
 MP_CLI = HERE.parent / "merge_policy.py"
 AT = "2026-11-07T09:00:00+08:00"
@@ -48,6 +48,8 @@ BROKEN = {
     "没合上、版本却没变": ("「没合上」缺依据", [intent(), row("started"), row("unsure"), row("not_merged", state_now="OPEN", head_now=HEAD)]),
     "没合上、版本不完整": ("「没合上」缺依据", [intent(), row("started"), row("unsure"), row("not_merged", state_now="OPEN", head_now=NEW[:9])]),
     "没合上、没写状态": ("「没合上」缺依据", [intent(), row("started"), row("not_merged")]),
+    "结果比要合还早": ("时间不对", [intent(), row("started"), row("merged", merge_commit="c" * 40, at="2025-11-07T09:00:00+08:00")]),
+    "网址坏得解析不了": ("仓库、PR 号、版本或链接对不上", [intent(url="https://[ithub.com/o/app/pull/5"), row("started")]),
     "记录号格式坏了": ("记录号格式不对", [intent(id="m_a"), row("started", id="m_a"), row("unsure", id="m_a")]),
 }
 # 执行器真会写出来的几种顺序：一种都不许误报
@@ -92,7 +94,17 @@ class Review(unittest.TestCase):
     def test_sound_sequences_are_not_reported(self):
         for rows in SOUND:
             self.put(rows)
-            self.assertEqual(MP.review_ledger(), ([], set()), rows)
+            self.assertEqual(MP.review_ledger(), ([], set(), []), rows)
+
+    def test_says_where_to_look(self):
+        """#540 审查 P2-03：说清是哪个文件的第几行、哪个 PR 的登记，不让人在一千多行里找。"""
+        self.put([intent(), row("started"), row("merget", merge_commit="c" * 40)])
+        self.assertIn("auto-merges.jsonl 第 3 行", MP.describe(MP.status()))
+        self.put([intent()])
+        (self.dir / "handoffs.json").write_text(json.dumps({"handoffs": [{"repo": "o/app", "pr": "7"}]}))
+        said = MP.describe(MP.status())
+        self.assertIn("handoffs.json 里 o/app#7 的登记", said)
+        self.assertNotIn("auto-merges.jsonl 第", said)
 
     def test_result_cannot_change_what_was_merged(self):
         """结果行里夹带的仓库、PR 号、版本覆盖不了「要合」：结果不明的还是原来那个 PR。"""
@@ -186,6 +198,51 @@ class Entries(AutoTools, unittest.TestCase):
         self.nothing_sent("交出登记缺版本")
         self.assertEqual((self.events(), self.handoffs()), (["intent"], hand))
         self.assertIn("交出登记有 1 条缺项或写坏", self.cli(MP_CLI, "status").stdout)
+
+    def test_lost_result_is_not_settled(self):
+        """#540 审查 P2-02：结果那一行的记录号坏了、或整行读不出，「要合」看着就像没有结果。PR 在 GitHub 上已合并，也不能拿它记
+        「已合并、来源不明」：那样撤回口令从此不能用，人修好坏行之后账本反而前后矛盾。"""
+        self.sign()
+        self.unsettled_pr(7, "m-7", AT, state="MERGED", mergeCommit={"oid": "c" * 40})
+        hand = [{"repo": "o/app", "pr": "7", "head": "7" * 40, "by": "会话", "at": AT}]
+        rows = [intent(id="m-7", pr="7", head="7" * 40, url="https://github.com/o/app/pull/7"), row("started", id="m-7")]
+        for bad in (json.dumps({"schema": "x", "at": AT, "event": "merged", "id": "m-8", "merge_commit": "c" * 40}), '{"event": "merged", "id": "m-7'):
+            self.rows(rows)
+            with (self.dir / "auto-merges.jsonl").open("a") as fh:
+                fh.write(bad + "\n")
+            (self.dir / "handoffs.json").write_text(json.dumps({"handoffs": hand}))
+            self.auto()
+            self.scan()
+            got = (self.dir / "auto-merges.jsonl").read_text(encoding="utf-8").split("\n")
+            self.assertEqual((len(got), got[2], self.handoffs()), (4, bad, hand))               # 一行没多记，登记没动
+
+    def test_broken_quiet_time_does_not_reopen_revert(self):
+        """#540 审查 P2-01：撤回那几行的时间坏了，说不准上次是不是刚开过：停下让人核对，不再开第二个撤回 PR。"""
+        self.sign()
+        self.auto()
+        (self.fake / "revert_fail").write_text("x")
+        self.cli(ACT, "revert", "app#5")
+        sent = [c for c in self.calls() if c[:2] == ["pr", "revert"]]
+        book = self.book()
+        self.assertEqual((book[-1]["event"], len(sent)), ("revert_unsure", 1))
+        quiet = {**book[-1], "event": "revert_quiet"}
+        for name, rows in {"请求那行": [*book[:-1], {**book[-1], "at": "2026-11-37T10:00:00+08:00"}],
+                           "静默那行": [*book, {**quiet, "at": "2026-11-37T10:00:00+08:00"}]}.items():
+            self.rows(rows)
+            r = self.cli(ACT, "revert", "app#5", env={"DT_NOW": "2026-11-08T10:00:00+08:00"})
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            self.assertIn("说不准以前开没开过撤回 PR", r.stdout, name)
+            self.assertEqual([c for c in self.calls() if c[:2] == ["pr", "revert"]], sent, name)
+
+    def test_pr_without_head_keeps_its_handoff(self):
+        """#512 第 4 种：GitHub 给的 PR 没带版本号。交出登记核实不了就留着，也不合。"""
+        self.sign()
+        hand = [{"repo": "o/app", "pr": "5", "head": self.head, "by": "会话", "at": AT}]
+        self.dir.mkdir(exist_ok=True)
+        (self.dir / "handoffs.json").write_text(json.dumps({"handoffs": hand}))
+        self.update_pr(headRefOid=None)
+        self.assertIn("缺完整版本", self.cli(OFFICER, "scan").stdout)
+        self.assertEqual((self.handoffs(), self.merges_called(), self.state()), (hand, [], "OPEN"))
 
     # ---------- 卡片合并、退回留言的期限（#284） ----------
 

@@ -344,14 +344,20 @@ def append(rec):
 
 def lines(path=None):
     """账本原样的每一行（坏行跳过并计数）。返回 (记录列表, 坏行数)。path：读别处的账本（日报取数、测试）。"""
-    out, bad = [], 0
+    got = _rows(path)
+    return [r for _, r in got if r is not None], sum(r is None for _, r in got)
+
+
+def _rows(path=None):
+    """账本逐行：[(第几行, 记录)]，读不出的行记录是 None。"""
+    out = []
     try:
         raw = (path or ledger_path()).read_bytes()
     except FileNotFoundError:
-        return out, bad
+        return out
     # 先按字节 \n 切行、再逐行解码（#509 第 5、6 轮审查）：splitlines 会把 JSON 字符串里原样保留的 U+2028 等也当成换行，
     # 标题里带它的「要合」就被拆成两行坏行；整本先解码的话，最后一行断在半个汉字上就整本读不出来。解不了码的行算坏行。
-    for chunk in raw.split(b"\n"):
+    for no, chunk in enumerate(raw.split(b"\n"), 1):
         if not chunk.strip():
             continue
         try:
@@ -363,10 +369,10 @@ def lines(path=None):
             if r["event"] == "intent" and not (isinstance(r.get("repo"), str) and isinstance(r.get("pr"), (str, int))
                                                and not isinstance(r.get("pr"), bool) and isinstance(r.get("head"), str)):
                 raise ValueError
-            out.append(r)
+            out.append((no, r))
         except ValueError:                                 # UnicodeDecodeError 也是 ValueError
-            bad += 1
-    return out, bad
+            out.append((no, None))
+    return out
 
 
 def merges(path=None):
@@ -419,19 +425,22 @@ def _basis_ok(r, intent):
 
 
 def review_ledger(path=None):
-    """把账本从头到尾对一遍（#509 第 7 轮审查、#512），返回 (问题列表, 对不上的记录号集合)。
+    """把账本从头到尾对一遍（#509 第 7 轮审查、#512），返回 (问题列表, 对不上的记录号集合, 有问题的是第几行)。
+    集合里有 None：有的坏行说不出是哪条记录的（读不出、缺记录号、找不到「要合」），哪条记录少了结果都可能（#540 审查 P2-02）。
     每一种问题都可能是某次已经发出的合并请求，账本里却看不出它结果不明。改成另一个前后自洽的合法值、整条记录被删掉而又
     没有别的证据的，查不出来（见文件开头）。按文件里的先后看：执行器总是先记「要合」，再记请求起点（至多一次），再记结果。"""
-    recs, bad = lines(path)
-    intents, started, results, suspect = {}, set(), {}, set()
+    intents, started, results, suspect, where, last = {}, set(), {}, set(), [], {}
     n = collections.Counter()
 
     def flag(kind, mid=None):
         n[kind] += 1
-        if isinstance(mid, str):
-            suspect.add(mid)
+        suspect.add(mid)
+        where.append(no)
 
-    for r in recs:
+    for no, r in _rows(path):
+        if r is None:
+            flag("bad")
+            continue
         event, mid = r["event"], r.get("id") or None
         if event not in EVENTS:
             flag("event", mid)
@@ -451,9 +460,11 @@ def review_ledger(path=None):
             intents[mid] = r
         elif event == "started" or event in DONE or event in REVERT_EVENTS:
             if mid not in intents:
-                flag("orphan", mid)
+                flag("orphan")                              # 这个记录号本身可能就是坏的：说不出是哪条
                 continue
             own = intents[mid]
+            if time_ok(r.get("at")) and time_ok(own.get("at")) and _when(r["at"]) < _when(own["at"]) - CLOCK_SLACK:
+                flag("time", mid)                           # 结果比「要合」还早
             if any(k in r and str(r[k]) != str(own.get(k)) for k in ("repo", "pr", "head")):
                 flag("who", mid)
             if event == "started":
@@ -462,16 +473,25 @@ def review_ledger(path=None):
                 started.add(mid)
             elif event in DONE:
                 results.setdefault(mid, []).append(event)
+                last[mid] = no
                 if event == "not_merged" and not _basis_ok(r, own):
                     flag("basis", mid)
     for mid, seq in results.items():
+        no = last[mid]
         if not (len(seq) == 1 or (len(seq) == 2 and seq[0] == "unsure" and seq[1] in ("merged_unknown", "not_merged"))):
             flag("clash", mid)
-    say = (("no_id", "条「要合」缺记录号"), ("dup", "个记录号重复"), ("id", "个记录号格式不对"),
+    say = (("bad", "行读不出"), ("no_id", "条「要合」缺记录号"), ("dup", "个记录号重复"), ("id", "个记录号格式不对"),
            ("odd", "条「要合」的仓库、PR 号、版本或链接对不上"), ("orphan", "条请求起点或结果找不到它的「要合」"),
            ("who", "条结果写的仓库、PR 号或版本和它的「要合」不一样"), ("order", "条请求起点重复或排在结果后面"),
            ("clash", "次合并的结果前后矛盾"), ("basis", "条「没合上」缺依据"), ("event", "行的事件名不认识"), ("time", "行的时间不对"))
-    return ([f"有 {bad} 行读不出"] if bad else []) + [f"有 {n[k]} {text}" for k, text in say if n[k]], suspect
+    return [f"有 {n[k]} {text}" for k, text in say if n[k]], suspect, sorted(set(where))
+
+
+CLOCK_SLACK = dt.timedelta(minutes=5)                       # 本机对时会往回拨一点
+
+
+def _when(stamp):
+    return dt.datetime.fromisoformat(stamp)
 
 
 def ledger_problem(path=None):
@@ -495,7 +515,10 @@ def intent_ok(r):
     if not isinstance(url, str) or not url.lower().startswith("http"):
         return True                                        # 旧记录没写网址、测试替身的网址：不核对
     # 仓库名不分大小写（GitHub 和名册写法可能不同，第 9 轮审查 P2-03）：不然执行器会写出一条下次自己判不合格的「要合」
-    parts = urllib.parse.urlsplit(url).path.strip("/").split("/")
+    try:
+        parts = urllib.parse.urlsplit(url).path.strip("/").split("/")
+    except ValueError:                                      # 网址坏得解析不了（https://[ithub.com/…）
+        return False
     return len(parts) == 4 and "/".join(parts[:2]).lower() == repo.lower() and parts[2] == "pull" and parts[3] == pr
 
 
@@ -695,6 +718,21 @@ def handoff_problem():
     return f"交出登记有 {broken} 条缺项或写坏" if broken else None
 
 
+def problem_places():
+    """账本、交出登记的问题在哪个文件的哪里，给去核对的人看（#540 审查 P2-03）。"""
+    out, where = [], review_ledger()[2]
+    if where:
+        out.append(f"{ledger_path()} 第 {'、'.join(map(str, where[:10]))} 行" + (f" 等 {len(where)} 行" if len(where) > 10 else ""))
+    try:
+        broken = [h for h in _handoff_doc()["handoffs"] if not handoff_ok(h)]
+    except Rejected:
+        broken = [None]
+    if broken:
+        named = [f"{h.get('repo') or '?'}#{h.get('pr') or '?'}" if isinstance(h, dict) else "认不出是哪个 PR 的" for h in broken]
+        out.append(f"{home() / 'handoffs.json'} 里 {'、'.join(named[:10])} 的登记")
+    return out
+
+
 def _same_pr(h, repo, pr):
     return isinstance(h, dict) and (h.get("repo"), str(h.get("pr"))) == (repo, str(pr))
 
@@ -767,7 +805,7 @@ def status(rules=None):
             "owner": (rules.get("act") or {}).get("owner"), "exclude": sorted((rules.get("act") or {}).get("exclude") or {}), "daily_cap": conf.get("daily_cap"),
             "merged_today": merged_count(day), "handoffs": waiting,
             "unsettled": [{k: m.get(k) for k in ("id", "repo", "pr", "head", "at", "status")} for m in unsettled()],
-            "ledger": str(ledger_path()), "bad_lines": lines()[1], "ledger_problem": ledger_problem()}
+            "ledger": str(ledger_path()), "bad_lines": lines()[1], "ledger_problem": ledger_problem(), "problem_places": problem_places()}
 
 
 def describe(st):
@@ -795,7 +833,7 @@ def describe(st):
                    "还开着的话不会自己放开，要合就推一个新提交再重新交出")
     if st.get("ledger_problem"):                            # 账本不完整：按策略合并、卡片合并都不发新的请求（#509）
         out.append(f"⚠️ 合并账本不完整（{st['ledger_problem']}），按策略合并和卡片合并都暂停发新的合并请求，只读核对照做。"
-                   f"请在电脑上交给 Claude 会话核对：{st['ledger']}")
+                   f"请在电脑上交给 Claude 会话核对：{'；'.join(st.get('problem_places') or [st['ledger']])}")
     elif st["bad_lines"]:
         out.append(f"账本有 {st['bad_lines']} 行读不出来：{st['ledger']}")
     return "\n".join(out)

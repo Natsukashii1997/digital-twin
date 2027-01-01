@@ -140,11 +140,15 @@ class Stop(Exception):
         super().__init__(why)
         self.why, self.todo, self.state, self.verdict, self.step, self.soon = why, todo, state, verdict, STEP[0], soon
 
+    def how(self, again, then="重新交出"):
+        """怎么办那一句，占位都换好。"""
+        return self.todo.replace("{again}", again).replace("{next}", then)
+
 
 def fail_text(verb, e):
     again = "再点一次合并" if verb == "merge" else "再说一次「退回 原因」"
     head = e.verdict or ("没合并" if verb == "merge" else "没退回")
-    return f"{head}：在『{e.step}』这一步{e.why}。{e.state}。{e.todo.replace('{again}', again).replace('{next}', '会有新卡片')}。"
+    return f"{head}：在『{e.step}』这一步{e.why}。{e.state}。{e.how(again, '会有新卡片')}。"
 
 
 def clip(text, n=80):
@@ -1204,7 +1208,7 @@ def auto_try(repo, pr, by, rules, want=None, register=True):
             tail = (f"已登记交出，条件满足就合：合并官每轮巡视会再试（夜里不巡）；想当场等到合上，{again} --wait。"
                     "PR 有新提交要重新交出。" if ready else "")
         else:
-            todo = e.todo.replace("{again}", again).replace("{next}", "重新交出")
+            todo = e.how(again)
             tail = (f"干等不会好，要先处理：{todo or '按上面这句处理，之后' + again}。" if register else "")
             tail += "已登记交出，处理好后合并官巡视时也会再试；PR 有新提交要重新交出。" if ready and register else ""
         return _res("waiting" if e.soon else "blocked", f"{ref}@{head[:7]} 现在还不能合：在『{e.step}』这一步{e.why}。{tail}",
@@ -1345,6 +1349,9 @@ def reconcile_unsettled(repo=None, pr=None, remind=True, skip=None, budget=None)
     # 账本自己都对不上的记录不拿去核对、更不结算（#512）：它写的是哪个 PR、哪个版本都不可信，等人核对账本
     suspect = MP.review_ledger()[1]
     todo = [m for m in MP.unsettled(repo, pr) if m["id"] not in suspect]
+    # 有坏行说不出是哪条记录的（这条「没有结果」可能就是它的结果坏了），或交出登记有坏的：只看不记，登记也不动，
+    # 那是核对要用的对照（#540 审查 P2-02、P3-02）
+    hold = None in suspect or bool(MP.handoff_problem())
     deadline = None
     if budget is not None:
         if budget < MIN_TURN:
@@ -1385,7 +1392,9 @@ def reconcile_unsettled(repo=None, pr=None, remind=True, skip=None, budget=None)
         if not isinstance(after, dict) or not (commit is None or isinstance(commit, dict)):
             continue                                       # 读回来的样子不对（#509 审查 P3）：没有依据，不结算，下一轮再核对
         state, now_head = after.get("state"), after.get("headRefOid")
-        if state == "MERGED":
+        if state == "MERGED" and hold:
+            continue
+        elif state == "MERGED":
             MP.drop_handoff(m["repo"], m["pr"])            # 先作废交出登记、再记结果（第 4 轮审查 P1-01）
             MP.append({"event": "merged_unknown", "id": m["id"], "head_now": now_head,
                        "merge_commit": (after.get("mergeCommit") or {}).get("oid")})
@@ -1404,7 +1413,7 @@ def reconcile_unsettled(repo=None, pr=None, remind=True, skip=None, budget=None)
                             "不要了就关掉 PR。")
         elif not (state == "CLOSED" or (state == "OPEN" and isinstance(now_head, str) and SHA40.fullmatch(now_head))):
             continue                                       # 状态或版本没读全：没有依据，不结算，下一轮再核对
-        elif MP.handoff_problem() or any((h["repo"], str(h["pr"])) == (m["repo"], str(m["pr"])) and h["head"] != m["head"]
+        elif hold or any((h["repo"], str(h["pr"])) == (m["repo"], str(m["pr"])) and h["head"] != m["head"]
                                          for h in MP.handoffs()):
             continue                                       # 交出登记的版本和账本里这次请求的版本对不上（第 8 轮审查 P1-02）：
             #                                                结果不明期间这个 PR 不会再登记新版本，对不上说明有一边坏了，不结算
@@ -1814,7 +1823,7 @@ def _adopt_revert(repo, pr, hit, path, main, orig, again):
     if not again.get("quiet_at"):
         MP.append({"event": "revert_quiet", "id": hit["id"], "repo": repo, "pr": str(pr)})
         raise Stop("上一次开撤回 PR 没留下结果，GitHub 上还找不到它；刚确认本机已经没有那次请求的进程", wait)
-    if _age(again["quiet_at"]) < SETTLE_HOLD:
+    if not MP.time_ok(again["quiet_at"]) or _age(again["quiet_at"]) < SETTLE_HOLD:       # 时间坏了算不出过了多久：当还没到
         raise Stop("上一次开撤回 PR 结果不明，GitHub 上还找不到它", wait)
     return None
 
@@ -1843,6 +1852,9 @@ def cmd_revert(ref, reason):
         hit = MP.find_merged(repo, pr)
         if not hit:
             raise Stop(f"账本里没有按策略合并过 {name}#{pr}（只撤回合并执行器按策略合的，有接口回执为证的）", "")
+        if hit["id"] in MP.review_ledger()[1]:              # 上次开没开过撤回 PR 都说不准，再开可能重复（#540 审查 P2-01）
+            raise Stop(f"账本里 {name}#{pr} 这条记录（{hit['id']}）对不上，说不准以前开没开过撤回 PR",
+                       "在电脑上交给 Claude 会话核对账本（merge_policy.py status），改好后{again}")
         path, main = project_of(repo)
         rev = hit.get("revert")
         if rev:
@@ -2055,7 +2067,7 @@ def main(argv=None):
         return with_merge_lock(cmd_return, a.ref, " ".join(a.reason))
     except Stop as e:
         if a.cmd in ("auto", "revert"):                  # 这两个不是从卡片来的，不套「再点一次」的说法
-            todo = e.todo.replace("{again}", "再跑一次同一条命令").replace("{next}", "重新交出")      # 怎么办也要说（原来这两条命令只说了卡在哪、为什么）
+            todo = e.how("再跑一次同一条命令")      # 怎么办也要说（原来这两条命令只说了卡在哪、为什么）
             print((f"{a.ref.strip()} 没合并" if a.cmd == "auto" else "没撤回")      # 交出：说清是哪个 PR（第 5 轮审查 P3-01）
                   + f"：在『{e.step}』这一步{e.why}。{e.state}。" + (f"{todo}。" if todo else ""))
             return 1
