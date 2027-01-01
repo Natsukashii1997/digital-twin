@@ -36,15 +36,20 @@
                       另有 bypass（PR 已合并但没经合并执行器）单行记录；名册历史读不到、核对不了合并那一刻在不在覆盖里的
                       先记 bypass_unknown（待核实），以后读到了结算成 bypass 或 bypass_cleared（不算绕过）（#491）。
   roster-history.json 名册各版本的项目列表缓存（按 GitHub 上名册文件的提交号存，版本不会变，读过就不再读，#491）。
+  attempts.jsonl      每次交出没合成的结果，只追加（#537）：谁、哪个版本、卡在哪一步、为什么。只给人和绕过记录看，不参与任何判断。
+  rules-v*-*.json     换上新规则之前的旧规则备份（见 _record_sign）。
   handoffs.json       交出登记：会话调 merge_act.py auto 时记下「仓库、PR、完整 HEAD、谁、什么时候」。绑定版本：之后 PR 有新提交，登记作废
                       （合并官确认 PR 关了、合了或换了版本才作废；只是没列出来的不算）。
   auto.lock           合并锁：按策略合并、合并官巡视一次只跑一个（上限判断和写账本在同一把锁里），一轮可能占几分钟。
   policy.lock         开关锁：只在读改写 policy.json 的那一下持有。开、关不等合并锁：巡视正跑着，「关自动合并」也立刻生效；
                       merge_act 在发合并命令之前再读一次开关。
 
+待签的新规则（#537）：改了授权范围的新版规则不直接覆盖 merge_rules.json（一盖上去旧签名就失效，签之前所有 PR 都停下发卡片），
+先放在同目录的 merge_rules.next.json。没签之前照旧按现在这版合；常浩发的口令对上新版的范围哈希，sign 才把它换上并记签名。
+
 用法：
-  merge_policy.py status [--json]          现在开没开、有效没有、今天合了几个、等着的交出、结果不明的；没签时给出要发的口令
-  merge_policy.py sign --message-id <id>   按常浩那条私聊消息签并开启
+  merge_policy.py status [--json]          现在开没开、有效没有、今天合了几个、等着的交出、结果不明的；没签或有待签的新规则时给出要发的口令
+  merge_policy.py sign --message-id <id>   按常浩那条私聊消息签并开启；口令对上的是待签的新规则时，先换上新规则
   merge_policy.py off [--source 来源] [--reason 原因]
 """
 import argparse
@@ -150,6 +155,30 @@ def auto_conf(rules):
     return rules.get("auto") or {}
 
 
+def staged_path():
+    return mo.RULES.with_name(mo.RULES.stem + ".next.json")
+
+
+def staged_rules():
+    """待签的新规则（规则, 文件原文）；没有、或范围和现在这版一样（不用签）返回 (None, "")。读不出、缺字段抛 Rejected。"""
+    try:
+        text = staged_path().read_bytes().decode("utf-8")
+        rules = mo.parse_rules(text)
+        if not auto_conf(rules).get("tiers"):
+            raise ValueError("没有 auto 一节")
+    except FileNotFoundError:
+        return None, ""
+    except (OSError, ValueError, AttributeError) as e:
+        raise Rejected(f"待签的规则 {staged_path().name} 用不了（{type(e).__name__}：{e}），要人工核对")
+    return (None, "") if scope_sha(rules) == scope_sha(mo.load_rules()) else (rules, text)
+
+
+def scope_changes(old, new):
+    """两版规则的授权范围差在哪几项，给人看的。"""
+    a, b = scope(old), scope(new)
+    return [k for k in sorted(set(a) | set(b)) if a.get(k) != b.get(k)]
+
+
 # ---------- 策略记录 ----------
 
 def _empty_state():
@@ -229,14 +258,34 @@ def do_sign(message_id, rules=None):
     cmd = SIGN_TEXT.match((m.get("text") or "").strip(PUNCT))
     if not cmd:
         raise Rejected("这条消息不是开启口令（应为「开自动合并 <范围哈希前 12 位>」）")
+    said = cmd.group(1).lower()
+    if said == scope_sha(rules)[:12]:
+        return _record_sign(message_id, m, rules)
+    nxt = staged_rules()[0]
+    if nxt is None or said != scope_sha(nxt)[:12]:
+        raise Rejected(f"哈希对不上：现在的授权范围是 {scope_sha(rules)[:12]}" + (f"，待签的新规则是 {scope_sha(nxt)[:12]}" if nxt else "")
+                       + f"，口令里是 {said}（规则改过，或抄错了）")
+    with locked():                                    # 口令对上待签的新规则：等正跑着的巡视、合并按旧规则做完再换，锁里重读重核
+        nxt, text = staged_rules()
+        if nxt is None or said != scope_sha(nxt)[:12]:
+            raise Rejected("待签的新规则刚刚变了，和口令对不上；先看状态里现在的口令")
+        return _record_sign(message_id, m, nxt, text)
+
+
+def _record_sign(message_id, m, rules, text=None):
+    """记签名并开启。text 是待签规则的文件原文：先备份旧规则、换上新规则，再写签名。中间断了的话是新规则配旧签名，
+    哈希对不上，按没生效处理（发卡片），不会拿旧签名放行新范围；同一句口令再签一次就接上。换规则时调用方持合并锁。"""
     sha = scope_sha(rules)
-    if cmd.group(1).lower() != sha[:12]:
-        raise Rejected(f"哈希对不上：现在的授权范围是 {sha[:12]}，口令里是 {cmd.group(1).lower()}（规则改过，或抄错了）")
     with locked(10, "policy.lock"):
         d = load_state()
         if message_id in (d.get("used_messages") or {}):
             raise Rejected("这条飞书消息已经用过：一条消息只开一次，要再开请常浩再说一次")
         at = mo.now()
+        if text is not None:
+            old = mo.load_rules()
+            _write(home() / f"rules-v{old['version']}-{scope_sha(old)[:12]}.json", mo.RULES.read_text(encoding="utf-8"))
+            _write(mo.RULES, text)
+            staged_path().unlink()
         d.setdefault("used_messages", {})[message_id] = {"at": at, "purpose": "开自动合并"}
         d["signature"] = {"type": POLICY_TYPE, "scope_sha256": sha, "rules_version": rules["version"],
                           "message_id": message_id, "open_id": m.get("sender_open_id"), "signed_at": at}
@@ -471,10 +520,11 @@ def coverage_timeline(rules, signed_at):
 
 def _roster_list(v):
     """是不是一份能用的名册项目列表：列表、每项是对象；category 必须有、是字符串（覆盖判断靠它，缺了不能当空值）；
-    EXEC_FIELDS 里别的字段可以没有（没登记 GitHub 的项目就没有 github），有就得是字符串或 null（#498 审查 P2-05）。"""
+    EXEC_FIELDS 里别的字段可以没有（没登记 GitHub 的项目就没有 github），有就得是字符串或 null（#498 审查 P2-05）；
+    required_checks 不看：它不影响当时在不在覆盖里，用它的地方（mo.roster_checks）自己核写法。"""
     return isinstance(v, list) and all(
         isinstance(p, dict) and isinstance(p.get("category"), str)
-        and all(isinstance(p.get(k), (str, type(None))) for k in mo.EXEC_FIELDS) for p in v)
+        and all(isinstance(p.get(k), (str, type(None))) for k in mo.EXEC_FIELDS if k != "required_checks") for p in v)
 
 
 def covered_at(timeline, repo, stamp):
@@ -502,6 +552,42 @@ def unknown_bypasses():
         elif r["event"] in ("bypass", "bypass_cleared"):
             out.pop(key, None)
     return out
+
+
+# ---------- 没合成的交出（#537） ----------
+
+def attempts_path():
+    return home() / "attempts.jsonl"
+
+
+def note_attempt(rec):
+    """记一次没合成的交出。只是给人看的旁注：写不进去不影响交出本身的结论。"""
+    line = json.dumps({"at": mo.now(), **rec}, ensure_ascii=False, sort_keys=True) + "\n"
+    try:
+        home().mkdir(parents=True, exist_ok=True, mode=0o700)
+        fd = os.open(str(attempts_path()), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        try:
+            os.write(fd, line.encode("utf-8"))
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
+def last_attempt(repo, pr):
+    """这个 PR 最近一次没合成的交出；没有、读不出返回 None。坏行跳过。"""
+    try:
+        raw = attempts_path().read_bytes()
+    except OSError:
+        return None
+    for chunk in reversed(raw.split(b"\n")):
+        try:
+            r = json.loads(chunk.decode("utf-8"))
+        except ValueError:
+            continue
+        if isinstance(r, dict) and (r.get("repo"), str(r.get("pr"))) == (repo, str(pr)):
+            return r
+    return None
 
 
 # ---------- 交出登记 ----------
@@ -581,7 +667,12 @@ def status(rules=None):
         waiting = handoffs()
     except Rejected as e:
         waiting, why = [], why or str(e)
-    return {"active": ok, "why": why, "signature": sig, "scope_sha256": scope_sha(rules), "rules_version": rules["version"],
+    try:
+        nxt, staged_why = staged_rules()[0], ""
+    except Rejected as e:
+        nxt, staged_why = None, str(e)
+    staged = nxt and {"rules_version": nxt["version"], "scope_sha256": scope_sha(nxt), "changes": scope_changes(rules, nxt)}
+    return {"staged": staged, "staged_problem": staged_why, "active": ok, "why": why, "signature": sig, "scope_sha256": scope_sha(rules), "rules_version": rules["version"],
             "tiers": conf.get("tiers") or [], "repos": sorted(r.split("/")[-1] for r in mo.covered_repos(rules)),
             "owner": (rules.get("act") or {}).get("owner"), "exclude": sorted((rules.get("act") or {}).get("exclude") or {}), "daily_cap": conf.get("daily_cap"),
             "merged_today": merged_count(day), "handoffs": waiting,
@@ -601,6 +692,12 @@ def describe(st):
             out.append(f"要开：常浩在猛鬼兽私聊发「开自动合并 {st['scope_sha256'][:12]}」，范围是 {'、'.join(st['tiers'])}，"
                        f"覆盖名册里 {st['owner']} 的全部活跃项目，新项目进名册就算（进名册的 PR 要常浩回一次合并；现在是 {'、'.join(st['repos'])}"
                        + (f"；不含 {'、'.join(st['exclude'])}" if st["exclude"] else "") + f"），每天最多 {st['daily_cap']} 个。")
+    if st.get("staged"):
+        n = st["staged"]
+        out.append(f"有一版待签的新规则 v{n['rules_version']}（授权范围变了：{'、'.join(n['changes'])}）。没签之前照旧按现在这版来；"
+                   f"要启用：常浩在猛鬼兽私聊发「开自动合并 {n['scope_sha256'][:12]}」。")
+    elif st.get("staged_problem"):
+        out.append(f"⚠️ {st['staged_problem']}")
     for h in st["handoffs"]:
         out.append(f"等着合：{h['repo']}#{h['pr']}@{h['head'][:7]}（{h['by']} {h['at'][:16]} 交出）")
     for m in st["unsettled"]:
