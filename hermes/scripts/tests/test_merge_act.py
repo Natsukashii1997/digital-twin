@@ -149,6 +149,30 @@ if args[:1] == ["api"] and any("/check-runs?" in a for a in args):   # 某个提
     print(json.dumps({"total_count": len(found), "check_runs": [
         {"name": name, "status": str(c.get("status") or "COMPLETED").lower(), "conclusion": str(c.get("conclusion") or "").lower() or None,
          "app": {"id": 15368, "slug": "github-actions"}} for c in found]})); sys.exit(0)
+if args[:1] == ["api"] and any("/compare/" in a or ("/pulls/" in a and "/files?" in a) for a in args):   # 分叉点、改动文件清单（#488）：
+    # 从「GitHub」裸仓库真算；不记进 calls.jsonl。files_fail 里写报错原文：这两个接口都照那句话报错
+    from urllib.parse import parse_qs
+    if (root / "files_fail").exists():
+        sys.stderr.write((root / "files_fail").read_text().strip() + "\n"); sys.exit(1)
+    def bare(*a):
+        return subprocess.run(["git", "--git-dir", (root / "repo_git").read_text().strip(), *a], capture_output=True, text=True, check=True).stdout
+    spec = next(a for a in args if a.startswith("repos/")).split("/")
+    if spec[3] == "compare":
+        print(json.dumps({"sha": bare("merge-base", *spec[4].split("...")).strip()})); sys.exit(0)
+    p = json.loads((root / "prs.json").read_text(encoding="utf-8"))[spec[1] + "/" + spec[2]][spec[4]]
+    span, q, out = p["baseRefOid"] + "..." + p["headRefOid"], parse_qs(spec[5].split("?")[1]), []
+    parts = bare("diff", "-M", "--name-status", "-z", span).split("\0")
+    while parts and parts[0]:
+        kind, old = parts.pop(0), None
+        if kind[0] == "R":
+            old = parts.pop(0)
+        name = parts.pop(0)
+        gone = 0 if kind[0] == "A" else int(bare("diff", "--no-renames", "--numstat", span, "--", old or name).split()[1]) if not old else 0
+        ref = p["baseRefOid"] if kind[0] == "D" else p["headRefOid"]      # 删掉的文件，真接口给的是改之前那一版的号
+        out.append({"filename": name, "status": {"A": "added", "D": "removed", "R": "renamed"}.get(kind[0], "modified"), "deletions": gone,
+                    "contents_url": "https://api.github.com/repos/x/contents/" + name + "?ref=" + ref, **({"previous_filename": old} if old else {})})
+    per, page = int(q["per_page"][0]), int(q["page"][0])
+    print(json.dumps(out[(page - 1) * per:page * per])); sys.exit(0)
 with open(root / "calls.jsonl", "a", encoding="utf-8") as f:
     f.write(json.dumps(args, ensure_ascii=False) + "\n")
 def hang(name):

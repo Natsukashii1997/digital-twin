@@ -87,7 +87,7 @@ class Evaluate(unittest.TestCase):
         执行方设置、项目名册、CI 工作流、保护基线这些按路径的例外全部放开。v2、v3 的整张表见 test_v4_keeps_shared_sensitive_lists。"""
         def tier(path):
             return mo.tier_of("o/digital-twin", [path], RULES)
-        for path in ("ops/self_check.py", "a/b.plist", "src/tokens.css", ".env.local", "x/id.pem", "a/secret_store.py",
+        for path in ("ops/self_check.py", "a/b.plist", "src/tokens.ts", ".env.local", "x/id.pem", "a/secret_store.py",
                      "a/credentials.json", "a/password_reset.py", "hermes/scripts/custody_ledger.py"):
             self.assertEqual(tier(path), "L3", path)
         for path in ("hermes/scripts/merge_officer.py", "hermes/scripts/merge_policy.py", "hermes/scripts/merge_rules.json",
@@ -240,7 +240,7 @@ class Replay(unittest.TestCase):
                 {"repo": "o/app", "pr": "3", "head_sha": A, "source": "live", "outcome": mo.MERGED, "outcome_head": A}]
         fx = {("o/app", "1", A): f1, ("o/app", "2", A): f2}          # 第 3 条没记状态，跳过
         new = json.loads(json.dumps(RULES))
-        new["version"] = "5"
+        new["version"] = "6"
         new["return_when"]["missing_closes"] = False
         before, after, changed = mo.replay(rows, fx, RULES, new)
         self.assertEqual((before["L0"]["live"]["agree"], before["L0"]["live"]["n"]), (1, 2))
@@ -288,7 +288,7 @@ class Cli(unittest.TestCase):
         self.assertEqual((r.returncode, r.stdout), (0, ""), r.stderr)       # 成功不输出
         rows = self.ledger()
         self.assertEqual([(x["pr"], x["tier"], x["suggestion"], x["rules_version"]) for x in rows],
-                         [("1", "L0", mo.MERGE, "4"), ("2", "L3", mo.ASK, "4")])
+                         [("1", "L0", mo.MERGE, "5"), ("2", "L3", mo.ASK, "5")])
         self.assertEqual(self.run_cli("scan").returncode, 0)
         self.assertEqual(len(self.ledger()), 2)                               # 同一个 HEAD 不重复判
         self.prs({"o/app": [pr(1, B), pr(2, A, paths=("ops/x.sh",))]})       # PR 1 又推了提交
@@ -347,13 +347,13 @@ class Cli(unittest.TestCase):
         self.prs({"o/app": [pr(1, A, state="MERGED", body="")]})
         self.run_cli("backfill")
         new = json.loads((HERE.parent / "merge_rules.json").read_text(encoding="utf-8"))
-        new["version"] = "5"
+        new["version"] = "6"
         new["return_when"]["missing_closes"] = False
         p = self.tmp / "v4.json"
         p.write_text(json.dumps(new, ensure_ascii=False), encoding="utf-8")
         r = self.run_cli("replay", "--rules", str(p))
         self.assertEqual(r.returncode, 0, r.stdout)
-        self.assertIn("v4 → v5", r.stdout)
+        self.assertIn("v5 → v6", r.stdout)
         self.assertIn("0/1（0%） | 1/1（100%）", r.stdout)
         self.assertIn("o/app#1（合并）：L0 退回 → L0 建议合并", r.stdout)
         self.assertEqual(len(self.ledger()), 1)                              # 回放只读，不改记录

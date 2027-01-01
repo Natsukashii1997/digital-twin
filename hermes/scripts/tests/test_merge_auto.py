@@ -286,7 +286,7 @@ class Auto(AutoTools, unittest.TestCase):
         self.assertEqual((started["event"], started["id"], started["limit"]), ("started", intent["id"], 60.0))   # 请求的起止都有记录
         self.assertEqual(done["ended"], {"how": "自己退出", "exit": 0})
         for key, want in (("repo", "o/app"), ("pr", "5"), ("title", "PR 5"), ("head", self.head), ("base", self.base),
-                          ("tier", "L0"), ("rules_version", "4"), ("suggestion", mo.MERGE), ("checks", ["test"]),
+                          ("tier", "L0"), ("rules_version", "5"), ("suggestion", mo.MERGE), ("checks", ["test"]),
                           ("identity", "owner-gh")):
             self.assertEqual(intent[key], want, key)
         self.assertEqual(intent["auth"], {"type": "owner_approved_policy", "scope_sha256": MP.scope_sha(self.rules_now()),

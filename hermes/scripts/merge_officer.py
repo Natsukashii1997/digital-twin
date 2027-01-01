@@ -48,6 +48,7 @@ import urllib.parse
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
+import merge_decided  # noqa: E402  登记表的改动要不要问（#488）
 import netwait  # noqa: E402  唤醒后先等网络（P9）
 
 HERE = Path(__file__).resolve().parent
@@ -200,10 +201,19 @@ def merge_sensitive(rules, name):
     return rules["sensitive"] + rules.get("repo_sensitive", {}).get(name, [])
 
 
+def sensitive_paths(repo, paths, rules):
+    """paths 里碰敏感路径的。规则里的 merge_safe_names（v5，#488）是设计变量、用量图表这类名字带 token 的文件名（只比文件名、
+    整个对上、分大小写）：只把名字里的 token 这个词去掉再判，所在目录和名字里的其他敏感词（secret、credential）照拦。"""
+    sens, safe = merge_sensitive(rules, repo.split("/")[-1]), rules.get("merge_safe_names") or []
+
+    def judged(p):
+        head, slash, base = p.rpartition("/")
+        return head + slash + re.sub("tokens?", "x", base, flags=re.I) if any(re.fullmatch(rx, base) for rx in safe) else p
+    return [p for p in paths if _any(sens, judged(p))]
+
+
 def tier_of(repo, paths, rules):
-    name = repo.split("/")[-1]
-    sens = merge_sensitive(rules, name)
-    if any(_any(sens, p) for p in paths):
+    if sensitive_paths(repo, paths, rules):
         return "L3"
     if paths and all(_any(rules["l0_paths"], p) and not _any(rules["rule_docs"], p) for p in paths):
         return "L0"
@@ -223,21 +233,23 @@ def exception_reasons(f, rules):
     ask = []
     tier = tier_of(f["repo"], paths, rules)
     if tier == "L3":
-        name = f["repo"].split("/")[-1]
-        sens = merge_sensitive(rules, name)
-        ask.append("改动敏感路径：" + "、".join([p for p in paths if _any(sens, p)][:5]))
+        ask.append("改动敏感路径：" + "、".join(sensitive_paths(f["repo"], paths, rules)[:5]))
     docs = [p for p in paths if _any(rules.get("direction_docs") or [], p)]
     if docs:
         ask.append("改动定方向文档：" + "、".join(docs[:5]))
     deleting = f.get("deleting")                     # 旧的状态快照没有这个键：当成都删改过（看不出来就按例外）
-    edited = [p for p in paths if _any(rules.get("append_only_docs") or [], p) and (deleting is None or p in deleting)]
+    why = f.get("decided") or {}                    # 逐行比过的登记表（full_facts，#488）：空列表＝只有不用问的改法
+    edited = [p for p in paths if _any(rules.get("append_only_docs") or [], p) and (deleting is None or p in deleting)
+              and why.get(p) != []]
     if edited:
-        ask.append("改了或删了已定内容登记表里原有的内容（只新增条目才不问）：" + "、".join(edited[:5]))
-    total = f.get("files_total")
+        rows = [f"「{x}」" for p in edited for x in why.get(p) or []]
+        ask.append("改了或删了已定内容登记表里原有的内容（只新增条目才不问）：" + "、".join(edited[:5])
+                   + (f"，锁定或没写档位的旧行：{'、'.join(rows[:3])}" + (f" 等 {len(rows)} 行" if len(rows) > 3 else "") if rows else ""))
+    total, seen = f.get("files_total"), f.get("files_seen", len(paths))     # files_seen：翻页读全的，paths 里多出改名的原路径
     if "files_total" in f and total is None:
         ask.append("GitHub 没给出改动文件总数，核对不了改动文件有没有看全")
-    elif total is not None and total != len(paths):
-        ask.append(f"改动文件 {total} 个，只读得到 {len(paths)} 个，看不全有没有敏感路径")
+    elif total is not None and total != seen:
+        ask.append(f"改动文件 {total} 个，只读得到 {seen} 个，看不全有没有敏感路径")
     if f.get("renamed"):
         ask.append("有文件改名，看不到原来的路径：" + "、".join(f["renamed"][:5]))
     if "from_fork" in f and f["from_fork"] is None:
@@ -251,6 +263,91 @@ def exception_reasons(f, rules):
     if tiers and not ask and tier not in tiers:
         ask.append(f"风险档 {tier} 不在按策略合并的范围里")
     return ask
+
+
+# ---------- 放开误拦要的事实（规则 v5，#488；常浩 2027-01-02 定） ----------
+
+FILES_PAGE, FILES_PAGES = 100, 30      # REST 的改动文件列表一页 100 个、最多给 3000 个
+
+
+def file_on_github(repo, rel, ref, what):
+    """GitHub 接口上 repo 里 rel 这个文件在 ref（分支名或提交号）上的原文。读不到、不是文件、解不开抛 GhError。"""
+    got = gh_json_retry(["api", "--hostname", "github.com", f"repos/{repo}/contents/{urllib.parse.quote(rel)}?ref={ref}"], f"{what}（{ref}）")
+    if not isinstance(got, dict) or got.get("encoding") != "base64" or not isinstance(got.get("content"), str):
+        raise GhError(f"{what}：返回的不是文件内容")
+    try:
+        return base64.b64decode(re.sub(r"\s", "", got["content"]), validate=True).decode("utf-8")   # 非法字符不忽略（第 4 轮审查 P3）
+    except (ValueError, UnicodeDecodeError):
+        raise GhError(f"{what}：内容解不开")
+
+
+def pr_files(repo, pr, head):
+    """PR 在 head 这个版本的全部改动文件：[(路径, 原路径或空, 删了行没有)]。contents_url 带着版本号，要对得上 head；
+    删掉的文件 GitHub 给的是改之前那一版的号（digiworld#229 实测），证明不了，所以整份清单里至少要有一条是 head 的。
+    结构不对、版本对不上都抛 GhError：不拿看不全的清单当看全了。"""
+    what, out, proved = f"{repo}#{pr} 读改动文件清单", [], False
+    for page in range(1, FILES_PAGES + 1):
+        got = gh_json_retry(["api", "--hostname", "github.com", f"repos/{repo}/pulls/{pr}/files?per_page={FILES_PAGE}&page={page}"], what)
+        if not isinstance(got, list):
+            raise GhError(f"{what}：返回的不是列表")
+        for x in got:
+            name, old, status = (x.get("filename"), x.get("previous_filename"), x.get("status")) if isinstance(x, dict) else (None,) * 3
+            ref = str(x.get("contents_url")).rpartition("?ref=")[2] if isinstance(x, dict) else ""
+            if (not isinstance(name, str) or not name or not SHA.match(ref) or (ref != head and status != "removed")
+                    or (status == "renamed") != (isinstance(old, str) and bool(old))):
+                raise GhError(f"{what}：有一条认不出，或不是 {head[:7]} 这个版本的")
+            proved = proved or ref == head
+            out.append((name, old or "", type(x.get("deletions")) is not int or x["deletions"] != 0 or status in ("removed", "renamed")))
+        if len(got) < FILES_PAGE:
+            break
+    if not proved:
+        raise GhError(f"{what}：没有一条能证明是 {head[:7]} 这个版本的")
+    return out
+
+
+def full_facts(repo, p, rules):
+    """facts_of，再补上规则放开误拦要看的事实；规则里没写这几项（v4 及以前）就和 facts_of 一模一样。
+      full_files：有文件改名、或超过 gh 一次给的 100 个，改从 REST 接口读全：改名的新旧路径都算进 paths；个数对不上仍按没看全办。
+      decided_edits：登记表有删改的，按 PR 分叉点和 HEAD 两版内容逐行比（merge_decided）。
+    relaxed 记下这次靠放开才不问的是什么，进账本和日报。只是这次没读到（断网等）抛 GhError，调用方隔一会儿再来；
+    别的读不到，照没放开时那样按例外问常浩。"""
+    f = facts_of(repo, p)
+    head, base, relaxed = f["head_sha"], f["base_sha"], []
+    if not (SHA.match(head) and SHA.match(base)):
+        return f
+    try:
+        if rules.get("full_files") and f["files_total"] is not None and (f["renamed"] or f["files_total"] != len(f["paths"])):
+            files = pr_files(repo, f["pr"], head)
+            if len(files) == f["files_total"] and set(f["paths"]) <= {n for n, _, _ in files}:
+                moved = [(old, n) for n, old, _ in files if old]
+                f.update(paths=sorted({x for n, old, _ in files for x in (n, old) if x}), files_seen=len(files), renamed=[],
+                         deleting=sorted({x for n, old, gone in files if gone for x in (n, old) if x}))
+                if moved:
+                    relaxed.append(f"{len(moved)} 个文件改名，新旧路径都查过")
+                if len(files) > 100:
+                    relaxed.append(f"改了 {len(files)} 个文件，翻页读全了")
+        edited = [x for x in f["paths"] if x in f["deleting"] and _any(rules.get("append_only_docs") or [], x)]
+        if edited and rules.get("decided_edits"):
+            got = gh_json_retry(["api", "--hostname", "github.com", f"repos/{repo}/compare/{base}...{head}", "--jq",
+                                 "{sha: .merge_base_commit.sha}"], f"{repo}#{f['pr']} 找分叉点")
+            fork = got.get("sha") if isinstance(got, dict) else None
+            if not SHA.match(str(fork)):
+                raise GhError("分叉点认不出")
+            f["decided"] = {}
+            for x in edited:
+                ask, fine = merge_decided.problems(*(file_on_github(repo, x, ref, f"读 {x}") for ref in (fork, head)))
+                f["decided"][x] = ask
+                relaxed += [] if ask else [f"{x} {t}" for t in fine]
+    except GhError as e:
+        if retryable(str(e).split("：", 1)[-1]):
+            raise
+    if rules.get("merge_safe_names"):
+        plain = {k: v for k, v in rules.items() if k != "merge_safe_names"}
+        relaxed += [f"名字带 token 的样式或图表：{x}" for x in sensitive_paths(repo, f["paths"], plain)
+                    if not sensitive_paths(repo, [x], rules)]
+    if relaxed:
+        f["relaxed"] = relaxed
+    return f
 
 
 def decision_evidence(f, reasons):
@@ -425,13 +522,7 @@ def roster_source():
 def roster_on_github(repo, rel, ref):
     """从 GitHub 接口读名册在 ref（分支名或提交号）上的原文（#490 第 3 轮审查 P1-01）。走 gh api，不经本机 git 的 fetch 配置、
     地址改写和远端跟踪分支，读到的就是 GitHub 上那个仓库那一版的内容。读不到抛 GhError。"""
-    got = gh_json_retry(["api", "--hostname", "github.com", f"repos/{repo}/contents/{rel}?ref={ref}"], f"读 GitHub 上的项目名册（{ref}）")
-    if not isinstance(got, dict) or got.get("encoding") != "base64" or not isinstance(got.get("content"), str):
-        raise GhError("读 GitHub 上的项目名册：返回的不是文件内容")
-    try:
-        return base64.b64decode(re.sub(r"\s", "", got["content"]), validate=True).decode("utf-8")   # 非法字符不忽略（第 4 轮审查 P3）
-    except (ValueError, UnicodeDecodeError):
-        raise GhError("读 GitHub 上的项目名册：内容解不开")
+    return file_on_github(repo, rel, ref, "读 GitHub 上的项目名册")
 
 
 def trusted_roster():
@@ -656,7 +747,8 @@ def _discover(repo, budget, since, audit_errors=None):
         mid = lo + dt.timedelta(seconds=int((hi - lo).total_seconds()) // 2)
         return merged_window(lo, mid) + merged_window(mid + dt.timedelta(seconds=1), hi)
 
-    opened = [facts_of(repo, p) for p in listing("open", PR_FIELDS + ",baseRefName,mergeStateStatus")]
+    rules = load_rules()
+    opened = [full_facts(repo, p, rules) for p in listing("open", PR_FIELDS + ",baseRefName,mergeStateStatus")]
     merged = {}
     if since:
         try:

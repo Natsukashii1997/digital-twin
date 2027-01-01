@@ -1170,7 +1170,10 @@ def auto_try(repo, pr, by, rules, want=None, register=True):
 
     def judge(p):
         """按一次读取判：状态不对抛 Stop；返回 (状态快照, 档, 建议, 理由, 例外的答复或 None)。"""
-        f = mo.facts_of(repo, p)
+        try:
+            f = mo.full_facts(repo, p, rules)
+        except mo.GhError as e:                             # 断网这类没读到：隔一会儿再来，不当成例外（#488）
+            raise gh_stop(str(e).split("：", 1)[-1])
         at("核对版本")
         bad = mo.malformed(f)
         if bad:
@@ -1250,7 +1253,7 @@ def auto_try(repo, pr, by, rules, want=None, register=True):
             return _res("off", f"{ref} 没合并：{why}。这个 PR 仍等常浩说合并。")
         MP.append({"event": "intent", "id": mid, "repo": repo, "pr": str(pr), "title": f["title"], "url": p.get("url"),
                    "head": head, "base": f["base_sha"], "tier": tier, "rules_version": rules["version"],
-                   "suggestion": sug, "reasons": "；".join(reasons),
+                   "suggestion": sug, "reasons": "；".join(reasons), **({"relaxed": f["relaxed"]} if f.get("relaxed") else {}),
                    "ready": {"mode": conf.get("ready"), "by": (ready or {}).get("by") or by, "at": (ready or {}).get("at")},
                    "auth": {"type": MP.POLICY_TYPE, "scope_sha256": sig["scope_sha256"], "message_id": sig["message_id"],
                             "signed_at": sig["signed_at"]},

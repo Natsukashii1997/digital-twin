@@ -74,6 +74,8 @@ SIGN_TEXT = re.compile(r"^开自动合并\s+([0-9a-fA-F]{12})$")
 PUNCT = " \t\r\n　。.!！~～"
 SCOPE_KEYS = ("sensitive", "repo_sensitive", "merge_sensitive", "merge_repo_sensitive", "l0_paths", "rule_docs",
               "direction_docs", "append_only_docs", "l1_max_files", "ask_labels", "auto")
+# v5（#488）新加的几项：规则里写了才进哈希，没写的旧规则哈希不变、旧签名照样有效
+SCOPE_KEYS_LATER = ("merge_safe_names", "full_files", "decided_edits")
 HISTORY_KEEP = 50
 USED_KEEP_DAYS = 30
 LOCK_WAIT = float(os.environ.get("DT_MERGE_LOCK_WAIT", "180"))      # 等合并锁最多几秒（自测时调小）
@@ -140,6 +142,7 @@ def locked(wait=None, name="auto.lock"):
 def scope(rules):
     """决定「哪些 PR 能按策略合并」的全部内容：改了其中任何一项都要常浩重签。"""
     out = {k: rules.get(k) for k in SCOPE_KEYS}
+    out.update({k: rules[k] for k in SCOPE_KEYS_LATER if k in rules})
     out["auto"] = {k: v for k, v in (rules.get("auto") or {}).items() if k != "note"}     # 说明文字不算范围
     act = rules.get("act") or {}                                                       # 覆盖规则（#489）：账号和排除了哪些仓库；
     out["act"] = {**{k: v for k, v in act.items() if k not in ("note", "exclude")},     # 说明和排除原因是给人看的，改了不用重签

@@ -390,6 +390,8 @@ def auto_merge_panel(facts):
         if judge == "退回":
             judge += f"：{s(m.get('reasons')) or '未写原因'}（按你定的不拦）"
         tail = f"｜已开撤回 PR #{m['revert'].get('revert_pr')}" if isinstance(m.get("revert"), dict) else f"｜撤回口令「撤回 {ref}」"
+        if isinstance(m.get("relaxed"), list) and m["relaxed"]:            # 以前要问、2027-01-02 起放开的（#488）：写明放的是什么
+            judge += f"｜放开后没问你：{clip('；'.join(map(s, m['relaxed'])), 80)}"
         lines.append(f"{i}. **{ref}** {clip(m.get('title'), 60)}｜{s(m.get('tier')) or '?'}｜合并官：{judge}{tail}")
     unsure = [m for m in ((facts.get("auto_merges") or {}).get("unsettled") or []) if isinstance(m, dict)]
     for m in unsure:
