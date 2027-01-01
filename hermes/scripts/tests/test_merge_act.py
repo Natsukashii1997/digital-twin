@@ -37,9 +37,11 @@ ACT = HERE.parent / "merge_act.py"
 # pr revert（#257）：在 prs.json 里新开一个撤回 PR（号 = 原号 + 100，文件同原 PR、增删行数对调），打印它的网址；
 # FAKE_DIR/revert_fail 存在就失败。fail.json 的 view_revert 只让「号大于 100 的 PR」的 pr view 失败。
 FAKE_GH = r'''#!/usr/bin/env python3
-import json, os, subprocess, sys, time
+import base64, hashlib, json, os, posixpath, subprocess, sys, time
 from pathlib import Path
 root = Path(os.environ["FAKE_DIR"])
+def as_file(raw):                                     # 文件内容接口的回应：内容，加上它在 git 里的编号
+    return {"type": "file", "encoding": "base64", "content": base64.b64encode(raw).decode(), "sha": hashlib.sha1(b"blob %d\0" % len(raw) + raw).hexdigest()}
 real = (root / "real_git").read_text().strip() if (root / "real_git").exists() else ""
 def git(*a):
     if not real:
@@ -78,14 +80,17 @@ if args[:1] == ["api"] and any("/contents/" in a for a in args):   # GitHub 文�
         if plan["seen"] > plan["n"]:
             if plan["content"] is None:                   # 写 null：从这次起断网（#537）
                 sys.stderr.write('Get "https://api.github.com/repos/x/contents": EOF\n'); sys.exit(1)
-            import base64
-            print(json.dumps({"encoding": "base64", "content": base64.b64encode(plan["content"].encode()).decode()})); sys.exit(0)
+            print(json.dumps(as_file(plan["content"].encode()))); sys.exit(0)
     path, _, ref = spec.split("/contents/", 1)[1].partition("?ref=")
     r = subprocess.run(["git", "--git-dir", (root / "repo_git").read_text().strip(), "show", ref + ":" + path], capture_output=True)
     if r.returncode:
         sys.stderr.write("gh: Not Found (HTTP 404)\n"); sys.exit(1)
-    import base64
-    print(json.dumps({"encoding": "base64", "content": base64.b64encode(r.stdout).decode()})); sys.exit(0)
+    mode = subprocess.run(["git", "--git-dir", (root / "repo_git").read_text().strip(), "ls-tree", ref, "--", path], capture_output=True, text=True).stdout[:6]
+    if mode == "120000":                              # 符号链接：真接口给的是被指的文件的内容，sha 是链接自己的（#539 审查 P2-01）
+        target = posixpath.normpath(posixpath.join(posixpath.dirname(path), r.stdout.decode()))
+        real = subprocess.run(["git", "--git-dir", (root / "repo_git").read_text().strip(), "show", ref + ":" + target], capture_output=True).stdout
+        print(json.dumps(dict(as_file(real), sha=as_file(r.stdout)["sha"]))); sys.exit(0)
+    print(json.dumps(as_file(r.stdout))); sys.exit(0)
 if args[:1] == ["api"] and any("/commits?path=" in a for a in args):   # 名册文件的提交历史（#491）：从「GitHub」裸仓库读；
     # 不记进 calls.jsonl。按 GitHub 的样子：新的在前、分页、带提交者时间
     from urllib.parse import parse_qs

@@ -483,7 +483,7 @@ def check_pr(card, rules, main, ci=False, change_list=True, protected=True):
         require_change_list(p, card["repo"])
         at("核对版本")
     tier = mo.tier_of(card["repo"], sorted(f.get("path", "") for f in p.get("files") or []), rules)
-    if tier == "L3":
+    if tier == "L3" or card.get("tier") == "L3":      # 卡片上的档是连改名前的旧路径一起判的，这里只看得到新路径（#539 审查 P3-02）
         raise Stop("改动碰了敏感路径（L3），飞书里不合并", "在电脑上交给 Claude 会话处理")
     state = p.get("mergeStateStatus")
     if p.get("mergeable") == "CONFLICTING" or state == "DIRTY":

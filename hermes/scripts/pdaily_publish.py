@@ -391,7 +391,8 @@ def auto_merge_panel(facts):
             judge += f"：{s(m.get('reasons')) or '未写原因'}（按你定的不拦）"
         tail = f"｜已开撤回 PR #{m['revert'].get('revert_pr')}" if isinstance(m.get("revert"), dict) else f"｜撤回口令「撤回 {ref}」"
         if isinstance(m.get("relaxed"), list) and m["relaxed"]:            # 以前要问、2027-01-02 起放开的（#488）：写明放的是什么
-            judge += f"｜放开后没问你：{clip('；'.join(map(s, m['relaxed'])), 80)}"
+            said = [clip(s(x), 120) for x in m["relaxed"]]                 # 每处单独截，多了写明还有几处：不能只看得到第一处（#539 审查 P2-03）
+            judge += f"｜放开后没问你（{len(said)} 处）：" + "；".join(said[:3]) + (f"；另 {len(said) - 3} 处见 PR" if len(said) > 3 else "")
         lines.append(f"{i}. **{ref}** {clip(m.get('title'), 60)}｜{s(m.get('tier')) or '?'}｜合并官：{judge}{tail}")
     unsure = [m for m in ((facts.get("auto_merges") or {}).get("unsettled") or []) if isinstance(m, dict)]
     for m in unsure:

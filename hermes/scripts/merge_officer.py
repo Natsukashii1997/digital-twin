@@ -3,7 +3,7 @@
 
 对名册（projects.json）里活跃仓库的 open PR，按带版本号的 merge_rules.json 给出「建议合并 / 退回 / 问常浩」，
 记进 agreement.csv；PR 有了真实结局（合并或关闭）后自动标出是否一致，按风险档（L0–L3）算一致率。
-「问常浩」就是例外：L3（v4 起只剩凭据、密钥相关路径，读 merge_sensitive、merge_repo_sensitive）、改定方向文档（direction_docs，v4 清空）、删改已定内容登记表原有的行（append_only_docs）、带 ask_labels 的标签。
+「问常浩」就是例外：L3（v4 起只剩凭据、密钥相关路径，读 merge_sensitive、merge_repo_sensitive）、改定方向文档（direction_docs，v4 清空）、删改已定内容登记表原有的行（append_only_docs；v5 起只拦改写或删掉锁定行、没写档位的行，见 merge_decided）、带 ask_labels 的标签。
 判定思路取自 orca/merge_gate.py（在 claude/37-* 分支）：绑定完整 HEAD/base、敏感路径交给人、有硬性问题一律退回
 （不能靠「交给人」绕过）；风险档按 docs/DT-ORC/ARCHITECTURE.md 4.2，路径只能上调风险。
 
@@ -285,9 +285,15 @@ def file_on_github(repo, rel, ref, what):
     if not isinstance(got, dict) or got.get("encoding") != "base64" or not isinstance(got.get("content"), str):
         raise GhError(f"{what}：返回的不是文件内容")
     try:
-        return base64.b64decode(re.sub(r"\s", "", got["content"]), validate=True).decode("utf-8")   # 非法字符不忽略（第 4 轮审查 P3）
+        raw = base64.b64decode(re.sub(r"\s", "", got["content"]), validate=True)   # 非法字符不忽略（第 4 轮审查 P3）
+        text = raw.decode("utf-8")
     except (ValueError, UnicodeDecodeError):
         raise GhError(f"{what}：内容解不开")
+    # 这个路径要是符号链接，接口照样说 type 是 file、给的是被指的那个文件的内容，只有 sha 是链接自己的（#539 审查 P2-01，
+    # 用 torvalds/linux 的 Documentation/Changes 实测）。内容和 sha 对不上就不认
+    if got.get("sha") != hashlib.sha1(b"blob %d\0" % len(raw) + raw).hexdigest():
+        raise GhError(f"{what}：不是普通文件（内容和它的编号对不上）")
+    return text
 
 
 def pr_files(repo, pr, head):
@@ -346,7 +352,7 @@ def full_facts(repo, p, rules):
             for x in edited:
                 ask, fine = merge_decided.problems(*(file_on_github(repo, x, ref, f"读 {x}") for ref in (fork, head)))
                 f["decided"][x] = ask
-                relaxed += [] if ask else [f"{x} {t}" for t in fine]
+                relaxed += [] if ask else [f"{x} {t}" for t in fine or ["只动了空行或行尾空白"]]
     except GhError as e:
         if unread(str(e).split("：", 1)[-1]):
             raise

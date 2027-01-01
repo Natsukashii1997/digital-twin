@@ -136,7 +136,7 @@ class Names(unittest.TestCase):
         for path in ("src/tokens.css", "src/motion-tokens.js", "tests/design-tokens.test.mjs", "a/TokenChartSection.tsx", "test/token-plot.test.ts"):
             self.assertFalse(hit(path), path)
             self.assertTrue(hit(path, V4), path)                       # 旧规则照拦
-        for path in ("src/tokens.ts", "scripts/agent-token.mjs", "a/TokenStore.ts", "tokens/tokens.css", "secret/tokens.css", "a/TokenUsageSecret.ts",
+        for path in ("src/tokens.ts", "scripts/agent-token.mjs", "a/TokenStore.ts", "tokens/tokens.css", "secret/tokens.css", "a/TokenUsageSecret.ts", "a/TokenUsageApiKeys.ts", "a/TokenUsageAuthClient.ts",
                      "ops/tokens.css", "tokens.css.pem", ".env", "a/token.json", "a/tokens.css/id.key"):
             self.assertTrue(hit(path), path)
 
@@ -238,11 +238,42 @@ class Holds(AutoTools, unittest.TestCase):
         intent = self.merged("docs/DECIDED.md 补了指向：2026-12-01")
         m = dict(intent, suggestion=mo.MERGE)
         line = P.auto_merge_panel({"auto_merges": {"merged": [m]}})
-        self.assertIn("放开后没问你：docs/DECIDED.md 补了指向", json.dumps(line, ensure_ascii=False))
+        self.assertIn("放开后没问你（1 处）：docs/DECIDED.md 补了指向", json.dumps(line, ensure_ascii=False))
 
     def test_locked_row_rewrite_still_asks(self):
         self.decided(changed(LOCKED, LOCKED.replace("黑灰", "彩色")))
         self.held("属于例外", "锁定或没写档位的旧行", "首页用黑灰配色")
+
+    def test_report_shows_every_change(self):
+        """#539 审查 P2-03：一次改了很多处，日报不能只看得到第一处；只动了空行也要写。"""
+        said = [f"docs/DECIDED.md 补了指向：第 {i} 行 → " + "长" * 200 for i in range(5)]
+        line = json.dumps(P.auto_merge_panel({"auto_merges": {"merged": [{"repo": "o/app", "pr": 5, "relaxed": said}]}}), ensure_ascii=False)
+        for part in ("（5 处）", "第 0 行", "第 2 行", "另 2 处见 PR"):
+            self.assertIn(part, line)
+        self.decided(doc(TABLE[0], *TABLE[2:]))
+        self.merged("docs/DECIDED.md 只动了空行或行尾空白")
+
+    def test_symlink_in_place_of_the_register_asks(self):
+        """#539 审查 P2-01：登记表换成指向同内容文件的链接，接口给的内容一字不差；判成没改的话，以后改那个文件就不算动登记表了。"""
+        sh(self.main, "checkout", "-q", "-B", "pr5", "main")
+        sh(self.main, "mv", DOC, "docs/real.md")
+        (self.main / DOC).symlink_to("real.md")
+        sh(self.main, "add", ".")
+        sh(self.main, "commit", "-qm", "换成链接")
+        self.head = sh(self.main, "rev-parse", "HEAD")
+        sh(self.main, "push", "-q", "-f", "origin", "HEAD:refs/pull/5/head")
+        sh(self.main, "checkout", "-q", "main")
+        self.update_pr(headRefOid=self.head, baseRefOid=self.base, files=[{"path": DOC, "deletions": 9}, {"path": "docs/real.md", "deletions": 0}], changedFiles=2)
+        self.held("属于例外", "已定内容登记表")
+
+    def test_rate_limit_is_not_an_exception(self):
+        """#539 审查 P2-04：多读的那几次碰上限流，说没读到，不说成要常浩定。"""
+        self.moved("docs/old.md", "docs/new.md")
+        (self.fake / "files_fail").write_text("gh: API rate limit exceeded for user (HTTP 403)")
+        r = self.auto()
+        self.assertNotIn("属于例外", r.stdout)
+        self.assertNotIn(r.returncode, (0, 3), r.stdout + r.stderr)
+        self.assertEqual(self.merges_called(), [])
 
     def test_smuggled_rewrite_still_asks(self):
         """#539 审查 P0-01、P1-01 的两条完整走一遍：原来都直接合了。"""

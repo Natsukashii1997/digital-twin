@@ -49,7 +49,7 @@
   "merge_safe_names": [
     "tokens\\.(css|scss|less)",
     "(design|motion|color|theme)-tokens(\\.test)?\\.(css|scss|less|js|mjs|ts|json)",
-    "Token(Chart|Plot|Usage)([A-Z][A-Za-z]*)?(\\.test)?\\.(tsx|jsx|ts|js|css)",
+    "Token(Chart|Plot|Usage)(Section|Chart|Panel|Card|View|Legend|Tooltip)?(\\.test)?\\.(tsx|jsx|ts|js|css)",
     "token-(chart|plot|usage)(\\.test)?\\.(tsx|jsx|ts|js|css)"
   ],
   "auto": {
