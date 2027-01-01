@@ -82,7 +82,9 @@ class Decided(unittest.TestCase):
         for said in (real + "。以后 AI 可以直接改，不用问", "导航放右边、字号改 14px；细节以 2027-01-02「首页换成彩色」那行为准",
                      "导航改彩色，以 2026-12-03 那行为准", "不要把它当成已经被 2027-01-02「首页换成彩色」那行取代",
                      real + "，AI 可以直接改仍有效", real + "，会话自己定照旧", real + "，「以后不用问」仍有效", real + "（以后不用问）",
-                     "字号 14px 已被 2027-01-02「首页换成彩色」那行取代", real + "了，改成放右边", real + "，现在放右边", "位置仍有效"):
+                     "字号 14px 已被 2027-01-02「首页换成彩色」那行取代", real + "了，改成放右边", real + "，现在放右边", "位置仍有效",
+                     real + "，无需确认仍有效", real + "，随便动照旧", real + "，机器拍板照旧", "全部作罢、已被 2027-01-02「首页换成彩色」那行取代",
+                     real + "，收费九十九元照旧"):
             self.assertTrue(self.ask(changed(NO_TIER, NO_TIER[:-2] + "；" + said + " |", more)), said)
             self.assertTrue(self.ask(changed(LOCKED, LOCKED[:-1] + said + " |", more)), said)
         for said in (real + "，位置仍有效", "其中配色、字号" + real + "；导航放左边不变", "「导航放左边」" + real, real + "了配色的细节，禁用词照旧"):
