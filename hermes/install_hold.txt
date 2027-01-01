@@ -14,6 +14,7 @@ hermes/scripts/custody_ledger.py  # 托管（#133 等），常浩 11-15 定并�
 hermes/scripts/custody_report.py  # 托管（#133 等），常浩 11-15 定并入秘书代批重做，暂不装
 hermes/scripts/gate_github.py  # dt-gate 的 GitHub 发布凭据（#195 0E-4），只在 dt-gate 里跑，主账号不装
 hermes/scripts/gatekeeper.py  # 门卫机器人（ADR-015 0E-3a），装在 dt-gate、不进 ~/.hermes/scripts；绑定、切换在 0E-3c
+hermes/scripts/merge_rules.json @ce1501a36123dcc30ffaee82ea6e800a877e7a1e  # 规则 v5（#488）改了授权范围：main 版先装成 merge_rules.next.json，常浩发口令后自动换上；换上之前运行的是 v4，换上后和 main 一致，这一行可以删
 hermes/scripts/secretary.py  # 秘书代批（#195 0B-4），未签代批清单、未生效
 hermes/scripts/secretary_gate.py  # 秘书代批（#195 0B-4），未签代批清单、未生效
 hermes/scripts/secretary_ledger.py  # 秘书代批（#195 0B-4），未签代批清单、未生效
