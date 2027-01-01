@@ -43,6 +43,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.parse
 from pathlib import Path
 
@@ -70,13 +71,38 @@ PR_FIELDS = ("number,title,state,isDraft,mergeable,headRefOid,baseRefOid,labels,
              "statusCheckRollup,body,closingIssuesReferences,mergedAt,closedAt")
 END_FIELDS = "number,state,headRefOid,mergedAt,closedAt"
 OPEN_LIMIT = 1000        # 每个仓库一次最多取多少个开着的 PR（gh 自己翻页）。原来是 100，超过就漏（#260-P2-10）
-SHA = re.compile(r"^[0-9a-f]{40}$")
+SHA = re.compile(r"[0-9a-f]{40}\Z")
 CLOSES = re.compile(r"\b(close[sd]?|fix(e[sd])?|resolve[sd]?)\s+(\S+/\S+)?#\d+", re.I)
 FAILING = {"FAILURE", "ERROR", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE"}
 
 
+# 只读的 gh 调用碰到这几种报错时，隔几秒再读多半就好（#537）：网络中途断开；GitHub 自己 5xx；gh 一时取不到本机登录
+# （2027-01-01 巡视 8 轮里有仓库报 401 / gh auth login，同一轮别的仓库都正常）。写操作不看这个：发出去了就以回读为准。
+NET_ERR = re.compile(r"\bEOF\b|SSL_ERROR_SYSCALL|timed? ?out|connection reset|reset by peer|no such host|"
+                     r"could not resolve host|temporary failure in name resolution|dial tcp: lookup|"
+                     r"client connection lost|connection refused|GOAWAY|stream error|failed to connect|couldn'?t connect|"
+                     r"error connecting to|check your internet connection|HTTP2 framing layer|unexpected disconnect", re.I)
+SERVER_ERR = re.compile(r"\bHTTP 5\d\d\b|status code: 5\d\d\b", re.I)
+AUTH_ERR = re.compile(r"\b401\b|bad credentials|gh auth login|not logged in|authentication", re.I)
+
+
 class GhError(Exception):
     """gh 跑不起来、输出不是 JSON 或报错。"""
+
+
+class Unreachable(str):
+    """名册不可信的原因里，只是「这次没读到 GitHub」的那一种（#537）：不等于仓库不在覆盖里，隔一会儿再读就行。
+    其余的（本机名册没拉齐、认不出名册仓库、不是合法 JSON）仍是普通字符串。"""
+
+
+def retryable(text):
+    """只读调用的报错值不值得隔几秒再读一次。"""
+    return bool(NET_ERR.search(text) or SERVER_ERR.search(text) or AUTH_ERR.search(text))
+
+
+def retry_waits():
+    """只读调用每次重试前等几秒：DT_GH_RETRY_WAITS，逗号分隔，默认 3、5 秒各一次。"""
+    return [float(x) for x in os.environ.get("DT_GH_RETRY_WAITS", "3,5").split(",") if x.strip()]
 
 
 def now():
@@ -99,10 +125,25 @@ def gh_json(args, what, timeout=None):
         raise GhError(f"{what}：gh 输出不是 JSON")
 
 
+def gh_json_retry(args, what):
+    """同 gh_json，碰到 retryable 的报错按 retry_waits() 再读；最后还是失败就抛最后一次的 GhError。"""
+    for wait in [*retry_waits(), None]:
+        try:
+            return gh_json(args, what)
+        except GhError as e:
+            if wait is None or not retryable(str(e).split("：", 1)[-1]):
+                raise
+            time.sleep(wait)
+
+
 # ---------- 规则与判定（纯函数） ----------
 
 def load_rules(path=None):
-    rules = json.loads(Path(path or RULES).read_text(encoding="utf-8"))
+    return parse_rules(Path(path or RULES).read_text(encoding="utf-8"))
+
+
+def parse_rules(text):
+    rules = json.loads(text)
     for k in ("version", "sensitive", "l0_paths", "rule_docs", "l1_max_files", "return_when"):
         if k not in rules:
             raise ValueError(f"规则文件缺少 {k}")
@@ -384,7 +425,7 @@ def roster_source():
 def roster_on_github(repo, rel, ref):
     """从 GitHub 接口读名册在 ref（分支名或提交号）上的原文（#490 第 3 轮审查 P1-01）。走 gh api，不经本机 git 的 fetch 配置、
     地址改写和远端跟踪分支，读到的就是 GitHub 上那个仓库那一版的内容。读不到抛 GhError。"""
-    got = gh_json(["api", "--hostname", "github.com", f"repos/{repo}/contents/{rel}?ref={ref}"], f"读 GitHub 上的项目名册（{ref}）")
+    got = gh_json_retry(["api", "--hostname", "github.com", f"repos/{repo}/contents/{rel}?ref={ref}"], f"读 GitHub 上的项目名册（{ref}）")
     if not isinstance(got, dict) or got.get("encoding") != "base64" or not isinstance(got.get("content"), str):
         raise GhError("读 GitHub 上的项目名册：返回的不是文件内容")
     try:
@@ -395,7 +436,7 @@ def roster_on_github(repo, rel, ref):
 
 def trusted_roster():
     """（项目列表, 不可信的原因）。覆盖范围只认 GitHub 上 main 最新的名册（#489 审查 P1-01，第 2、3 轮）：每次从 GitHub 接口读，
-    读不到就不可信；本机名册和读到的逐字节一致才用。本机没提交、没推送、没拉齐，或 GitHub 上已经冻结、删掉某个项目而
+    读不到就不可信（原因是 Unreachable：网络断了、GitHub 出错，#537）；本机名册和读到的逐字节一致才用。本机没提交、没推送、没拉齐，或 GitHub 上已经冻结、删掉某个项目而
     本机还是旧的，都不按它覆盖。"""
     repo, rel, why = roster_source()
     if why:
@@ -406,7 +447,8 @@ def trusted_roster():
     except OSError as e:
         return [], f"读不了本机的项目名册（{type(e).__name__}）"
     except GhError as e:
-        return [], f"取不到 GitHub 上最新的项目名册（{str(e).split('：', 1)[-1]}），先不按名册合并"
+        why = str(e).split("：", 1)[-1]
+        return [], (Unreachable if retryable(why) else str)(f"取不到 GitHub 上最新的项目名册（{why}），先不按名册合并")
     if latest != local:
         return [], "本机项目名册和 GitHub 上最新的不一致（有没提交、没推送或没拉齐的改动），先拉齐名册"
     try:
@@ -415,7 +457,32 @@ def trusted_roster():
         return [], "项目名册不是合法的 JSON"
 
 
-EXEC_FIELDS = ("github", "category", "path", "main")   # 合并执行器从名册读的字段（覆盖判断、本机目录、目标分支）；执行器新读一个字段要加进来
+# 合并执行器从名册读的字段（覆盖判断、本机目录、目标分支；required_checks 见 roster_checks）；执行器新读一个字段要加进来
+EXEC_FIELDS = ("github", "category", "path", "main", "required_checks")
+
+
+def valid_checks(v):
+    """名册里 required_checks 的写法对不对：非空列表，每项正好是 {"context": 检查名, "app_id": 发它的应用号}。"""
+    return (isinstance(v, list) and bool(v) and all(
+        isinstance(c, dict) and set(c) == {"context", "app_id"} and isinstance(c["context"], str) and c["context"].strip()
+        and type(c["app_id"]) is int and c["app_id"] > 0 for c in v))
+
+
+def roster_checks(repo):
+    """（必过检查列表, 没有的原因）。给 GitHub 不提供分支保护的仓库用（免费账号的私有仓库，#537）：合进主分支前哪几项检查
+    必须真的成功、由哪个应用发，由名册登记。只认 GitHub 上最新的名册（trusted_roster）；改它的名册 PR 要常浩回「合并」（EXEC_FIELDS）。"""
+    projects, why = trusted_roster()
+    if why:
+        return None, why
+    hit, why = resolve_repo(projects, repo)
+    if not hit:
+        return None, why
+    checks = hit.get("required_checks")
+    if checks is None:
+        return None, "项目名册也没登记它的 required_checks"
+    if not valid_checks(checks):
+        return None, "项目名册里它的 required_checks 写法不对（要是非空列表，每项写明检查名 context 和应用号 app_id）"
+    return checks, ""
 
 
 def _exec_view(projects):
@@ -432,7 +499,7 @@ def _exec_view(projects):
 
 def roster_changes(rules, before, after):
     """名册改动里要常浩确认的（#489 审查 P1-01，#490 第 3、4 轮）：覆盖范围有任何变化（新增、冻结转活跃、冻结、删除、改仓库），
-    或覆盖中项目的执行配置（EXEC_FIELDS：github、category、path、main）变了。项目按完整仓库名对照，不按可改的 id；
+    或覆盖中项目的执行配置（EXEC_FIELDS：github、category、path、main、required_checks）变了。项目按完整仓库名对照，不按可改的 id；
     同一个仓库在名册里登记两次、或原来登记两次的少了一条（有歧义的短名会重新能解析，#493）也要确认。
     排除名单里本来不覆盖的项目、只改说明的，照常。返回理由列表。"""
     b_cov, a_cov = {r.lower() for r in covered_in(rules, before)}, {r.lower() for r in covered_in(rules, after)}
@@ -539,7 +606,7 @@ def patrol_read(args, what, budget):
         try:
             return gh_json(args, what, timeout=20)
         except GhError as e:
-            if attempt == 2 or not netwait.is_net_error(str(e)) or not budget.retry():
+            if attempt == 2 or not (netwait.is_net_error(str(e)) or retryable(str(e))) or not budget.retry():
                 raise
 
 

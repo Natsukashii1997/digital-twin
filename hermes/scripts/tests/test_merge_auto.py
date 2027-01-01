@@ -76,7 +76,9 @@ finally:
 '''
 
 
-class Auto(Fixture, unittest.TestCase):
+class AutoTools(Fixture):
+    """按策略合并的夹具和工具（不含用例）；test_merge_flow.py 也用（#537）。"""
+
     def setUp(self):
         super().setUp()
         self.dir = self.tmp / "merge"
@@ -191,6 +193,8 @@ class Auto(Fixture, unittest.TestCase):
     def gh_fails(self, **plan):      # 不叫 fail：那会盖住 unittest 自己的 fail，断言失败会变成 TypeError
         (self.fake / "fail.json").write_text(json.dumps(plan))
 
+
+class Auto(AutoTools, unittest.TestCase):
     # ---------- 策略没生效：和原来一样 ----------
 
     def test_off_by_default_nothing_merges_and_cards_as_before(self):
@@ -275,7 +279,8 @@ class Auto(Fixture, unittest.TestCase):
         self.assertIn("没拉本机主目录、没安装", r.stdout)
         self.assertIn("撤回：merge_act.py revert app#5", r.stdout)
         (merge,) = self.merges_called()
-        self.assertEqual(merge[3:], ["repos/o/app/pulls/5/merge", "-f", "merge_method=squash", "-f", f"sha={self.head}"])   # 绑定判定时的版本
+        self.assertEqual(merge[3:], ["repos/o/app/pulls/5/merge", "-f", "merge_method=squash", "-f", f"sha={self.head}",   # 绑定判定时的版本
+                                     "-f", "commit_title=PR 5 (#5)"])                       # 标题用 PR 现在的标题（#537）
         intent, started, done = self.book()
         self.assertEqual((intent["event"], done["event"], intent["id"]), ("intent", "merged", done["id"]))
         self.assertEqual((started["event"], started["id"], started["limit"]), ("started", intent["id"], 60.0))   # 请求的起止都有记录
@@ -558,7 +563,7 @@ class Auto(Fixture, unittest.TestCase):
         self.assertIn("名册（projects.json）里没有这个活跃项目", self.auto().stdout)
         (self.fake / "contents_fail").write_text("")
         r = self.auto()
-        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)                  # 断网读不到：不是要常浩决定的事，不再返回 3（#537）
         self.assertIn("取不到 GitHub 上最新的项目名册", r.stdout)
         self.assertEqual(self.merges_called(), [])
 
@@ -694,7 +699,7 @@ class Auto(Fixture, unittest.TestCase):
         self.sign()
         self.guard(1, "PR 正文没有脚本生成的改动清单。\n")
         r = self.auto()
-        self.assertEqual(r.returncode, 2, r.stdout)
+        self.assertEqual(r.returncode, 4, r.stdout)                 # 要人补清单，干等不会好（#537）
         self.assertIn("在『核对改动清单』这一步PR 的改动清单不满足合并条件：PR 正文没有脚本生成的改动清单", r.stdout)
         self.assertEqual((self.state(), self.book()), ("OPEN", []))
         self.assertEqual(self.scan().stdout, "")
@@ -1849,9 +1854,10 @@ class Auto(Fixture, unittest.TestCase):
     def run_by(app, conclusion="success", status="completed", name="test"):
         return {"name": name, "status": status, "conclusion": conclusion, "app": {"id": app}}
 
-    def refused(self, why):
+    def refused(self, why, code=4):
+        """不合、不发请求。code：4 要有人先处理；2 等一会儿自己会好（#537）。"""
         r = self.auto()
-        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertEqual(r.returncode, code, r.stdout + r.stderr)
         self.assertIn(why, r.stdout)
         self.assertEqual(self.merges_called(), [])
 
@@ -1906,7 +1912,7 @@ class Auto(Fixture, unittest.TestCase):
                 self.refused("读检查「test」是哪个应用发的")
         (self.fake / "check_runs.json").unlink()
         (self.fake / "check_runs_fail").touch()
-        self.refused("HTTP 502")
+        self.refused("HTTP 502", code=2)
         (self.fake / "check_runs_fail").unlink()
         self.required([{"context": "test", "app_id": "15368"}])
         self.refused("指定的应用认不出")

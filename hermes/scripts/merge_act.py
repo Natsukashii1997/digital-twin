@@ -23,15 +23,17 @@
   1. 仓库在覆盖范围里（merge_rules.json 的 act：名册里属于 act.owner 的活跃项目，不在 act.exclude，#489）；风险档不是 L3（L3 不走飞书）；
   2. PR 还开着、不是草稿、HEAD 仍是卡片上的、base 是主分支、没冲突、不落后（mergeStateStatus 为 CLEAN）；
   3. 本机主目录的主分支没有没推的提交；
-  4. 这个 HEAD 的 GitHub 检查全部通过（还在跑、没过、一项都没有都停下）；
+  4. 这个 HEAD 的 GitHub 检查全部通过（还在跑、没过、一项都没有都停下），合进主分支必须通过的那几项要真的 SUCCESS、由指定的
+     应用发：要求读 GitHub 的分支保护和规则集；免费账号的私有仓库没有这两项功能，读名册登记的 required_checks（#537）；
      主账号不执行 PR 里的代码（#190 不变量 2）：没有 CI 的仓库合不了，也不在本机跑测试；
   5. 合并命令带 --match-head-commit（服务端再校验一次 HEAD），合并后回读确认已合并；
   6. 改动清单（agent-kit#210，require_change_list）：有代码或测试改动的 PR，正文要有 agent-kit 脚本生成、对应当前 HEAD 的
      改动清单，且在本机仓库目录里按 PR 真实版本重算的结论是可以合并；判定交给本机装好的 agent-kit（change-guard.mjs
      merge-check --dir），和会话里 guard-git 拦合并同一套；
      核对跑不成也停。卡片合并、按策略合并、巡视补合都要过；撤回 PR（按策略合并的撤回内容核对过的、托管合并的撤销 PR）不要求。
-连 GitHub 的只读调用（取状态、回读）碰到网络瞬断（EOF、SSL_ERROR_SYSCALL、超时、connection reset）时隔 3 秒、5 秒各重试一次；
+连 GitHub 的只读调用（取状态、回读、读名册、git fetch）碰到网络瞬断、GitHub 5xx、gh 一时取不到登录时隔 3 秒、5 秒各重试一次；
 合并、留言这类写操作不重试，合并靠 --match-head-commit 和回读确认，不会重复合并。
+squash 提交的标题写 PR 现在的标题（squash_title），说明仍按仓库设置。
 没合并、没退回时固定说四件事（一两句话）：卡在哪一步（取 PR 状态、核对版本、跑测试、执行合并、合并后回读；退回另有留言退回）、
 为什么（人话的原因类别，括号里附不超过 80 字的原文）、现在的状态（PR 有没有被改）、怎么办（一个具体动作）。
 合并后主目录停在主分支、又没有未提交改动时才 git pull --ff-only；否则只说明为什么没拉。
@@ -42,13 +44,17 @@
   merge_act.py return <仓库#PR@HEAD前缀> 原因   在 PR 里留言退回（不关 PR）
   merge_act.py button merge|return <仓库#PR@HEAD前缀> --chat <chat_id>
                                              卡片按钮（#78）：Hermes 的 /card 插件在后台调用；进度和结果直接发到常浩私聊
-  merge_act.py auto <仓库#PR[@HEAD前缀]> [--by 谁]
+  merge_act.py auto <仓库#PR[@HEAD前缀]> [--by 谁] [--wait [分钟]]
                                              按策略合并（#257）：交出这个 PR 现在的版本并当场试合（这个 PR 有过结果不明、
-                                             后来结清为没合上的按策略合并时，必须写 @版本前缀）。退出码：0 已合并；2 已登记、
-                                             现在还不能合（合并官巡视时再试）；3 不归策略管，仍要常浩决定（例外、策略没生效、
-                                             仓库没覆盖）；1 其他（结果不明、被上限拦下、出错）
+                                             后来结清为没合上的按策略合并时，必须写 @版本前缀）。--wait：CI 在跑、断网这类
+                                             会自己好的就等着，好了当场合（默认等 60 分钟，最多 180；要放后台跑）。
+                                             退出码：0 已合并（之前已经按策略合上的也算）；2 已登记，等一会儿自己会好（CI 在跑、
+                                             断网、限流），合并官巡视时再试；4 已登记，但要先处理（冲突、CI 没过、改动清单、草稿、
+                                             权限），干等没用；3 不归策略管，仍要常浩决定（例外、策略没生效、仓库没覆盖）；
+                                             1 其他（没读到名册或 PR、结果不明、PR 已在别处合并或关闭、被上限拦下、出错）
   merge_act.py revert <仓库#PR> [原因]        撤回一个按策略合并的 PR：开撤回 PR，记进账本
-环境变量同 merge_officer.py，另有 DT_GH_RETRY_WAITS（只读调用网络瞬断时每次重试前等几秒，逗号分隔，默认 3,5）、
+环境变量同 merge_officer.py，另有 DT_GH_RETRY_WAITS（只读调用每次重试前等几秒，逗号分隔，默认 3,5）、
+DT_MERGE_WAIT_STEP（auto --wait 隔几秒看一眼 CI，默认 30）、
 DT_MERGE_REQ_TIMEOUT（按策略合并、开撤回 PR 的请求最多活几秒，默认 60）、DT_PGREP / DT_PS（查进程表用的 pgrep、ps，自测用）。
 
 托管合并（#136）只能调 run_custody_merge（#132）：在函数里从本机钥匙串取合并执行器的专用令牌（常浩账号下只对沙盒仓库，
@@ -85,11 +91,12 @@ REF = re.compile(r"^([\w.-]+)#(\d+)@([0-9a-f]{7,40})$")
 COLOR = {mo.MERGE: "green", mo.RETURN: "orange", mo.ASK: "red"}
 CHECK_OK = {"SUCCESS", "NEUTRAL", "SKIPPED"}
 CHECK_WAIT = {"PENDING", "EXPECTED", "QUEUED", "IN_PROGRESS", "WAITING", "REQUESTED"}
-NET_ERR = re.compile(r"\bEOF\b|SSL_ERROR_SYSCALL|timed? ?out|connection reset|reset by peer|no such host|"
-                     r"could not resolve host|temporary failure in name resolution|dial tcp: lookup|"
-                     r"client connection lost|connection refused|GOAWAY|stream error", re.I)
+NET_ERR, AUTH_ERR, SERVER_ERR = mo.NET_ERR, mo.AUTH_ERR, mo.SERVER_ERR
 RATE_ERR = re.compile(r"rate limit", re.I)
-AUTH_ERR = re.compile(r"\b401\b|bad credentials|gh auth login|not logged in|authentication", re.I)
+# 免费账号的私有仓库没有分支保护和规则集，GitHub 固定这样回 403（#537，trainee-hub L-26）。只认这一句原文：
+# 别的 403（令牌失效、范围不够、被组织限制）仍是权限不足，不能当成「没有保护」。
+PLAN_ERR = re.compile(r"Upgrade to GitHub \w+ or make this repository public to enable this feature\b.*\(HTTP 403\)", re.I)
+GIT_LOCK = re.compile(r"cannot lock ref|unable to update local ref|\.lock': File exists|Another git process", re.I)
 DENY_ERR = re.compile(r"\b403\b|permission|not accessible|forbidden", re.I)
 GONE_ERR = re.compile(r"no pull requests found|could not resolve to a pullrequest|\b404\b|not found", re.I)
 UNCHANGED = "PR 没有任何改动"
@@ -106,7 +113,7 @@ REJECTED = re.compile(r"protected ref|rule violations|not mergeable|base branch 
 # 反过来列是有意的：漏认一种临时拒绝只是当天少试几次；漏认一种永久拒绝是每半小时撞一次。
 TRANSIENT = re.compile(r"rate limit|\(HTTP 429\)|secondary|abuse|Head branch was modified|Base branch was modified|"
                        r"\(HTTP 409\)|merge already in progress", re.I)
-SHA40 = re.compile(r"^[0-9a-f]{40}$")
+SHA40 = re.compile(r"[0-9a-f]{40}\Z")
 SECURITY = "/usr/bin/security"
 # 改动清单核对（agent-kit#210）：合并前把 PR 交给本机装好的 agent-kit 判断，和会话里 guard-git 拦合并是同一个判定。
 # node 先按环境变量，再按 PATH（Hermes 网关的 PATH 里有它自带的 node），最后看 Homebrew 的常见位置。
@@ -126,11 +133,12 @@ def at(step):
 
 class Stop(Exception):
     """核对没过或出错：不合并、不退回。按四段告诉常浩：卡在哪一步（创建时的 STEP）、为什么、现在的状态、怎么办。
-    todo 里的 {again} 输出时换成「再点一次合并」或「再说一次「退回 原因」」。"""
+    todo 里的 {again} 输出时换成「再点一次合并」或「再说一次「退回 原因」」。
+    soon：等一会儿自己会好的（CI 在跑、断网、限流、GitHub 出错）。只有这种才能说「会再试」，别的要有人先处理（#537）。"""
 
-    def __init__(self, why, todo, state=UNCHANGED, verdict=None):
+    def __init__(self, why, todo, state=UNCHANGED, verdict=None, soon=False):
         super().__init__(why)
-        self.why, self.todo, self.state, self.verdict, self.step = why, todo, state, verdict, STEP[0]
+        self.why, self.todo, self.state, self.verdict, self.step, self.soon = why, todo, state, verdict, STEP[0], soon
 
 
 def fail_text(verb, e):
@@ -149,11 +157,15 @@ def gh_stop(text, retried=0, other="gh 报了没归类的错"):
     raw = clip(text)
     if NET_ERR.search(text):
         tried = f"已自动重试 {retried} 次仍失败，" if retried else ""
-        return Stop(f"连不上 GitHub（网络中途断开：{raw}）", tried + "隔一分钟{again}")
+        return Stop(f"连不上 GitHub（网络中途断开：{raw}）", tried + "隔一分钟{again}", soon=True)
     if RATE_ERR.search(text):
-        return Stop(f"被 GitHub 拒绝：超出频率限制（{raw}）", "过一小时{again}")
+        return Stop(f"被 GitHub 拒绝：超出频率限制（{raw}）", "过一小时{again}", soon=True)
+    if SERVER_ERR.search(text):
+        tried = f"已自动重试 {retried} 次仍失败，" if retried else ""
+        return Stop(f"GitHub 自己出错了（{raw}）", tried + "隔几分钟{again}", soon=True)
     if AUTH_ERR.search(text):
-        return Stop(f"被 GitHub 拒绝：gh 登录失效（{raw}）", "需要常浩在电脑上重新登录 gh（gh auth login），之后{again}")
+        tried = f"已自动重试 {retried} 次仍是这样，" if retried else ""
+        return Stop(f"被 GitHub 拒绝：gh 登录失效（{raw}）", tried + "需要常浩在电脑上重新登录 gh（gh auth login），之后{again}")
     if DENY_ERR.search(text):
         return Stop(f"被 GitHub 拒绝：权限不足（{raw}）", "在电脑上交给 Claude 会话查 gh 的权限")
     if GONE_ERR.search(text):
@@ -303,11 +315,12 @@ def _mark_owner(repo, pr, head, decision, f=None, rules=None):
 
 # ---------- 执行 ----------
 
-def gh_read(args, what, missing=None, retry=True, timeout=None):
-    """只读的 gh 调用：网络瞬断时按 DT_GH_RETRY_WAITS 等几秒再试（默认 3 秒、5 秒各一次），别的错误不重试；
-    最后还是失败就按原因类别变成 Stop。missing：GitHub 回 404 时改抛这个（不当成「找不到 PR」）。合并、留言这类写操作不走这里。
+def gh_read(args, what, missing=None, retry=True, timeout=None, no_plan=None):
+    """只读的 gh 调用：网络瞬断、GitHub 5xx、gh 一时取不到登录（mo.retryable）时按 DT_GH_RETRY_WAITS 等几秒再试（默认 3 秒、
+    5 秒各一次），别的错误不重试；最后还是失败就按原因类别变成 Stop。missing：GitHub 回 404 时改抛这个（不当成「找不到 PR」）；
+    no_plan：GitHub 说这个仓库的套餐没有这项功能时改抛这个（PLAN_ERR）。合并、留言这类写操作不走这里。
     retry=False：只读一次，不等不重试；timeout：这一次最多等几秒（交出时顺带核对别的 PR 用，#509）。"""
-    waits = [float(x) for x in os.environ.get("DT_GH_RETRY_WAITS", "3,5").split(",") if x.strip()] if retry else []
+    waits = mo.retry_waits() if retry else []
     for tried, wait in enumerate([*waits, None]):
         try:
             return mo.gh_json(args, what) if timeout is None else mo.gh_json(args, what, timeout=timeout)
@@ -315,24 +328,59 @@ def gh_read(args, what, missing=None, retry=True, timeout=None):
             text = str(e).split("：", 1)[-1]              # 去掉 gh_json 加的「做什么：」前缀，只留原文
             if missing is not None and re.search(r"HTTP 404", text):
                 raise missing
-            if wait is None or not NET_ERR.search(text):
+            if no_plan is not None and PLAN_ERR.search(text):
+                raise no_plan
+            if wait is None or not mo.retryable(text):
                 raise gh_stop(text, tried)
             time.sleep(wait)
 
 
 def git(cwd, *args, timeout=120):
-    r = subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, timeout=timeout)
+    try:
+        r = subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise Stop(f"git {args[0]} 超过 {timeout} 秒没做完", "隔几分钟{again}", soon=True)
     if r.returncode != 0:
-        last = ((r.stderr or r.stdout).strip().splitlines() or ["未知"])[-1]
-        if NET_ERR.search(last):
-            raise gh_stop(last)
+        said = (r.stderr or r.stdout).strip()
+        last = (said.splitlines() or ["未知"])[-1]
+        if NET_ERR.search(said):
+            raise gh_stop(next(l for l in said.splitlines() if NET_ERR.search(l)))
+        if GIT_LOCK.search(said):
+            raise Stop(f"git {args[0]} 撞上另一个 git 在写同一个仓库（{clip(last)}）", "隔一分钟{again}", soon=True)
         raise Stop(f"git {args[0]} 出错（{clip(last)}）", "在电脑上交给 Claude 会话看")
     return r.stdout.strip()
 
 
+def git_fetch(path, *refs):
+    """git fetch：断网、撞锁这类隔一会儿会好的，按 retry_waits() 再试（#537）；别的错误不重试。"""
+    for wait in [*mo.retry_waits(), None]:
+        try:
+            return git(path, "fetch", "-q", "origin", *refs)
+        except Stop as e:
+            if wait is None or not e.soon:
+                raise
+            time.sleep(wait)
+
+
+def coverage(rules, repo, snap=None):
+    """同 mo.coverage_gap，但「这次没读到 GitHub 上的名册」不算不在覆盖里（#537）：抛 Stop，隔一会儿再来，不去找常浩。"""
+    snap = snap or mo.trusted_roster()
+    if isinstance(snap[1], mo.Unreachable):
+        raise roster_stop(snap[1])
+    return mo.coverage_gap(rules, repo, snap)
+
+
+def roster_stop(why):
+    """没读到 GitHub 上的名册：说清是没读到，不是这个仓库不归执行器管。"""
+    kind = gh_stop(why)
+    stop = Stop(f"{clip(why, 300)}（只是这次没读到，不是这个仓库不归执行器管）", kind.todo, soon=kind.soon)
+    stop.step = "读项目名册"
+    return stop
+
+
 def roster_growth(repo, f, rules):
     """#489 审查 P1-01：名册是合并执行器覆盖范围和执行配置的来源。覆盖有任何增减（新增、冻结转活跃、冻结、删除、改仓库）、
-    改了覆盖中项目的执行配置（github、category、path、main，见 mo.EXEC_FIELDS）、重复登记出现或消失的名册 PR 不按策略合并，
+    改了覆盖中项目的执行配置（github、category、path、main、required_checks，见 mo.EXEC_FIELDS）、重复登记出现或消失的名册 PR 不按策略合并，
     由常浩回一次「合并」；只改说明、删排除名单里本来不覆盖的项目，照常（判定在 mo.roster_changes）。
     名册仓库按名册目录的 git 远端认，基线和新版的名册从 GitHub 接口读（mo.roster_on_github），不检出、不运行；
     认不出、读不到都按例外办。返回例外理由列表。"""
@@ -344,6 +392,8 @@ def roster_growth(repo, f, rules):
     try:
         before, after = (json.loads(mo.roster_on_github(src, rel, sha))["projects"] for sha in (f["base_sha"], f["head_sha"]))
     except (mo.GhError, ValueError, KeyError, TypeError) as e:
+        if isinstance(e, mo.GhError) and mo.retryable(str(e)):    # 只是没读到：不当成例外去找常浩（#537）
+            raise gh_stop(str(e).split("：", 1)[-1])
         return [f"改了项目名册，核对不了它会不会改合并执行器的覆盖范围（{str(e)[-120:] or type(e).__name__}）"]
     return [f"改了项目名册，{x}" for x in mo.roster_changes(rules, before, after)]
 
@@ -367,7 +417,8 @@ def require_ci_passed(p):
     at("跑测试")
     checks = p.get("statusCheckRollup") or []
     if not checks:
-        raise Stop("这个版本没有任何 CI 检查结果（该有 CI 却没跑）", "在电脑上交给 Claude 会话看 CI 为什么没跑")
+        raise Stop("这个版本没有任何 CI 检查结果（该有 CI 却没跑）", "刚推的等一两分钟{again}；一直没有，在电脑上交给 Claude 会话看 CI 为什么没跑",
+                   soon=True)
     failed, waiting = [], []
     for c in checks:
         name = c.get("name") or c.get("context") or "?"
@@ -380,7 +431,7 @@ def require_ci_passed(p):
     if failed:
         raise Stop("CI 没过：" + "、".join(failed), "交回开这个 PR 的会话修，修好会有新卡片")
     if waiting:
-        raise Stop("CI 还在跑：" + "、".join(waiting), "等 CI 跑完{again}")
+        raise Stop("CI 还在跑：" + "、".join(waiting), "等 CI 跑完{again}", soon=True)
 
 
 def require_change_list(p, repo):
@@ -407,9 +458,18 @@ def require_change_list(p, repo):
                    "在电脑上交给 Claude 会话：确认本机装好了 agent-kit（node tools/install.mjs --apply），之后{again}")
 
 
+def read_pr(repo, pr, what):
+    """读 PR 状态。GitHub 的可合并状态是有人问了才算的，头一次常回 UNKNOWN：等几秒再读，算完为止（#537）。"""
+    for wait in [*mo.retry_waits(), None]:
+        p = gh_read(["pr", "view", str(pr), "--repo", repo, "--json", VIEW_FIELDS], what)
+        if wait is None or p.get("state") != "OPEN" or p.get("mergeStateStatus") != "UNKNOWN":
+            return p
+        time.sleep(wait)
+
+
 def check_pr(card, rules, main, ci=False, change_list=True, protected=True):
     at("取 PR 状态")
-    p = gh_read(["pr", "view", str(card["pr"]), "--repo", card["repo"], "--json", VIEW_FIELDS], f"{card['repo']}#{card['pr']} 取状态")
+    p = read_pr(card["repo"], card["pr"], f"{card['repo']}#{card['pr']} 取状态")
     at("核对版本")
     if p.get("state") != "OPEN":
         raise Stop(f"PR 已经是 {p.get('state')}", "不用再合，这张卡片可以不管了")
@@ -436,7 +496,8 @@ def check_pr(card, rules, main, ci=False, change_list=True, protected=True):
             require_protected_checks(p, card["repo"], main)
         at("核对版本")
     if state != "CLEAN":
-        raise Stop(f"GitHub 现在的合并状态是 {state}，不是 CLEAN", "隔几分钟{again}，还不行就在电脑上看")
+        raise Stop(f"GitHub 现在的合并状态是 {state}，不是 CLEAN", "隔几分钟{again}，还不行就在电脑上看",
+                   soon=state in (None, "UNKNOWN", "UNSTABLE"))       # 还没算完，或检查刚跑完、状态没跟上
     return p
 
 
@@ -621,9 +682,18 @@ def _merge_verdict(res, reply, detail, after, head):
     return "unsure"
 
 
-def run_owner_merge(card):
+def squash_title(p):
+    """squash 提交的标题：PR 现在的标题加（#号）。不写的话，仓库设置 COMMIT_OR_PR_TITLE 会在「只有一个提交」时拿那个提交的
+    标题（并入主分支的提交不算在内），PR 中途改了范围和标题，main 上留的还是第一版的说法（#537，trainee-hub L-27）。
+    说明仍按仓库设置取各提交的说明，里面有署名和「同类」那几行。没有标题返回空串，照旧由 GitHub 定。"""
+    title = " ".join(str(p.get("title") or "").split())
+    return f"{title} (#{p.get('number')})" if title and p.get("number") else ""
+
+
+def run_owner_merge(card, title=""):
     """卡片合并（B 档，常浩本人点的）：用本机 gh 登录。托管合并不能走这里，用 run_custody_merge。"""
-    cmd = [mo.GH, "pr", "merge", str(card["pr"]), "--repo", card["repo"], "--squash", "--match-head-commit", card["head"]]
+    cmd = [mo.GH, "pr", "merge", str(card["pr"]), "--repo", card["repo"], "--squash", "--match-head-commit", card["head"],
+           *(["--subject", title] if title else [])]
     res = _gh_write(cmd, None)
     res.pop("stdout"), res.pop("detail")
     return {**res, "identity": "owner"}
@@ -789,6 +859,15 @@ class _NoProtection(Exception):
     pass
 
 
+class _NoPlan(Exception):
+    """GitHub 说这个仓库的套餐没有分支保护、规则集这项功能（PLAN_ERR）。"""
+
+
+class Need(dict):
+    """{检查名: 要求由哪些应用发的集合}；where：这些要求是哪来的，报错时说给人听。"""
+    where = "分支保护要求的检查"
+
+
 def _required_app(value, name):
     """要求里指定的应用号（经典分支保护的 app_id、规则集的 integration_id）。没指定（空或 -1）返回 None；认不出就停。"""
     if value is None or value == -1:
@@ -802,15 +881,17 @@ def required_checks(repo, branch):
     """合进 branch 必须通过的检查（#492）：经典分支保护的 required_status_checks，加上对这个分支生效的规则集
     （rules/branches，含组织级）里 required_status_checks 规则的检查，两边合在一起。返回 {检查名: 要求由哪些应用发的集合}，
     没指定应用的是空集合；两边对同名检查指定了不同应用的，都要（#499）。一项都没有就停：不知道哪几项是必须跑的，
-    就没有「测试真的跑过」的证据。规则集要求特定工作流（workflows 规则）的，执行器核对不了，也停。读取走 gh_read（网络瞬断重试）。"""
-    need = {}
+    就没有「测试真的跑过」的证据。规则集要求特定工作流（workflows 规则）的，执行器核对不了，也停。读取走 gh_read（网络瞬断重试）。
+    免费账号的私有仓库没有这两项功能（#537，常浩 2027-01-02 定）：GitHub 明说没有、仓库也确实是私有的，改用项目名册登记的
+    required_checks，条件一样严（检查名加发它的应用都要对）；没登记就停。别的 403 照旧按权限不足停。"""
+    need, no_plan = Need(), False
 
     def add(name, app=None):
         need.setdefault(name, set()).update({_required_app(app, name)} - {None})
 
     try:
         d = gh_read(["api", f"repos/{repo}/branches/{branch}/protection/required_status_checks"], "读分支保护要求的检查",
-                    missing=_NoProtection())
+                    missing=_NoProtection(), no_plan=_NoPlan())
         for c in d.get("checks") or []:
             if c.get("context"):
                 add(c["context"], c.get("app_id"))
@@ -818,7 +899,12 @@ def required_checks(repo, branch):
             add(name)
     except _NoProtection:
         pass                                               # 没开经典分支保护：看规则集
-    rules = gh_read(["api", f"repos/{repo}/rules/branches/{branch}"], "读规则集")
+    except _NoPlan:
+        no_plan = True
+    try:
+        rules = gh_read(["api", f"repos/{repo}/rules/branches/{branch}"], "读规则集", no_plan=_NoPlan())
+    except _NoPlan:
+        no_plan, rules = True, []
     if not isinstance(rules, list) or not all(isinstance(r, dict) for r in rules):   # 结构不对不当成没有规则集（#498 审查 P2-02）
         raise Stop("读规则集：返回的不是规则列表，核对不了必须通过的检查", "隔几分钟{again}，还不行就在电脑上交给 Claude 会话看")
     for r in rules:
@@ -832,10 +918,29 @@ def required_checks(repo, branch):
         elif r.get("type") == "workflows":
             raise Stop(f"{branch} 的规则集要求特定工作流通过，合并执行器核对不了这种要求",
                        "在电脑上交给 Claude 会话：改成要求检查名（分支保护或规则集的 required_status_checks），或请常浩回「合并」")
+    if no_plan:
+        need.where = "项目名册登记的必过检查"
+        for c in registered_checks(repo):
+            add(c["context"], c["app_id"])
     if not need:
         raise Stop(f"{branch} 没开分支保护、规则集也没要求必须通过的检查，不知道哪几项检查必须真的跑过",
                    "在电脑上交给 Claude 会话给这个仓库的 main 开分支保护、要求 CI 检查")
     return need
+
+
+def registered_checks(repo):
+    """GitHub 不提供分支保护的私有仓库，名册里登记的必过检查（mo.roster_checks）。仓库其实不是私有的、没登记、写法不对都停。"""
+    d = gh_read(["api", f"repos/{repo}"], "看仓库是不是私有的")
+    if not isinstance(d, dict) or d.get("private") is not True:
+        raise Stop("GitHub 说这个仓库用不了分支保护，可它又不是私有仓库，对不上", "在电脑上交给 Claude 会话看")
+    checks, why = mo.roster_checks(repo)
+    if isinstance(why, mo.Unreachable):
+        raise roster_stop(why)
+    if not checks:
+        raise Stop(f"免费账号的私有仓库没有分支保护，{why}，不知道哪几项检查必须真的跑过",
+                   "在电脑上交给 Claude 会话：在 digital-twin 的 projects.json 给它登记 required_checks（检查名和发它的应用号），"
+                   "那个名册 PR 要常浩回「合并」")
+    return checks
 
 
 def unproven_apps(repo, head, name, apps):
@@ -867,7 +972,7 @@ def require_protected_checks(p, repo, branch):
     bad = unproven_checks(p, sorted(need)) or [x for name in sorted(need) if need[name]
                                                for x in unproven_apps(repo, p["headRefOid"], name, need[name])]
     if bad:
-        raise Stop("分支保护要求的检查没有真正跑成功：" + "、".join(bad), "交回开这个 PR 的会话看 CI 为什么没跑或被跳过")
+        raise Stop(f"{need.where}没有真正跑成功：" + "、".join(bad), "交回开这个 PR 的会话看 CI 为什么没跑或被跳过")
 
 
 def require_named_checks(p, names):
@@ -915,7 +1020,7 @@ def merge_revert_as_owner(repo, pr, head):
 def cmd_merge(ref):
     card = find_card(ref)
     rules = mo.load_rules()
-    gap = mo.coverage_gap(rules, card["repo"])
+    gap = coverage(rules, card["repo"])
     if gap:
         raise Stop(gap, "在电脑上交给 Claude 会话处理")
     path, main = project_of(card["repo"])
@@ -925,13 +1030,13 @@ def cmd_merge(ref):
     if MP.unsettled(card["repo"], card["pr"]):
         raise Stop("这个 PR 上一次按策略合并结果不明，还没核对清楚",
                    "先到 GitHub 上看它合上没有：已经合上就不用再点；还开着的话，请开 PR 的会话推一个新提交，等新卡片再决定")
-    check_pr(card, rules, main, ci=True)
-    git(path, "fetch", "-q", "origin")
+    p = check_pr(card, rules, main, ci=True)
+    git_fetch(path)
     ahead = git(path, "rev-list", "--count", f"origin/{main}..{main}")
     if ahead != "0":
         raise Stop(f"本机主目录的 {main} 有 {ahead} 个没推的提交", "按《工程流程》第 5 节在电脑上决定推不推，处理完{again}")
     at("执行合并")
-    why = run_owner_merge(card)["why"]
+    why = run_owner_merge(card, squash_title(p))["why"]
     at("合并后回读")
     try:
         after = gh_read(["pr", "view", str(card["pr"]), "--repo", card["repo"], "--json", "state,mergeCommit"], "合并后回读")
@@ -984,13 +1089,17 @@ def cmd_return(ref, reason):
 
 AUTO_REF = re.compile(r"^([\w.-]+(?:/[\w.-]+)?)#(\d+)(?:@([0-9a-f]{7,40}))?$")   # 仓库写短名或 owner/repo（#490 审查 P2-01）
 PULL_URL = re.compile(r"https://github\.com/[\w.-]+/[\w.-]+/pull/(\d+)")
-AUTO_EXIT = {"merged": 0, "waiting": 2, "exception": 3, "off": 3, "uncovered": 3}     # 其余退出码 1
+# waiting 等一会儿自己会好；blocked 已登记，但要有人先处理，干等没用（#537）。其余退出码 1
+AUTO_EXIT = {"merged": 0, "already": 0, "waiting": 2, "blocked": 4, "exception": 3, "off": 3, "uncovered": 3}
 
 
 def trusted_repo(name):
     """（完整仓库名, 名册快照）。auto、revert 入口先核对名册可不可信，再用这份名册解析仓库（#493）：本机名册旧了、
-    少了 GitHub 名册里有的项目时，说「名册不可信」、返回 3，而不是说「名册里没有」、返回 1。名册不可信抛 Untrusted。"""
+    少了 GitHub 名册里有的项目时，说「名册不可信」、返回 3，而不是说「名册里没有」、返回 1。名册不可信抛 Untrusted；
+    只是这次没读到 GitHub 上的名册（断网等）抛 Stop、返回 1，隔一会儿再来就行，不是要常浩决定的事（#537）。"""
     snap = mo.trusted_roster()
+    if isinstance(snap[1], mo.Unreachable):
+        raise roster_stop(snap[1])
     if snap[1]:
         raise Untrusted(f"这个仓库不在合并执行器覆盖范围里：{snap[1]}")
     hit, why = mo.resolve_repo(snap[0], name)
@@ -1014,10 +1123,25 @@ def verified_revert(repo, pr, head):
                and (m.get("revert") or {}).get("revert_head") == head for m in MP.merges())
 
 
+def ended_before(repo, pr, ref, p, want):
+    """交出的 PR 已经合并或关掉了（#537）。账本里是按策略合上的、版本也对，就算交出成功（多半是巡视先合了）。"""
+    if p.get("state") == "CLOSED":
+        return _res("gone", f"{ref} 没合并：PR 已经关闭，没有可合的。要合就重新打开，再重新交出。")
+    hit = MP.find_merged(repo, pr)
+    if hit and (not want or str(hit.get("head")).startswith(want)):
+        return _res("already", f"{ref}@{str(hit['head'])[:7]} 之前已经按策略合并了 → {str(hit.get('merge_commit'))[:7]}"
+                               f"（{hit['done_at'][:16]}，记录 {hit['id']}，{(hit.get('ready') or {}).get('by') or '未注明'}交出）。不用再交。",
+                    id=hit["id"], merge_commit=hit.get("merge_commit"))
+    return _res("gone", f"{ref} 没合并：PR 已经合并了（版本 {str(p.get('headRefOid'))[:7]}"
+                        + ("，和交出的版本不一样" if hit else "，不是合并执行器合的") + "），没有可合的，不用再交。")
+
+
 def auto_try(repo, pr, by, rules, want=None, register=True):
     """按策略合并一个 PR（调用方持 MP.locked()）。返回 {"status", "text", …}，status：
     off 策略没生效；uncovered 仓库不在覆盖范围里（mo.coverage_gap）；exception 例外，仍问常浩；frozen 上一次结果不明还没核对；
-    waiting 机械检查现在没过（已登记交出的，合并官每轮再试）；capped 今天到上限；merged；failed 回读确认没合上
+    waiting 机械检查现在没过、等一会儿自己会好（CI 在跑、断网）；blocked 机械检查没过、要有人先处理（冲突、清单、CI 红了、
+    权限）：这两种已登记交出的，合并官每轮都会再试；already 之前已经按策略合上了；gone PR 已经在别处合并或关掉，没有可合的；
+    capped 今天到上限；merged；failed 回读确认没合上
     （permanent：登录、权限、分支规则这类不会自己好的拒绝）；unsure 合并命令发了、回读没成功（下一轮只读核对，不重发）。
     GitHub 没给出改动文件总数或来源仓库的，和别的例外一样返回 exception（#260-P2-09）。
     want：交出时的 HEAD（前缀也行），PR 现在不是这个版本就不合；register：把现在的版本登记为交出（auto 命令用）。
@@ -1027,7 +1151,7 @@ def auto_try(repo, pr, by, rules, want=None, register=True):
     on, why, sig = MP.active(rules)
     if not on:
         return _res("off", f"{ref} 没合并：{why}。这个 PR 仍等常浩说合并。")
-    gap = mo.coverage_gap(rules, repo)
+    gap = coverage(rules, repo)
     if gap:
         return _res("uncovered", f"{ref} 没合并：{gap}。仍等常浩说合并。")
     broken = MP.ledger_problem()
@@ -1039,7 +1163,10 @@ def auto_try(repo, pr, by, rules, want=None, register=True):
                               "PR 一直开着、版本没变的不会自己放开：要合就给它推一个新提交，再重新交出。")
     path, main = project_of(repo)
     at("取 PR 状态")
-    p = gh_read(["pr", "view", str(pr), "--repo", repo, "--json", VIEW_FIELDS], f"{ref} 取状态")
+    p = read_pr(repo, pr, f"{ref} 取状态")
+    if p.get("state") in ("MERGED", "CLOSED"):              # 没有可合的：不登记，以前的登记也清掉（#537：原来照样说「会再试」）
+        MP.drop_handoff(repo, pr)
+        return ended_before(repo, pr, ref, p, want)
 
     def judge(p):
         """按一次读取判：状态不对抛 Stop；返回 (状态快照, 档, 建议, 理由, 例外的答复或 None)。"""
@@ -1067,21 +1194,41 @@ def auto_try(repo, pr, by, rules, want=None, register=True):
     ready = MP.add_handoff(repo, pr, head, by) if register else \
         next((h for h in MP.handoffs() if (h["repo"], str(h["pr"]), h["head"]) == (repo, str(pr), head)), None)
     card = {"repo": repo, "pr": str(pr), "head": head, "title": f["title"]}
+
+    def held(e):
+        """机械检查没过：会自己好的才说会再试；要人处理的说清怎么处理，不让会话干等（#537）。"""
+        again = f"再跑一次 merge_act.py auto {ref}@{head[:7]}"
+        if e.soon:
+            tail = (f"已登记交出，条件满足就合：合并官每轮巡视会再试（夜里不巡）；想当场等到合上，{again} --wait。"
+                    "PR 有新提交要重新交出。" if ready else "")
+        else:
+            todo = e.todo.replace("{again}", again)
+            tail = (f"干等不会好，要先处理：{todo or '按上面这句处理，之后' + again}。" if register else "")
+            tail += "已登记交出，处理好后合并官巡视时也会再试；PR 有新提交要重新交出。" if ready and register else ""
+        return _res("waiting" if e.soon else "blocked", f"{ref}@{head[:7]} 现在还不能合：在『{e.step}』这一步{e.why}。{tail}",
+                    step=e.step, why=e.why, head=head)
+
     try:
         p = check_pr(card, rules, main, ci=True, change_list=not verified_revert(repo, pr, head))
-        git(path, "fetch", "-q", "origin")
+        git_fetch(path)
         ahead = git(path, "rev-list", "--count", f"origin/{main}..{main}")
         if ahead != "0":
-            raise Stop(f"本机主目录的 {main} 有 {ahead} 个没推的提交", "")
+            raise Stop(f"本机主目录的 {main} 有 {ahead} 个没推的提交", "按《工程流程》第 5 节列给常浩，由他决定推不推；处理完{again}")
     except Stop as e:
-        return _res("waiting", f"{ref}@{head[:7]} 现在还不能合：在『{e.step}』这一步{e.why}。"
-                               + ("已登记交出，合并官每轮巡视会再试，条件满足就合；PR 有新提交要重新交出。" if ready else ""),
-                    step=e.step, why=e.why)
-    f, tier, sug, reasons, exc = judge(p)                   # 以最后这次读取为准再判一遍（#260-P1-04）：两次读取之间
-    if exc:                                                 # 加了 needs-info、文件集合变了，都按例外办；交出登记作废
+        return held(e)
+    try:                                                    # 以最后这次读取为准再判一遍（#260-P1-04）：两次读取之间
+        f, tier, sug, reasons, exc = judge(p)               # 加了 needs-info、文件集合变了，都按例外办；交出登记作废
+    except Stop as e:
+        if not e.soon:
+            raise
+        return held(e)                                      # 只是这次没读到（名册 PR 要读两版名册，#537）
+    if exc:
         MP.drop_handoff(repo, pr)
         return exc
-    gap = mo.coverage_gap(rules, repo)                     # 发合并请求前最后再按 GitHub 上最新的名册核一次（第 2 轮审查 P1-01）
+    try:
+        gap = coverage(rules, repo)                        # 发合并请求前最后再按 GitHub 上最新的名册核一次（第 2 轮审查 P1-01）
+    except Stop as e:                                      # 这次没读到名册：交出登记留着，不当成退出覆盖（#537）
+        return held(e)
     if gap:
         MP.drop_handoff(repo, pr)
         return _res("uncovered", f"{ref} 没合并：{gap}。仍等常浩说合并。")
@@ -1091,7 +1238,9 @@ def auto_try(repo, pr, by, rules, want=None, register=True):
         return _res("capped", f"{ref} 没合并：今天按策略已经合了 {MP.merged_count(day)} 个，到上限 {cap} 了。"
                               "明天自动继续；要今天合，常浩说一声。")
     mid = "m-" + re.sub(r"\D", "", mo.now())[:14] + "-" + os.urandom(3).hex()
-    cmd = [mo.GH, "api", "-X", "PUT", f"repos/{repo}/pulls/{pr}/merge", "-f", "merge_method=squash", "-f", f"sha={head}"]
+    title = squash_title(p)
+    cmd = [mo.GH, "api", "-X", "PUT", f"repos/{repo}/pulls/{pr}/merge", "-f", "merge_method=squash", "-f", f"sha={head}",
+           *(["-f", f"commit_title={title}"] if title else [])]
     at("执行合并")
     # 关的分界点（#260-P1-03）：在开关锁里最后读一次开关、记「要合」、起合并请求的子进程，出了锁再等结果。
     # 「关自动合并」拿的是同一把锁：它成功之后不会再有新的合并请求启动；已经启动的照常做完。
@@ -1267,6 +1416,15 @@ def reconcile_unsettled(repo=None, pr=None, remind=True, skip=None, budget=None)
 BYPASS_NOTE = "PR 已合并，账本里没有合并执行器的记录（会话或网页上直接合的）"
 
 
+def handed_before(r):
+    """绕过记录里带上「合之前交出过没有、当时为什么没合」（#537）：例外经常浩点头后手动合的，和从没交出过的，是两回事。
+    只按本机的交出记录写，证明不了常浩点没点过头。合并之后才有的记录不算。"""
+    a = MP.last_attempt(r["repo"], r["pr"])
+    if not a or not isinstance(a.get("at"), str) or (r["outcome_at"] and MP.merged_since(a["at"], r["outcome_at"])):
+        return {}
+    return {"handed": {k: a.get(k) for k in ("at", "by", "head", "status", "why")}}
+
+
 def record_bypasses(rules, settled, since):
     """记「没经合并执行器的合并」（调用方持 MP.locked()）。只算签署后合的、合并那一刻项目在覆盖里的（#491）：还没准入、
     冻结中合的不算，合完才冻结的照算。合并那一刻在不在覆盖里按名册提交历史判（MP.coverage_timeline）；读不到历史时不拿
@@ -1301,7 +1459,8 @@ def record_bypasses(rules, settled, since):
     for r in cands:
         seen = r["head_sha"] == r["outcome_head"]           # 合进去的版本巡视看到过没有；没看到就不拿旧版本的判定顶（#498 审查 P2-07）
         rest = {"title": r["title"], "head": r["outcome_head"], "tier": r["tier"] if seen else "未判定",
-                "suggestion": r["suggestion"] if seen else "未判定", "merged_at": r["outcome_at"], "policy_signed_at": since}
+                "suggestion": r["suggestion"] if seen else "未判定", "merged_at": r["outcome_at"], "policy_signed_at": since,
+                **handed_before(r)}
         if not r["outcome_at"]:                            # GitHub 说合了却没给合并时间：核对不了，记待核实，须同版时间证据（#498 审查 P1-01 D）
             MP.append({"event": "bypass_unknown", "repo": r["repo"], "pr": r["pr"], **rest, "why": "GitHub 没给合并时间",
                        "note": "PR 已合并、账本里没有合并执行器的记录；GitHub 没给合并时间，核对不了是不是签署后、在覆盖里合的，待人工核实"})
@@ -1315,7 +1474,7 @@ def record_bypasses(rules, settled, since):
     for (repo, pr), u in unknown.items():                 # 以前读不到历史的：这一轮读到了，结算
         if (repo, pr) in recorded or not u.get("merged_at"):
             continue                                       # 没有合并时间的结算不了，留着待人工核实
-        rest = {k: u.get(k) for k in ("title", "head", "tier", "suggestion", "merged_at", "policy_signed_at")}
+        rest = {k: u.get(k) for k in ("title", "head", "tier", "suggestion", "merged_at", "policy_signed_at", "handed") if k in u}
         if MP.covered_at(timeline, repo, u["merged_at"]):
             MP.append({"event": "bypass", "repo": repo, "pr": pr, **rest, "note": BYPASS_NOTE + "（名册历史之前读不到，这一轮核实）"})
         else:
@@ -1388,7 +1547,15 @@ def auto_scan(rules, open_now, settled):
     return said
 
 
-def cmd_auto(ref, by):
+WAIT_STEP = 30.0       # 秒。auto --wait 每隔多久看一眼 CI
+WAIT_MAX = 180         # 分钟。--wait 最多等这么久
+NO_CHECK_GRACE = 300   # 秒。等了这么久还一项检查都没有，就不是「刚推、还没登记」了
+
+
+def cmd_auto(ref, by, wait=0):
+    """交出一个 PR 并当场试合，返回退出码。wait：CI 在跑、断网这类会自己好的，在这里等着、好了当场合，最多等几分钟
+    （#537：原来要会话自己写轮询，或等巡视，夜里交出的要等到早上）。等的时候不占合并锁；合的条件一条不少，每次都从头核对。
+    第一次读到 PR 之后就钉住那个版本：等的时候又推了新提交，按「版本变了」停下，不会合进没交出过的版本。"""
     m = AUTO_REF.match(ref.strip())
     if not m:
         raise Stop(f"看不懂「{ref}」（要写成 仓库#PR，或 仓库#PR@版本，例如 my-skills#121@1a2b3c4）", "")
@@ -1396,11 +1563,81 @@ def cmd_auto(ref, by):
     # PR 号规范成不带前导零的写法：gh 和 GitHub 把 05、0005 都当成 5，账本和交出登记却按原样的字符串比，
     # 不规范的话 app#05 能绕过 app#5 的结果不明和「要写版本号」的约束（#260-P1-01，第 7 轮审查）。
     pr = str(int(pr))
+    begin = time.monotonic()
+    deadline, told = begin + 60 * min(wait, WAIT_MAX), ""
+    while True:
+        res, stop = {}, None
+        try:
+            res = auto_once(name, pr, want, by)
+        except (Stop, MP.Rejected) as e:                   # Rejected：合并锁没等到，别的合并或巡视正在跑
+            stop = e
+        want = res.get("head") or want
+        soon = res.get("status") == "waiting" or isinstance(stop, MP.Rejected) or getattr(stop, "soon", False)
+        if not soon or time.monotonic() >= deadline:
+            break
+        why = res.get("why") or str(stop)
+        if why != told:
+            print(f"{name}#{pr} 还不能合：{why}。在等，最多再等 {max(1, round((deadline - time.monotonic()) / 60))} 分钟。", flush=True)
+            told = why
+        if not wait_ready(res.get("repo"), pr, want, begin, deadline):
+            break
+    if stop:
+        raise stop
+    if wait and soon:
+        print(f"{name}#{pr} 等了 {round((time.monotonic() - begin) / 60)} 分钟还没好。", flush=True)
+    print(res["text"])
+    return AUTO_EXIT.get(res["status"], 1)
+
+
+def wait_ready(repo, pr, head, begin, deadline):
+    """不拿锁，隔 WAIT_STEP 秒看一眼 PR，直到值得再交一次：CI 都跑完了、PR 换了版本或不再开着。
+    返回 False 表示不用再等：时间到了，或推上去好一阵了还一项检查都没有。还没读到过 PR（上次断网）的，歇一会儿就再交一次。"""
+    step = float(os.environ.get("DT_MERGE_WAIT_STEP") or WAIT_STEP)
+    while True:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return False
+        time.sleep(min(step, left))
+        if not (repo and head):
+            return True
+        try:
+            p = gh_read(["pr", "view", pr, "--repo", repo, "--json", "state,headRefOid,statusCheckRollup"], "等 CI")
+        except Stop as e:
+            if e.soon:
+                continue
+            raise
+        if p.get("state") != "OPEN" or not str(p.get("headRefOid")).startswith(head):
+            return True
+        checks = p.get("statusCheckRollup") or []
+        if not checks:
+            if time.monotonic() - begin >= NO_CHECK_GRACE:
+                return False
+            continue
+        if all(str(c.get("status") or "COMPLETED").upper() == "COMPLETED"
+               and str(c.get("conclusion") or c.get("state") or "").upper() not in CHECK_WAIT | {""} for c in checks):
+            return True
+
+
+def auto_once(name, pr, want, by):
+    """交出一次：返回 auto_try 的结果（带 repo）。没合成的记一条交出记录（MP.note_attempt）。"""
     try:
         repo, _ = trusted_repo(name)
     except Untrusted as e:
-        print(f"{name}#{pr} 没合并：{e}")
-        return 3
+        return _res("uncovered", f"{name}#{pr} 没合并：{e}")
+    res = {}
+    try:
+        res = {**auto_locked(name, repo, pr, want, by), "repo": repo}
+        return res
+    except (Stop, MP.Rejected) as e:
+        res = {"status": "stopped", "step": getattr(e, "step", None), "why": str(e)}
+        raise
+    finally:
+        if res and res["status"] not in ("merged", "already"):
+            MP.note_attempt({"repo": repo, "pr": pr, "head": res.get("head") or want, "by": by, "status": res["status"],
+                             "step": res.get("step"), "why": clip(res.get("why") or res.get("text") or "", 300)})
+
+
+def auto_locked(name, repo, pr, want, by):
     with MP.locked():
         pending = MP.unsettled(repo, pr)
         # 先当场只读核对结果不明的记录（#509）：这个 PR 自己的照旧完整核对；再顺带核对别的 PR 的（限时、每条只读一次）。
@@ -1413,8 +1650,7 @@ def cmd_auto(ref, by):
             print(line)
         known = MP.find_merged(repo, pr, statuses=("merged_unknown",))
         if known:                                          # 核对出来已经合并了（来源不明）：没有可合的，不登记交出（#509 审查 P2-01）
-            print(f"{name}#{pr} 没合并：账本里它已核对为「已合并、来源不明」（记录 {known['id']}），没有可合的。")
-            return 1                                       # 最后一行总是这个 PR 自己的结论（审查 P3-01）
+            return _res("gone", f"{name}#{pr} 没合并：账本里它已核对为「已合并、来源不明」（记录 {known['id']}），没有可合的。")
         settled = [m for m in MP.merges() if (m["repo"], str(m["pr"])) == (repo, str(pr)) and m["status"] == "not_merged"]
         if not want and settled:
             # 这个 PR 有过「结果不明、后来结清为没合上」的按策略合并：从此交出它都要写明版本号（#260-P1-01，第 5、6 轮）。
@@ -1423,13 +1659,10 @@ def cmd_auto(ref, by):
             closed = settled[-1].get("state_now") == "CLOSED"
             why = ("核对时 PR 已关闭（关着的 PR 不能合；重新打开后要看过现在的版本再交出）" if closed
                    else "核对时 PR 已经换了版本")
-            print(f"{name}#{pr} 没合并：这个 PR 有过一次按策略合并结果不明、后来结清为没合上（{why}）。"
-                  f"从此交出它都要写明版本号：这次没写，不知道交出的是不是现在这个版本，所以不登记、不合并。"
-                  f"看过现在的版本后再交出：merge_act.py auto {name}#{pr}@<版本前缀>")
-            return 1
-        res = auto_try(repo, pr, by, mo.load_rules(), want=want, register=True)
-    print(res["text"])
-    return AUTO_EXIT.get(res["status"], 1)
+            return _res("need_head", f"{name}#{pr} 没合并：这个 PR 有过一次按策略合并结果不明、后来结清为没合上（{why}）。"
+                        f"从此交出它都要写明版本号：这次没写，不知道交出的是不是现在这个版本，所以不登记、不合并。"
+                        f"看过现在的版本后再交出：merge_act.py auto {name}#{pr}@<版本前缀>")
+        return auto_try(repo, pr, by, mo.load_rules(), want=want, register=True)
 
 
 REVERT_VIEW = ("number,url,state,body,baseRefName,headRefOid,isCrossRepository,headRepository,headRepositoryOwner,"
@@ -1487,7 +1720,7 @@ def _revert_content_why(path, main, number, head, merge_commit):
         return subprocess.run(["git", "-C", str(path), "merge-base", "--is-ancestor", older, newer],
                               capture_output=True, timeout=120).returncode == 0
     try:
-        git(path, "fetch", "-q", "origin", main, f"refs/pull/{number}/head")
+        git_fetch(path, main, f"refs/pull/{number}/head")
         h = git(path, "rev-list", "--parents", "-n", "1", head + "^{commit}").split()
         m = git(path, "rev-list", "--parents", "-n", "1", merge_commit + "^{commit}").split()
         if len(h) != 2:
@@ -1583,7 +1816,7 @@ def cmd_revert(ref, reason):
     rules = mo.load_rules()
     try:
         repo, snap = trusted_repo(name)
-        gap = mo.coverage_gap(rules, repo, snap)            # 开撤回 PR 之前就核对覆盖（#493）：退出覆盖的项目不开
+        gap = coverage(rules, repo, snap)                   # 开撤回 PR 之前就核对覆盖（#493）：退出覆盖的项目不开
         if gap:
             raise Untrusted(gap)
     except Untrusted as e:
@@ -1604,7 +1837,7 @@ def cmd_revert(ref, reason):
             if again:
                 rev = _adopt_revert(repo, pr, hit, path, main, orig, again)
         if not rev:
-            gap = mo.coverage_gap(rules, repo)              # 真开撤回 PR 之前再读一次 GitHub 名册（#498 审查 P2-03）：
+            gap = coverage(rules, repo)                     # 真开撤回 PR 之前再读一次 GitHub 名册（#498 审查 P2-03）：
             if gap:                                         # 入口核过以后名册 PR 可能刚合进去、项目刚冻结
                 print(f"{name}#{pr} 没撤回：{gap}")
                 return 3
@@ -1774,6 +2007,7 @@ def main(argv=None):
     u = sub.add_parser("auto")
     u.add_argument("ref")
     u.add_argument("--by", default="会话")
+    u.add_argument("--wait", nargs="?", type=float, const=60, default=0, metavar="分钟")
     v = sub.add_parser("revert")
     v.add_argument("ref")
     v.add_argument("reason", nargs="*")
@@ -1791,7 +2025,7 @@ def main(argv=None):
         if a.cmd == "merge":
             return with_merge_lock(cmd_merge, a.ref)
         if a.cmd == "auto":
-            return cmd_auto(a.ref, a.by)
+            return cmd_auto(a.ref, a.by, a.wait)
         if a.cmd == "revert":
             return cmd_revert(a.ref, " ".join(a.reason))
         return with_merge_lock(cmd_return, a.ref, " ".join(a.reason))

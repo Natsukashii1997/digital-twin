@@ -46,9 +46,9 @@ def git(*a):
         return ""
     r = subprocess.run(["git", "-C", real, "-c", "user.name=gh", "-c", "user.email=gh@t", *a], capture_output=True, text=True)
     return r.stdout.strip().split("\n")[0] if r.returncode == 0 else ""
-def land(n):                                          # 真的 squash 合并进裸仓库的 main；做不了返回空
+def land(n, title=""):                                # 真的 squash 合并进裸仓库的 main；做不了返回空
     tree = git("merge-tree", "--write-tree", "--no-messages", "refs/heads/main", "refs/pull/%s/head" % n)
-    sha = tree and git("commit-tree", tree, "-p", "refs/heads/main", "-m", "squash #%s" % n)
+    sha = tree and git("commit-tree", tree, "-p", "refs/heads/main", "-m", title or "squash #%s" % n)
     if sha:
         git("update-ref", "refs/heads/main", sha)
     return sha or "f" * 40
@@ -61,7 +61,11 @@ def undo(merged, n):                                  # 真的撤回提交：以
 args = sys.argv[1:]
 if args[:1] == ["api"] and any("/contents/" in a for a in args):   # GitHub 文件内容接口：从「GitHub」这个裸仓库读（#490 第 3 轮）；
     # 读名册不是 PR 操作，不记进 calls.jsonl
-    if (root / "contents_fail").exists():
+    if (root / "contents_fail").exists():             # 里面写了话就照那句报错；contents_flaky 里写数字：只断前几次（#537）
+        sys.stderr.write(((root / "contents_fail").read_text().strip() or 'Get "https://api.github.com/repos/x/contents": EOF') + "\n"); sys.exit(1)
+    flaky = root / "contents_flaky"
+    if flaky.exists() and int(flaky.read_text() or 0) > 0:
+        flaky.write_text(str(int(flaky.read_text()) - 1))
         sys.stderr.write('Get "https://api.github.com/repos/x/contents": EOF\n'); sys.exit(1)
     if (root / "contents_corrupt").exists():                          # 内容里有 base64 以外的字符（#493）
         print(json.dumps({"encoding": "base64", "content": "e30=@@"})); sys.exit(0)
@@ -72,6 +76,8 @@ if args[:1] == ["api"] and any("/contents/" in a for a in args):   # GitHub 文�
         plan["seen"] = plan.get("seen", 0) + 1
         later.write_text(json.dumps(plan))
         if plan["seen"] > plan["n"]:
+            if plan["content"] is None:                   # 写 null：从这次起断网（#537）
+                sys.stderr.write('Get "https://api.github.com/repos/x/contents": EOF\n'); sys.exit(1)
             import base64
             print(json.dumps({"encoding": "base64", "content": base64.b64encode(plan["content"].encode()).decode()})); sys.exit(0)
     path, _, ref = spec.split("/contents/", 1)[1].partition("?ref=")
@@ -94,11 +100,21 @@ if args[:1] == ["api"] and any("/commits?path=" in a for a in args):   # 名册�
     rows = [l.split(" ", 1) for l in log if l.strip()]
     per, page = int(q["per_page"][0]), int(q["page"][0])
     print(json.dumps([{"sha": s, "commit": {"committer": {"date": d}}} for s, d in rows[(page - 1) * per:page * per]])); sys.exit(0)
+NO_PLAN = "gh: Upgrade to GitHub Pro or make this repository public to enable this feature. (HTTP 403)\n"   # 免费账号的私有仓库（#537）
+if args[:1] == ["api"] and len(args) == 2 and args[1].startswith("repos/") and args[1].count("/") == 2:   # 仓库本身：private.json
+    # 里列出的是私有的；读设置不是 PR 操作，不记进 calls.jsonl
+    private = json.loads((root / "private.json").read_text()) if (root / "private.json").exists() else []
+    print(json.dumps({"full_name": args[1][6:], "private": args[1][6:] in private})); sys.exit(0)
 if args[:1] == ["api"] and any("/rules/branches/" in a for a in args):   # 对分支生效的规则集（#498 审查 P2-02）：rules.json 按仓库给，
     # 不写的没有规则集；不记进 calls.jsonl
     spec = next(a for a in args if "/rules/branches/" in a).split("/")
     conf = json.loads((root / "rules.json").read_text()) if (root / "rules.json").exists() else {}
-    print(json.dumps(conf.get(spec[1] + "/" + spec[2], []))); sys.exit(0)
+    got = conf.get(spec[1] + "/" + spec[2], [])
+    if got == "plan":
+        sys.stderr.write(NO_PLAN); sys.exit(1)
+    if isinstance(got, str):                               # 写成字符串的：照这句话报错
+        sys.stderr.write(got + "\n"); sys.exit(1)
+    print(json.dumps(got)); sys.exit(0)
 REQ = "/protection/required_status_checks"
 if args[:1] == ["api"] and any(a.endswith(REQ) for a in args):   # main 分支保护要求的检查（#492）：protection.json 按仓库给，
     # 不写的默认要求 test，写 null 的当没开分支保护；读设置不是 PR 操作，不记进 calls.jsonl
@@ -113,6 +129,8 @@ if args[:1] == ["api"] and any(a.endswith(REQ) for a in args):   # main 分支�
         sys.stderr.write("gh: Branch not protected (HTTP 404)\n"); sys.exit(1)
     if need == "403":
         sys.stderr.write("gh: Resource not accessible by integration (HTTP 403)\n"); sys.exit(1)
+    if isinstance(need, str):                              # "plan"：没有这项功能；别的字符串照那句话报错
+        sys.stderr.write(NO_PLAN if need == "plan" else need + "\n"); sys.exit(1)
     full = [c if isinstance(c, dict) else {"context": c, "app_id": 15368} for c in need]   # 写成对象的原样给（#499：指定别的应用）
     print(json.dumps({"strict": False, "contexts": [c["context"] for c in full], "checks": full})); sys.exit(0)
 if args[:1] == ["api"] and any("/check-runs?" in a for a in args):   # 某个提交上的检查运行，带发它的应用（#499）：
@@ -179,6 +197,26 @@ if args[:2] == ["pr", "view"]:
            or ((root / "put_called").exists() and fail("view_after_put")))
     if msg:
         die(msg)
+def nth(name):                                       # FAKE_DIR/<name> 里写了还剩几次：每调一次减一；返回减之前的数，没有这个文件是 None
+    f = root / name
+    if not f.exists():
+        return None
+    n = int(f.read_text() or 0)
+    f.write_text(str(max(0, n - 1)))
+    return n
+if args[:2] == ["pr", "view"]:
+    if (nth("unknown_views") or 0) > 0:                # 前几次读，可合并状态还没算出来（#537）
+        pr = dict(pr, mergeStateStatus="UNKNOWN", mergeable="UNKNOWN")
+    after = root / "after_views.json"                  # 读过 n 次以后 PR 变成 change 那样（等 CI 的用例：跑完、没过、换了版本、被合掉）
+    if after.exists():
+        plan = json.loads(after.read_text())
+        plan["n"] -= 1
+        if plan["n"] < 0:
+            pr.update(plan["change"])
+            (root / "prs.json").write_text(json.dumps(prs))
+            after.unlink()
+        else:
+            after.write_text(json.dumps(plan))
 if args[:2] == ["pr", "merge"] and fail("merge"):
     die('Post "https://api.github.com/graphql": EOF')
 if args[:2] == ["pr", "comment"]:
@@ -212,7 +250,7 @@ if args[:2] == ["pr", "apimerge"]:
         die((root / "merge_error").read_text().strip())
     if (root / "merge_fail").exists() or [a for a in args if a.startswith("sha=")] != ["sha=" + pr["headRefOid"]]:
         die("gh: Head branch was modified. Review and try the merge again. (HTTP 409)")
-    sha = land(pr["number"])
+    sha = land(pr["number"], next((a.split("=", 1)[1] for a in args if a.startswith("commit_title=")), ""))
     pr["state"], pr["mergeCommit"] = "MERGED", {"oid": sha}
     (root / "prs.json").write_text(json.dumps(prs))
     if fail("merge_lost"):
@@ -433,7 +471,8 @@ class MergeAct(Fixture, unittest.TestCase):
         self.assertIn(f"已合并 {self.ref}（PR 5）→ fffffff。CI 通过。", r.stdout)
         self.assertIn("主目录已拉齐到", r.stdout)
         merge = [c for c in self.calls() if c[:2] == ["pr", "merge"]]
-        self.assertEqual(merge, [["pr", "merge", "5", "--repo", "o/app", "--squash", "--match-head-commit", self.head]])
+        self.assertEqual(merge, [["pr", "merge", "5", "--repo", "o/app", "--squash", "--match-head-commit", self.head,
+                                  "--subject", "PR 5 (#5)"]])                 # 标题用 PR 现在的标题（#537）
         self.assertEqual(self.ledger()[0]["owner"], "合并")
         self.assertEqual(len(sh(self.main, "worktree", "list").splitlines()), 1)   # 没为跑测试建 worktree
         self.assertFalse((self.tmp / "runs").exists())                    # 没在本机跑测试
