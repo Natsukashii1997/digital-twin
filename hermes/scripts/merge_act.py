@@ -500,9 +500,9 @@ def check_pr(card, rules, main, ci=False, change_list=True, protected=True):
         raise Stop("改动碰了敏感路径（L3），飞书里不合并", "在电脑上交给 Claude 会话处理")
     state = p.get("mergeStateStatus")
     if p.get("mergeable") == "CONFLICTING" or state == "DIRTY":
-        raise Stop("和主分支有冲突", "在电脑上交给开这个 PR 的会话并入主分支、解掉冲突，推上去后{next}")
+        raise Stop("和主分支有冲突", "在电脑上交给开这个 PR 的会话变基、解掉冲突（登记表 DECIDED.md 冲突的不变基，把主分支合进来、两边的行都留），推上去后{next}")
     if state == "BEHIND":
-        raise Stop("落后主分支", "在电脑上交给开这个 PR 的会话并入主分支，推上去后{next}")
+        raise Stop("落后主分支", "在电脑上交给开这个 PR 的会话变基，推上去后{next}")
     if ci:
         require_ci_passed(p)                          # CI 没过或在跑时 GitHub 报 UNSTABLE，先说清楚是 CI
         if protected:

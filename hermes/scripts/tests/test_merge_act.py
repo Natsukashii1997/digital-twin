@@ -534,10 +534,10 @@ class MergeAct(Fixture, unittest.TestCase):
         self.assert_stopped("又有提交", todo="等新卡片", before=lambda: self.update_pr(headRefOid="1" * 40))
 
     def test_stop_when_behind_or_conflict(self):
-        self.assert_stopped("落后主分支", todo="并入主分支", before=lambda: self.update_pr(mergeStateStatus="BEHIND"))
+        self.assert_stopped("落后主分支", todo="变基", before=lambda: self.update_pr(mergeStateStatus="BEHIND"))
 
     def test_stop_when_conflict(self):
-        self.assert_stopped("有冲突", todo="并入主分支", before=lambda: self.update_pr(mergeable="CONFLICTING", mergeStateStatus="DIRTY"))
+        self.assert_stopped("有冲突", todo="变基", before=lambda: self.update_pr(mergeable="CONFLICTING", mergeStateStatus="DIRTY"))
 
     def test_stop_when_not_clean(self):
         self.assert_stopped("BLOCKED", todo="隔几分钟再点一次合并", before=lambda: self.update_pr(mergeStateStatus="BLOCKED"))
