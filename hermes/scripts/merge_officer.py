@@ -449,7 +449,7 @@ def write_rows(rows):
 def read_facts():
     out = {}
     if FACTS.exists():
-        for line in FACTS.read_text(encoding="utf-8").splitlines():
+        for line in FACTS.read_text(encoding="utf-8").split("\n"):   # 只认 \n：PR 标题里有 U+2028 时 splitlines 会把一条记录切断（#539）
             try:
                 f = json.loads(line)
             except ValueError:

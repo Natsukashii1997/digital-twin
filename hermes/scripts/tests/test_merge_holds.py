@@ -46,16 +46,43 @@ class Decided(unittest.TestCase):
         return D.problems(old or doc(*TABLE), new)[0]
 
     def test_added_rows_and_pointers_pass(self):
-        tail = "；已被 2027-01-02「首页换成彩色」那行取代"
+        tail, more = "；已被 2027-01-02「首页换成彩色」那行取代", [*TABLE, NEW]
         for name, new in {"没改": doc(*TABLE), "只加行": doc(*TABLE[:6], NEW, *TABLE[6:]),
-                          "备注末尾补指向": changed(NO_TIER, NO_TIER[:-2] + tail + " |"),
-                          "空备注里写指向": changed(LOCKED, LOCKED[:-1] + tail[1:] + " |"),
+                          "备注末尾补指向": changed(NO_TIER, NO_TIER[:-2] + tail + " |", more),
+                          "空备注里写指向": changed(LOCKED, LOCKED[:-1] + tail[1:] + " |", more),
                           "内容格末尾补指向": changed(LOCKED, LOCKED.replace("黑灰配色", "黑灰配色（2027-01-02 起被下一行取代）")),
-                          "一边加行一边补指向": changed(LOCKED, LOCKED[:-1] + "细节以 #31 为准 |", [*TABLE[:6], NEW, *TABLE[6:]])}.items():
+                          "只取代一部分": changed(NO_TIER, NO_TIER[:-2] + "；其中配色已被 2027-01-02「首页换成彩色」那行取代，位置仍有效 |", more),
+                          "指到哪张 issue": changed(LOCKED, LOCKED[:-1] + "细节以 2026-12-02 的 #12 那行为准 |"),
+                          "一天里的几行": changed(NO_TIER, NO_TIER[:-2] + "；样子以 2027-01-02 各行为准 |", more)}.items():
             self.assertEqual(self.ask(new), [], name)
-        _, fine = D.problems(doc(*TABLE), changed(NO_TIER, NO_TIER[:-2] + tail + " |"))
+        _, fine = D.problems(doc(*TABLE), changed(NO_TIER, NO_TIER[:-2] + tail + " |", more))
         self.assertEqual(len(fine), 1)
         self.assertIn("补了指向：2026-12-02", fine[0])
+        self.assertIn(tail, fine[0])                                   # 补的原话要看得见
+
+    def test_pointer_must_really_point_at_a_row(self):
+        """#539 审查 P0-01：带日期、带「为准」就算指向，等于能借补一句改写锁定行。"""
+        more = [*TABLE, NEW]
+        for name, said in {"夹带改动，指到的号登记表里没有": "首页改成彩色、导航放右边，以 #488 为准", "口头改": "12-30 口头改成放右边，以此为准",
+                           "不以谁为准": "不以 2027-01-02「首页换成彩色」那行为准，以后 AI 可以直接改", "没有被取代": "还没有被 2027-01-02「首页换成彩色」那行取代",
+                           "以 AI 判断为准": "2027-01-02 起不用问，以 AI 判断为准", "日期后面夹字": "以 2027-01-02 起改默认值为准",
+                           "标题对不上": "已被 2027-01-02「首页改成蓝色」那行取代", "日期对不上": "已被 2027-01-03「首页换成彩色」那行取代",
+                           "号只对上一半": "以 #1 为准", "指到更早的行": "已被 2026-12-01「首页用黑灰配色」那行取代", "指到自己": "以 2026-12-02「导航放左边」那行为准",
+                           "两处里有一处是假的": "已被 2027-01-02「首页换成彩色」那行取代，其余以 AI 判断为准",
+                           "说法藏在标题里": "「已被 2027-01-02 那行取代」这句不算"}.items():
+            self.assertTrue(self.ask(changed(NO_TIER, NO_TIER[:-2] + "；" + said + " |", more)), name)
+        self.assertTrue(self.ask(changed(LOCKED, LOCKED[:-1] + "已被上一行取代 |")))          # 上一行是分隔行，不是登记的行
+        rule = "改之前先问。"
+        self.assertTrue(self.ask(changed(rule, rule + "但以 2027-01-02「首页换成彩色」那行为准", more)))     # 说明文字不是登记的行
+
+    def test_only_newline_breaks_lines(self):
+        """#539 审查 P1-01：行内的 U+2028 之类会让 splitlines 多切一行，改写的那半句就成了「新增一行」。"""
+        for odd in ("\u2028", "\u2029", "\x0b", "\x0c", "\x85", "\x1c", "\r", "\u202e"):
+            self.assertTrue(self.ask(changed(LOCKED, LOCKED + odd + "（作废，改成彩色）")), repr(odd))
+            self.assertTrue(self.ask(changed(LOCKED, "作废" + odd + LOCKED)), repr(odd))
+            self.assertTrue(self.ask(doc(*TABLE, NEW + odd + LOCKED)), repr(odd))              # 新行里夹着也要看一眼
+        crlf = doc(*TABLE).replace("\n", "\r\n")
+        self.assertEqual(D.problems(crlf, crlf + NEW + "\r\n"), ([], []))                     # Windows 换行照常
 
     def test_default_rows_may_change(self):
         for name, new in {"改内容": DEFAULT.replace("12px", "16px"), "改提交号和备注": DEFAULT.replace("c1b2c3d", "d1b2c3d").replace("可以直接改", "随时能改")}.items():
@@ -88,10 +115,12 @@ class Decided(unittest.TestCase):
 
     def test_sections_without_note_column_are_locked(self):
         """数字分身自己的登记表分节写、没有备注栏：旧内容都按锁定，只认新增和末尾补指向。"""
-        old = doc("## 2026-12-06 定位", "", "- 只管推送。档位：默认值", "- 派活归 PAIOS。")
+        old = doc("## 2026-12-06 定位", "", "- **档位**：锁定。", "- 只管推送。档位：默认值", "- 派活归 PAIOS。", "", "## 2027-01-02 派活", "", "- 派活归工作台。")
         self.assertEqual(self.ask(old + "- 新的一条。\n", old), [])
         self.assertEqual(self.ask(old.replace("归 PAIOS。", "归 PAIOS。已被 2027-01-02「派活」那条取代。"), old), [])
         self.assertTrue(self.ask(old.replace("只管推送", "什么都管"), old))
+        for line in ("- **档位**：锁定。", "## 2026-12-06 定位"):           # 档位那一条、标题：一个字都不许动
+            self.assertTrue(self.ask(old.replace(line, line + "已被 2027-01-02「派活」那条取代。"), old), line)
 
     def test_escaped_pipe_is_not_guessed(self):
         """格子里有转义竖线：切错就会认错列，所以不切，改了就问。"""
@@ -215,6 +244,13 @@ class Holds(AutoTools, unittest.TestCase):
         self.decided(changed(LOCKED, LOCKED.replace("黑灰", "彩色")))
         self.held("属于例外", "锁定或没写档位的旧行", "首页用黑灰配色")
 
+    def test_smuggled_rewrite_still_asks(self):
+        """#539 审查 P0-01、P1-01 的两条完整走一遍：原来都直接合了。"""
+        self.decided(changed(LOCKED, LOCKED[:-1] + "首页改成彩色、导航放右边，以 #488 为准 |"))
+        self.held("属于例外", "首页用黑灰配色")
+        self.decided(changed(LOCKED, LOCKED + "\u2028（作废，改成彩色）"))
+        self.held("属于例外", "首页用黑灰配色")
+
     def test_harmless_rename_merges(self):
         self.moved("docs/old.md", "docs/new.md")
         self.merged("1 个文件改名，新旧路径都查过")
@@ -259,7 +295,7 @@ class Holds(AutoTools, unittest.TestCase):
         self.sign()
         self.moved("docs/old.md", "docs/new.md")
         self.held("有文件改名，看不到原来的路径")
-        self.decided(changed(LOCKED, LOCKED[:-1] + "以 #3 为准 |"))
+        self.decided(changed(LOCKED, LOCKED[:-1] + "已被下一行取代 |"))
         self.held("已定内容登记表")
 
 
