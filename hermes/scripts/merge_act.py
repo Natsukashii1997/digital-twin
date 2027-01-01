@@ -47,7 +47,7 @@ squash 提交的标题写 PR 现在的标题（squash_title），说明仍按仓
   merge_act.py auto <仓库#PR[@HEAD前缀]> [--by 谁] [--wait [分钟]]
                                              按策略合并（#257）：交出这个 PR 现在的版本并当场试合（这个 PR 有过结果不明、
                                              后来结清为没合上的按策略合并时，必须写 @版本前缀）。--wait：CI 在跑、断网这类
-                                             会自己好的就等着，好了当场合（默认等 60 分钟，最多 180；要放后台跑）。
+                                             会自己好的就等着，好了当场合（必须写 @版本；默认等 60 分钟，最多 180；要放后台跑）。
                                              退出码：0 已合并（之前已经按策略合上的也算）；2 已登记，等一会儿自己会好（CI 在跑、
                                              断网、限流），合并官巡视时再试；4 已登记，但要先处理（冲突、CI 没过、改动清单、草稿、
                                              权限），干等没用；3 不归策略管，仍要常浩决定（例外、策略没生效、仓库没覆盖）；
@@ -1555,7 +1555,8 @@ NO_CHECK_GRACE = 300   # 秒。等了这么久还一项检查都没有，就不�
 def cmd_auto(ref, by, wait=0):
     """交出一个 PR 并当场试合，返回退出码。wait：CI 在跑、断网这类会自己好的，在这里等着、好了当场合，最多等几分钟
     （#537：原来要会话自己写轮询，或等巡视，夜里交出的要等到早上）。等的时候不占合并锁；合的条件一条不少，每次都从头核对。
-    第一次读到 PR 之后就钉住那个版本：等的时候又推了新提交，按「版本变了」停下，不会合进没交出过的版本。"""
+    必须写明版本：等的时候 PR 可能又推了新提交，没写版本的话，第一次没读成（断网、等锁）、第二次就会拿新版本去合
+    （#538 审查 P1-01）。写了就一直只认它，换了版本按「版本变了」停下。"""
     m = AUTO_REF.match(ref.strip())
     if not m:
         raise Stop(f"看不懂「{ref}」（要写成 仓库#PR，或 仓库#PR@版本，例如 my-skills#121@1a2b3c4）", "")
@@ -1563,6 +1564,9 @@ def cmd_auto(ref, by, wait=0):
     # PR 号规范成不带前导零的写法：gh 和 GitHub 把 05、0005 都当成 5，账本和交出登记却按原样的字符串比，
     # 不规范的话 app#05 能绕过 app#5 的结果不明和「要写版本号」的约束（#260-P1-01，第 7 轮审查）。
     pr = str(int(pr))
+    if wait and not want:
+        raise Stop("--wait 要写明版本：等的时候 PR 可能又推了新提交，不写就不知道交出的是哪一版",
+                   f"写成 merge_act.py auto {ref}@<完整 HEAD> --wait 再跑")
     begin = time.monotonic()
     deadline, told = begin + 60 * min(wait, WAIT_MAX), ""
     while True:
@@ -1571,7 +1575,6 @@ def cmd_auto(ref, by, wait=0):
             res = auto_once(name, pr, want, by)
         except (Stop, MP.Rejected) as e:                   # Rejected：合并锁没等到，别的合并或巡视正在跑
             stop = e
-        want = res.get("head") or want
         soon = res.get("status") == "waiting" or isinstance(stop, MP.Rejected) or getattr(stop, "soon", False)
         if not soon or time.monotonic() >= deadline:
             break

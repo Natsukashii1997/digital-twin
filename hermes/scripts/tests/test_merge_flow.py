@@ -204,8 +204,8 @@ class Flow(AutoTools, unittest.TestCase):
 
     # ---------- 等 CI（auto --wait） ----------
 
-    def wait(self, ref="app#5", minutes="5", **env):
-        return self.cli(ACT, "auto", ref, "--wait", minutes, env={"DT_MERGE_WAIT_STEP": "0.05", **env})
+    def wait(self, ref=None, minutes="5", **env):
+        return self.cli(ACT, "auto", ref or f"app#5@{self.head}", "--wait", minutes, env={"DT_MERGE_WAIT_STEP": "0.05", **env})
 
     def after(self, n, **change):
         self.put("after_views.json", {"n": n, "change": change})
@@ -236,7 +236,7 @@ class Flow(AutoTools, unittest.TestCase):
         self.assertEqual(self.merges_called(), [])
 
     def test_wait_never_merges_a_later_version(self):
-        """等的时候 PR 又推了新提交：没写版本号交出的也钉住第一次读到的版本，停下，不合没交出过的版本。"""
+        """等的时候 PR 又推了新提交：停下，不合没交出过的版本。"""
         self.sign()
         self.update_pr(**RUNNING)
         new = self.pr_commit(5, {"docs/b.md": "新的\n"})
@@ -244,6 +244,26 @@ class Flow(AutoTools, unittest.TestCase):
         r = self.wait()
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn(f"不是交出的 {self.head[:7]}", r.stdout)
+        self.assertEqual(self.merges_called(), [])
+
+    def test_wait_needs_a_version(self):
+        """#538 审查 P1-01：没写版本号就等，第一次没读成的话，第二次会把等待期间才推的版本当成交出的那版合掉。"""
+        self.sign()
+        r = self.wait("app#5")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("--wait 要写明版本", r.stdout)
+        self.assertEqual((self.merges_called(), self.handoffs(), self.calls()), ([], [], []))
+
+    def test_wait_after_failed_first_try_still_refuses_a_later_version(self):
+        """第一次断网、PR 都没读到，等的时候推了新提交：第二次照样只认交出的那版。"""
+        self.sign()
+        self.put("contents_flaky", "4")
+        old = self.head
+        new = self.pr_commit(5, {"docs/b.md": "新的\n"})
+        self.update_pr(headRefOid=new)
+        r = self.wait(f"app#5@{old}")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn(f"不是交出的 {old[:7]}", r.stdout)
         self.assertEqual(self.merges_called(), [])
 
     def test_wait_gives_up_on_time_and_keeps_handoff(self):
@@ -254,7 +274,7 @@ class Flow(AutoTools, unittest.TestCase):
         self.assertIn("已登记交出", r.stdout)
         self.assertEqual(len(self.handoffs()), 1)
 
-    def test_wait_rides_out_network_and_lock(self):
+    def test_wait_rides_out_network(self):
         """一开始连名册都读不到、后来好了：照样等到、照样合。"""
         self.sign()
         self.put("contents_flaky", "4")                          # 一次读名册最多试 3 次：第一次交出必然读不到
