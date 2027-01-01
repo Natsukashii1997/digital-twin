@@ -668,22 +668,22 @@ class MergeAct(Fixture, unittest.TestCase):
 
     def test_github_refusals_not_retried(self):
         self.scan()
-        for msg, why, todo in (
-                ("HTTP 401: Bad credentials (https://api.github.com/graphql)", "被 GitHub 拒绝：gh 登录失效", "重新登录 gh"),
-                ("HTTP 403: Resource not accessible by integration", "被 GitHub 拒绝：权限不足", "查 gh 的权限"),
-                ("HTTP 403: API rate limit exceeded for user ID 1", "被 GitHub 拒绝：超出频率限制", "过一小时再点一次合并")):
+        for msg, why, todo, reads in (                                    # 401 会偶发（2027-01-01 巡视连着 8 轮），只读的多读两次（#537）
+                ("HTTP 401: Bad credentials (https://api.github.com/graphql)", "被 GitHub 拒绝：gh 登录失效", "重新登录 gh", 3),
+                ("HTTP 403: Resource not accessible by integration", "被 GitHub 拒绝：权限不足", "查 gh 的权限", 1),
+                ("HTTP 403: API rate limit exceeded for user ID 1", "被 GitHub 拒绝：超出频率限制", "过一小时再点一次合并", 1)):
             with self.subTest(msg=msg):
                 before = len(self.kinds())
-                self.gh_fails(view=(3, msg))
+                self.gh_fails(view=(reads, msg))
                 r = self.cli(ACT, "merge", self.ref)
                 self.assertEqual(r.returncode, 1)
                 self.assert_four(r.stdout, "取 PR 状态", why, "PR 没有任何改动", todo)
                 self.assertIn(msg[:20], r.stdout)                         # 括号里附原文
-                self.assertEqual(len(self.kinds()) - before, 1)           # 不是网络问题，不重试
+                self.assertEqual(len(self.kinds()) - before, reads)       # 权限、限流不是等几秒能好的，不重试
 
     def test_long_raw_error_clipped_to_80(self):
         self.scan()
-        self.gh_fails(view=(1, "HTTP 401: " + "x" * 200))
+        self.gh_fails(view=(3, "HTTP 401: " + "x" * 200))
         r = self.cli(ACT, "merge", self.ref)
         raw = r.stdout.split("gh 登录失效（", 1)[1].split("）。", 1)[0]
         self.assertEqual(len(raw), 80)

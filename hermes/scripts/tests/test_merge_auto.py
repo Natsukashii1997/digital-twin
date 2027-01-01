@@ -1077,7 +1077,8 @@ class Auto(AutoTools, unittest.TestCase):
         """#509 第 7 轮审查 P3-01：游标坏了（编码不了的字符）时，没有别的待核对记录、预算不够、只改交出登记的路径也照常写得回去。"""
         self.sign()
         self.dir.mkdir(exist_ok=True)
-        for budget in ("30", "0.05"):
+        for budget, draft in (("0.05", True), ("30", False)):           # 先是合不了、只登记交出，再是合上
+            self.update_pr(isDraft=draft)
             (self.dir / "handoffs.json").write_text(json.dumps({"handoffs": [], "settle_cursor": {"head": "m-1", "upto": "m-2\ud800"}}))
             r = self.auto("app#5", env={"DT_SETTLE_OTHERS_BUDGET": budget})
             self.assertNotIn("UnicodeEncodeError", r.stdout + r.stderr)
