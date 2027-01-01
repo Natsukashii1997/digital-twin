@@ -199,6 +199,14 @@ class Entries(AutoTools, unittest.TestCase):
         self.assertEqual((self.events(), self.handoffs()), (["intent"], hand))
         self.assertIn("交出登记有 1 条缺项或写坏", self.cli(MP_CLI, "status").stdout)
 
+    def test_no_placeholder_is_left(self):
+        """#540 审查 P3-01：托管那边只换 {again}，{next} 不能原样露出来。"""
+        e = A.Stop("落后", "先并入主分支再{next}，然后{again}")
+        self.assertEqual(e.todo.replace("{again}", "再点一次"), "先并入主分支再重新交出，然后再点一次")
+        self.assertEqual(e.how("再点一次", "会有新卡片"), "先并入主分支再会有新卡片，然后再点一次")
+        e.todo = "先看合上没有，不要再点合并"                                                  # 停下之后改口的，以后一句为准
+        self.assertEqual((e.todo, e.how("再点一次")), ("先看合上没有，不要再点合并",) * 2)
+
     def test_lost_result_is_not_settled(self):
         """#540 审查 P2-02：结果那一行的记录号坏了、或整行读不出，「要合」看着就像没有结果。PR 在 GitHub 上已合并，也不能拿它记
         「已合并、来源不明」：那样撤回口令从此不能用，人修好坏行之后账本反而前后矛盾。"""

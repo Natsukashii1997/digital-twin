@@ -140,9 +140,18 @@ class Stop(Exception):
         super().__init__(why)
         self.why, self.todo, self.state, self.verdict, self.step, self.soon = why, todo, state, verdict, STEP[0], soon
 
+    @property
+    def todo(self):
+        """托管那边（已冻结，不改它）直接取这句、只换 {again}：{next} 先换好，别露给人看。"""
+        return self._todo.replace("{next}", "重新交出")
+
+    @todo.setter
+    def todo(self, text):
+        self._todo = text
+
     def how(self, again, then="重新交出"):
         """怎么办那一句，占位都换好。"""
-        return self.todo.replace("{again}", again).replace("{next}", then)
+        return self._todo.replace("{again}", again).replace("{next}", then)
 
 
 def fail_text(verb, e):

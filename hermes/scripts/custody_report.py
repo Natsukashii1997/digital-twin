@@ -722,7 +722,7 @@ def do_merge_revert(d, say, card, merge=None):
         res = (merge or MA.merge_revert_as_owner)(rv["repo"], rv["pr"], rv["head"])
     except MA.Stop as e:
         why = re.sub(r"（L[0-3]）", "", e.why)              # 写给常浩的字不出现风险档术语
-        say(f"{e.verdict or '没合并撤销 PR'}：{why}。{e.state}。{e.how('再点一次「合并撤销 PR」', '再点一次「合并撤销 PR」')}。{rv['url']}")
+        say(f"{e.verdict or '没合并撤销 PR'}：{why}。{e.state}。{e.todo.replace('{again}', '再点一次「合并撤销 PR」')}。{rv['url']}")
         return 1
     if res["status"] in ("merged", "merged_unattributed"):
         rec["revert_merged"] = {"at": C.iso(C.now_tz()), "by": "常浩（卡片按钮）" if res["status"] == "merged" else "不是这次点击合的",
