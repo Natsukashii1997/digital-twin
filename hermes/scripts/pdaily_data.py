@@ -290,9 +290,13 @@ def last_change(root, ref):
 # ---------- GitHub ----------
 
 def merge_snapshot(repo, pr, rules):
-    """复用本次 open 读取。只留下分流依据，不把正文、完整路径清单等抄进日报。"""
+    """复用本次 open 读取。只留下分流依据，不把正文、完整路径清单等抄进日报。
+    改名、文件超过 100 个、改了登记表的才多读几次（和合并官同一套事实，#488）；多读的没读到，照本次读取判。"""
     mo = merge_officer
-    f = mo.facts_of(repo, pr)
+    try:
+        f = mo.full_facts(repo, pr, rules)
+    except mo.GhError:
+        f = mo.facts_of(repo, pr)
     body = pr.get("body") or ""
     ask = mo.exception_reasons(f, rules)
     # PR 模板用加粗引言写状态。只留这种明确提示，其余引文和代码示例不当现状。

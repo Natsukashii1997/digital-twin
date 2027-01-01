@@ -301,7 +301,8 @@ def policy_book(w):
         name = m["repo"].split("/")[-1]
         base = {"repo": m["repo"], "pr": str(m["pr"]), "title": m.get("title"), "url": m.get("url"), "head": m.get("head"),
                 "tier": m.get("tier"), "suggestion": m.get("suggestion"), "reasons": m.get("reasons") or "",
-                "ready_by": (m.get("ready") or {}).get("by"), "id": m["id"], "auth": m.get("auth") or {}}
+                "ready_by": (m.get("ready") or {}).get("by"), "id": m["id"], "auth": m.get("auth") or {},
+                **({"relaxed": m["relaxed"]} if m.get("relaxed") else {})}
         if m["status"] == "merged" and inside(stamp(m["done_at"]), w):
             out["merged"].append({**base, "at": stamp(m["done_at"]), "merge_commit": m.get("merge_commit"),
                                   "revert_cmd": f"撤回 {name}#{m['pr']}", "revert": m.get("revert")})

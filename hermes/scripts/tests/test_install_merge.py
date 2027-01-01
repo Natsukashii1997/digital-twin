@@ -38,6 +38,7 @@ class Install(unittest.TestCase):
     def commit(self, msg):
         self.git("add", ".")
         self.git("commit", "-qm", msg)
+        self.git("update-ref", "refs/remotes/origin/main", "HEAD")
 
     def run_it(self, *a, **env):
         return subprocess.run([sys.executable, "-B", str(self.repo / "scripts/install_merge.py"), "--ref", "main", *a], capture_output=True, text=True,
@@ -103,6 +104,13 @@ class Install(unittest.TestCase):
         self.assertEqual((self.dest / "merge_rules.next.json").read_bytes(), (self.src / "merge_rules.json").read_bytes())
         self.assertIn("等常浩发口令换上", r.stdout)
         self.assertIn("一致，不用装", self.run_it().stdout)                                 # 已经放好的不重复装
+        self.assertNotIn("merge_rules.next.json", self.run_it("--ref", "HEAD~1").stdout)      # 指到旧提交看一眼：main 上还待签，不说撤回（#540 审查 P3-04）
+        (self.src / "merge_rules.json").write_bytes(old)                                   # 仓库里撤回了：待签的那份也清掉（#538 审查 P2-03）
+        self.commit("撤回")
+        r = self.run_it("--apply")
+        self.assertIn("已经撤回", r.stdout)
+        self.assertFalse((self.dest / "merge_rules.next.json").exists(), r.stdout + r.stderr)
+        self.assertIn("一致，不用装", self.run_it().stdout)
         rules = dict(json.loads(old), note="只改说明")
         (self.src / "merge_rules.json").write_text(json.dumps(rules, ensure_ascii=False))
         self.commit("说明")

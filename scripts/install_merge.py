@@ -17,6 +17,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -28,6 +29,7 @@ RULES, NEXT = "merge_rules.json", "merge_rules.next.json"
 DEST = Path(os.environ.get("DT_INSTALL_DIR", "~/.hermes/scripts")).expanduser()
 HOME = Path(os.environ.get("DT_MERGE_DIR", "~/Library/Application Support/DigitalTwin/merge")).expanduser()
 BACKUPS = Path(os.environ.get("DT_BACKUP_DIR", "~/Library/Application Support/DigitalTwin/backups")).expanduser()
+PY = "/usr/bin/python3" if Path("/usr/bin/python3").exists() else sys.executable     # 装着的脚本由它跑（3.9），试跑也用它
 LOCK_WAIT = float(os.environ.get("DT_MERGE_LOCK_WAIT", "180"))
 
 
@@ -49,10 +51,10 @@ def current(name):
 
 
 def scope(policy_dir, text):
-    """用 policy_dir 里的 merge_policy 算这份规则的授权范围哈希。"""
-    code = ("import json,sys;sys.dont_write_bytecode=True;sys.path.insert(0,sys.argv[1]);import merge_policy as m;"
+    """用 policy_dir 里的 merge_policy 算这份规则的授权范围哈希；它用到、又不归这里装的模块从工作树里找。"""
+    code = ("import json,sys;sys.dont_write_bytecode=True;sys.path[:0]=sys.argv[1:];import merge_policy as m;"
             "print(m.scope_sha(json.load(sys.stdin)))")
-    r = subprocess.run([sys.executable, "-B", "-c", code, str(policy_dir)], input=text, capture_output=True)
+    r = subprocess.run([PY, "-B", "-c", code, str(policy_dir), str(ROOT / SRC)], input=text, capture_output=True)
     if r.returncode:
         raise SystemExit(f"算不出规则的授权范围：{r.stderr.decode(errors='replace').strip().splitlines()[-1]}")
     return r.stdout.decode().strip()
@@ -97,7 +99,7 @@ def check():
     names = [f[:-3] for f in FILES if (DEST / f).exists()]
     load = "import sys;sys.path.insert(0,sys.argv[1]);[__import__(n) for n in sys.argv[2:]]"
     for cmd in (["-c", load, str(DEST), *names], [str(DEST / "merge_policy.py"), "status"]):
-        r = subprocess.run([sys.executable, "-B", *cmd], capture_output=True, text=True)
+        r = subprocess.run([PY, "-B", *cmd], capture_output=True, text=True)
         if r.returncode:
             break
     return r.returncode == 0, (r.stdout + r.stderr).strip()
@@ -130,11 +132,19 @@ def plan(ref):
     new = {n: blob(ref, n) for n in FILES}
     todo = {n: d for n, d in new.items() if d is not None and d != current(n)}
     rules, have = blob(ref, RULES), current(RULES)
+    staged = False
     if rules is not None and rules != have:
-        staged = have is not None and scope(ROOT / SRC, rules) != scope(ROOT / SRC, have)
+        if have is not None:
+            with tempfile.TemporaryDirectory(prefix="dt-install-") as tmp:      # 用要装的那一版算，不用工作树里的
+                for n, d in new.items():
+                    if d is not None:
+                        Path(tmp, n).write_bytes(d)
+                staged = scope(tmp, rules) != scope(tmp, have)
         name = NEXT if staged else RULES
         if rules != current(name):
             todo[name] = rules
+    if rules is not None and not staged and current(NEXT) is not None and current(NEXT) != blob("origin/main", RULES):
+        todo[NEXT] = None                                   # main 上还是待签的这一版，就只是 --ref 指到了旧提交，不删（#540 审查 P3-04）。仓库里的规则和装着的范围一样了：待签的那份已经撤回，不能再让常浩去签
     return todo
 
 
@@ -159,7 +169,9 @@ def main(argv=None):
         print(f"装着的和 {a.ref}（{at[:7]}）一致，不用装")
         return 0
     print(f"和 {a.ref}（{at[:7]}）不同：" + "、".join(todo))
-    if NEXT in todo:
+    if NEXT in todo and todo[NEXT] is None:
+        print(f"待签的 {NEXT} 在仓库里已经撤回：删掉，不再请常浩签")
+    elif NEXT in todo:
         print(f"{RULES} 改了授权范围：只装成 {NEXT}，旧规则照常有效，等常浩发口令换上")
     if not a.apply:
         return 0

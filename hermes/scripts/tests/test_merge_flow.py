@@ -1,9 +1,13 @@
 """合并执行器整改（#537）自测：私有仓库的必过检查、会不会自己好的区分、等 CI、断网重试、提交标题、交出记录、待签的新规则。
 夹具同 test_merge_auto（真 git 临时仓库、假 gh、假 lark-cli），不联网、不碰真实仓库和记录。"""
 import _isolation  # noqa: F401  统一测试隔离（#212），必须是第一句：在导入任何被测脚本之前
+import contextlib
+import fcntl
+import io
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -283,19 +287,54 @@ class Flow(AutoTools, unittest.TestCase):
         self.assertIn("取不到 GitHub 上最新的项目名册", r.stdout)
         self.assertEqual(len(self.merges_called()), 1)
 
+    def test_wait_rides_out_a_busy_lock(self):
+        """等锁超时（别的合并或巡视正在跑）：接着等，锁放开后照样合。"""
+        self.sign()
+        self.dir.mkdir(exist_ok=True)
+        lock = open(self.dir / "auto.lock", "w")
+        self.addCleanup(lock.close)
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        out = self.tmp / "wait.out"
+        with open(out, "w") as f:
+            p = subprocess.Popen([sys.executable, "-B", str(ACT), "auto", f"app#5@{self.head}", "--wait", "5"], stdout=f, stderr=f,
+                                 env=self.env({"DT_MERGE_WAIT_STEP": "0.05", "DT_MERGE_LOCK_WAIT": "0.2"}))
+        self.addCleanup(lambda: (p.kill(), p.wait()))
+        self.wait_for(lambda: "等锁超过" in out.read_text(), "说清在等锁")
+        self.assertEqual(self.merges_called(), [])
+        fcntl.flock(lock, fcntl.LOCK_UN)
+        self.assertEqual(p.wait(240), 0, out.read_text())
+        self.assertEqual(len(self.merges_called()), 1)
+
+    def test_wait_does_not_sit_on_a_broken_file(self):
+        """#538 审查 P2-02：登记文件坏了要人工核对，不干等到时间用完。"""
+        self.sign()
+        (self.dir / "handoffs.json").write_text("不是 JSON")
+        r = self.wait(minutes="60")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertNotIn("在等", r.stdout)
+        self.assertEqual(self.merges_called(), [])
+
+    def test_wait_without_any_check_needs_a_person(self):
+        """#538 审查 P2-05：等了一阵还一项检查都没有，返回 4、说 CI 没被触发，不说成「会自己好」。"""
+        said = io.StringIO()
+        with unittest.mock.patch.object(A, "auto_once", return_value={"status": "waiting", "why": "x", "repo": "o/app", "text": "t"}), \
+                unittest.mock.patch.object(A, "wait_ready", return_value=None), contextlib.redirect_stdout(said):
+            self.assertEqual(A.cmd_auto(f"app#5@{self.head}", "会话", 60), 4)
+        self.assertIn("CI 没被触发", said.getvalue())
+
     def test_wait_does_not_sit_on_a_repo_without_ci(self):
         """推上去好一阵了还一项检查都没有：不再等。CI 还有没跑完的，继续看。"""
         views = [{"state": "OPEN", "headRefOid": "a" * 40, "statusCheckRollup": c} for c in (CI("IN_PROGRESS"), [], [])]
         clock = unittest.mock.Mock(monotonic=unittest.mock.Mock(side_effect=[0, 30, 100, 200, 400, 400]))
         with unittest.mock.patch.object(A, "time", clock), unittest.mock.patch.object(A, "gh_read", side_effect=views):
-            self.assertFalse(A.wait_ready("o/app", "5", "a" * 40, 0, 3600))
+            self.assertIsNone(A.wait_ready("o/app", "5", "a" * 40, 0, 3600))
 
     # ---------- 断网 ----------
 
     def test_roster_unreachable_is_not_uncovered(self):
         """读不到 GitHub 上的名册，不再说成「不在覆盖范围」、不返回 3（3 的意思是要常浩决定）。"""
         self.sign()
-        for said in ("", "gh: Server Error (HTTP 502)"):
+        for said in ("", "gh: Server Error (HTTP 502)", "gh: API rate limit exceeded for user ID 1. (HTTP 403)"):       # 限流：#538 审查 P2-01
             with self.subTest(said=said):
                 self.put("contents_fail", said)
                 out = self.stopped(1, "取不到 GitHub 上最新的项目名册", "只是这次没读到")
@@ -397,6 +436,28 @@ class Flow(AutoTools, unittest.TestCase):
                          [("waiting", "甲会话", "5", "o/app", self.head), ("exception", "会话", "5", "o/app", None)])
         self.assertIn("CI 还在跑", got[0]["why"])
         self.assertIn(".env", got[1]["why"])
+
+    def test_later_handover_does_not_hide_the_earlier_one(self):
+        """#538 审查 P2-04：合并之后会话又交了一次，绕过记录仍带上合并之前那次。"""
+        self.dir.mkdir(exist_ok=True)
+        rows = [{"repo": "o/app", "pr": "5", "at": f"2026-11-07T{h}:00:00+08:00", "status": s, "by": "会话"} for h, s in (("09", "exception"), ("11", "gone"))]
+        (self.dir / "attempts.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+        r = {"repo": "o/app", "pr": "5", "outcome_at": "2026-11-07T02:00:00Z"}                # 北京时间 10 点合的
+        self.assertEqual(self.mp(A.handed_before, r)["handed"]["status"], "exception")
+        self.assertEqual(self.mp(A.handed_before, {**r, "outcome_at": "2026-11-07T00:00:00Z"}), {})
+        self.assertEqual(self.mp(MP.last_attempt, "o/app", 5)["status"], "gone")
+
+    def test_wrong_arguments_do_not_look_like_waiting(self):
+        """#538 审查 P3-01：参数顺序写反，返回码不能和「已登记，会自己好」一样。"""
+        r = self.cli(ACT, "auto", "--wait", "app#5")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("参数不对", r.stderr)
+
+    def test_new_project_says_its_registered_checks(self):
+        """#538 审查 P3-05：冻结的项目自带必过检查登记，转活跃时理由里说出来。"""
+        p = {"id": "app", "github": "o/app", "category": "冻结", "required_checks": [{"context": "test", "app_id": 15368}]}
+        said = mo.roster_changes(self.rules_now(), [p], [{**p, "category": "活跃"}])
+        self.assertTrue(any("o/app 自带必过检查登记（test）" in w for w in said), said)
 
     def test_bypass_says_whether_it_was_handed_over(self):
         """例外交出过、之后手动合的，绕过记录里写着当时为什么没合；从没交出过的没有这一项。日报的事实快照也带上。"""

@@ -37,9 +37,11 @@ ACT = HERE.parent / "merge_act.py"
 # pr revert（#257）：在 prs.json 里新开一个撤回 PR（号 = 原号 + 100，文件同原 PR、增删行数对调），打印它的网址；
 # FAKE_DIR/revert_fail 存在就失败。fail.json 的 view_revert 只让「号大于 100 的 PR」的 pr view 失败。
 FAKE_GH = r'''#!/usr/bin/env python3
-import json, os, subprocess, sys, time
+import base64, hashlib, json, os, posixpath, subprocess, sys, time
 from pathlib import Path
 root = Path(os.environ["FAKE_DIR"])
+def as_file(raw):                                     # 文件内容接口的回应：内容，加上它在 git 里的编号
+    return {"type": "file", "encoding": "base64", "content": base64.b64encode(raw).decode(), "sha": hashlib.sha1(b"blob %d\0" % len(raw) + raw).hexdigest()}
 real = (root / "real_git").read_text().strip() if (root / "real_git").exists() else ""
 def git(*a):
     if not real:
@@ -78,14 +80,17 @@ if args[:1] == ["api"] and any("/contents/" in a for a in args):   # GitHub 文�
         if plan["seen"] > plan["n"]:
             if plan["content"] is None:                   # 写 null：从这次起断网（#537）
                 sys.stderr.write('Get "https://api.github.com/repos/x/contents": EOF\n'); sys.exit(1)
-            import base64
-            print(json.dumps({"encoding": "base64", "content": base64.b64encode(plan["content"].encode()).decode()})); sys.exit(0)
+            print(json.dumps(as_file(plan["content"].encode()))); sys.exit(0)
     path, _, ref = spec.split("/contents/", 1)[1].partition("?ref=")
     r = subprocess.run(["git", "--git-dir", (root / "repo_git").read_text().strip(), "show", ref + ":" + path], capture_output=True)
     if r.returncode:
         sys.stderr.write("gh: Not Found (HTTP 404)\n"); sys.exit(1)
-    import base64
-    print(json.dumps({"encoding": "base64", "content": base64.b64encode(r.stdout).decode()})); sys.exit(0)
+    mode = subprocess.run(["git", "--git-dir", (root / "repo_git").read_text().strip(), "ls-tree", ref, "--", path], capture_output=True, text=True).stdout[:6]
+    if mode == "120000":                              # 符号链接：真接口给的是被指的文件的内容，sha 是链接自己的（#539 审查 P2-01）
+        target = posixpath.normpath(posixpath.join(posixpath.dirname(path), r.stdout.decode()))
+        real = subprocess.run(["git", "--git-dir", (root / "repo_git").read_text().strip(), "show", ref + ":" + target], capture_output=True).stdout
+        print(json.dumps(dict(as_file(real), sha=as_file(r.stdout)["sha"]))); sys.exit(0)
+    print(json.dumps(as_file(r.stdout))); sys.exit(0)
 if args[:1] == ["api"] and any("/commits?path=" in a for a in args):   # 名册文件的提交历史（#491）：从「GitHub」裸仓库读；
     # 不记进 calls.jsonl。按 GitHub 的样子：新的在前、分页、带提交者时间
     from urllib.parse import parse_qs
@@ -149,6 +154,30 @@ if args[:1] == ["api"] and any("/check-runs?" in a for a in args):   # 某个提
     print(json.dumps({"total_count": len(found), "check_runs": [
         {"name": name, "status": str(c.get("status") or "COMPLETED").lower(), "conclusion": str(c.get("conclusion") or "").lower() or None,
          "app": {"id": 15368, "slug": "github-actions"}} for c in found]})); sys.exit(0)
+if args[:1] == ["api"] and any("/compare/" in a or ("/pulls/" in a and "/files?" in a) for a in args):   # 分叉点、改动文件清单（#488）：
+    # 从「GitHub」裸仓库真算；不记进 calls.jsonl。files_fail 里写报错原文：这两个接口都照那句话报错
+    from urllib.parse import parse_qs
+    if (root / "files_fail").exists():
+        sys.stderr.write((root / "files_fail").read_text().strip() + "\n"); sys.exit(1)
+    def bare(*a):
+        return subprocess.run(["git", "--git-dir", (root / "repo_git").read_text().strip(), *a], capture_output=True, text=True, check=True).stdout
+    spec = next(a for a in args if a.startswith("repos/")).split("/")
+    if spec[3] == "compare":
+        print(json.dumps({"sha": bare("merge-base", *spec[4].split("...")).strip()})); sys.exit(0)
+    p = json.loads((root / "prs.json").read_text(encoding="utf-8"))[spec[1] + "/" + spec[2]][spec[4]]
+    span, q, out = p["baseRefOid"] + "..." + p["headRefOid"], parse_qs(spec[5].split("?")[1]), []
+    parts = bare("diff", "-M", "--name-status", "-z", span).split("\0")
+    while parts and parts[0]:
+        kind, old = parts.pop(0), None
+        if kind[0] == "R":
+            old = parts.pop(0)
+        name = parts.pop(0)
+        gone = 0 if kind[0] == "A" else int(bare("diff", "--no-renames", "--numstat", span, "--", old or name).split()[1]) if not old else 0
+        ref = p["baseRefOid"] if kind[0] == "D" else p["headRefOid"]      # 删掉的文件，真接口给的是改之前那一版的号
+        out.append({"filename": name, "status": {"A": "added", "D": "removed", "R": "renamed"}.get(kind[0], "modified"), "deletions": gone,
+                    "contents_url": "https://api.github.com/repos/x/contents/" + name + "?ref=" + ref, **({"previous_filename": old} if old else {})})
+    per, page = int(q["per_page"][0]), int(q["page"][0])
+    print(json.dumps(out[(page - 1) * per:page * per])); sys.exit(0)
 with open(root / "calls.jsonl", "a", encoding="utf-8") as f:
     f.write(json.dumps(args, ensure_ascii=False) + "\n")
 def hang(name):
@@ -158,6 +187,8 @@ if args[:3] == ["api", "-X", "PUT"]:
     hang("merge_hang")
 if args[:2] == ["pr", "revert"]:
     hang("revert_hang")
+if args[:2] in (["pr", "merge"], ["pr", "comment"]):          # 卡片合并、退回留言（#284）
+    hang("card_hang")
 if args[:2] == ["pr", "view"] and len(args) > 2:
     hang(f"view_hang_{args[2]}")
 prs = json.loads((root / "prs.json").read_text(encoding="utf-8"))
@@ -994,12 +1025,23 @@ class CustodyCredential(unittest.TestCase):
         self.assertIn("***", out["why"])
 
     def test_owner_merge_uses_local_login(self):
-        run, calls = self.fake()
-        with unittest.mock.patch.object(self.ma.subprocess, "run", run):
+        """卡片合并用本机 gh 登录（不另给环境变量），经看门进程发一次（#284）。"""
+        calls = []
+
+        class Done:
+            pid, returncode = 1, 0
+
+            def communicate(self, timeout=None):
+                return "", ""
+
+        def start(cmd, env=None):
+            calls.append((cmd, env))
+            return Done()
+        with unittest.mock.patch.object(self.ma, "_gh_start", start):
             out = self.ma.run_owner_merge(self.card())
         self.assertEqual(out["identity"], "owner")
         self.assertEqual([(c[0][1:3], c[1]) for c in calls], [(["pr", "merge"], None)])
-        self.assertEqual(out["returncode"], 0)
+        self.assertEqual((out["returncode"], sorted(out)), (0, ["identity", "launched", "returncode", "timed_out", "why"]))
 
 
 if __name__ == "__main__":

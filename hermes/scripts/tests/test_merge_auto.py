@@ -190,6 +190,17 @@ class AutoTools(Fixture):
         with unittest.mock.patch.dict(os.environ, {"DT_MERGE_DIR": str(self.dir)}):
             return fn(*args)
 
+    def unsettled_pr(self, number, mid, at, **kw):
+        """账本里给 o/app#number 记一条只有「要合」的结果不明；kw 是 GitHub 上这个 PR 现在的样子。"""
+        head = (str(number) * 40)[:40]                     # 两位数的号也得是 40 位：账本里写着别的长度会被当成写坏的记录（#512）
+        data = json.loads((self.fake / "prs.json").read_text())
+        data["o/app"][str(number)] = self.pr(number, head, [f"docs/{number}.md"], **kw)
+        self.set_prs(data)
+        self.dir.mkdir(exist_ok=True)
+        with unittest.mock.patch.dict(os.environ, {"DT_MERGE_DIR": str(self.dir), "DT_NOW": at}):
+            MP.append({"event": "intent", "id": mid, "repo": "o/app", "pr": str(number), "head": head,
+                       "title": f"PR {number}"})
+
     def gh_fails(self, **plan):      # 不叫 fail：那会盖住 unittest 自己的 fail，断言失败会变成 TypeError
         (self.fake / "fail.json").write_text(json.dumps(plan))
 
@@ -286,7 +297,7 @@ class Auto(AutoTools, unittest.TestCase):
         self.assertEqual((started["event"], started["id"], started["limit"]), ("started", intent["id"], 60.0))   # 请求的起止都有记录
         self.assertEqual(done["ended"], {"how": "自己退出", "exit": 0})
         for key, want in (("repo", "o/app"), ("pr", "5"), ("title", "PR 5"), ("head", self.head), ("base", self.base),
-                          ("tier", "L0"), ("rules_version", "4"), ("suggestion", mo.MERGE), ("checks", ["test"]),
+                          ("tier", "L0"), ("rules_version", "5"), ("suggestion", mo.MERGE), ("checks", ["test"]),
                           ("identity", "owner-gh")):
             self.assertEqual(intent[key], want, key)
         self.assertEqual(intent["auth"], {"type": "owner_approved_policy", "scope_sha256": MP.scope_sha(self.rules_now()),
@@ -913,16 +924,6 @@ class Auto(AutoTools, unittest.TestCase):
         r = self.auto("app#5")                                                     # 默认预算：结清
         self.assertIn("顺带只读核对：app#7", r.stdout)
         self.assertEqual({m["id"]: m["status"] for m in self.mp(MP.merges)}["m-7"], "merged_unknown")
-
-    def unsettled_pr(self, number, mid, at, **kw):
-        """账本里给 o/app#number 记一条只有「要合」的结果不明；kw 是 GitHub 上这个 PR 现在的样子。"""
-        data = json.loads((self.fake / "prs.json").read_text())
-        data["o/app"][str(number)] = self.pr(number, str(number) * 40, [f"docs/{number}.md"], **kw)
-        self.set_prs(data)
-        self.dir.mkdir(exist_ok=True)
-        with unittest.mock.patch.dict(os.environ, {"DT_MERGE_DIR": str(self.dir), "DT_NOW": at}):
-            MP.append({"event": "intent", "id": mid, "repo": "o/app", "pr": str(number), "head": str(number) * 40,
-                       "title": f"PR {number}"})
 
     def statuses(self):
         return {m["id"]: m["status"] for m in self.mp(MP.merges)}
