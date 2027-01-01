@@ -144,7 +144,7 @@ def main(argv=None):
     a.add_argument("--apply", action="store_true")
     a.add_argument("--restore")
     a = a.parse_args(argv)
-    save = BACKUPS / f"merge-{dt.datetime.now():%Y%m%d-%H%M%S}"
+    save = BACKUPS / f"merge-{dt.datetime.now():%Y%m%d-%H%M%S-%f}"
     if a.restore:
         src = Path(a.restore)
         had = json.loads((src / "manifest.json").read_text())
