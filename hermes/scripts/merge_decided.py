@@ -4,7 +4,8 @@
 三种改法直接合：
   新增行；
   旧行原文一个字不动，只在某一格（分节写的登记表，是那一条）末尾补一句「被哪行取代」「以哪行为准」。是哪一行要写得认得出
-  （日期、#号、「标题」、上一行下一行），而且新版登记表里真有那一行、不比这一行早；补的原话记进账本和日报；
+  （日期、#号、「标题」、上一行下一行），而且新版登记表里真有那一行、不比这一行早。整句每个分句都要认得出：要么是
+  「哪部分被哪行取代、以哪行为准」，要么是「哪部分仍有效」，夹着别的话就问；补的原话记进账本和日报；
   旧行备注栏开头写着「档位：默认值」的，改它的内容（日期、格数、默认值标记都还在）。
 其余一律要问：改写锁定行、没写档位的行，删掉任何一行，把行挪了位置，改说明文字和表头，认不出是哪一行。拿不准就当要问。
 
@@ -16,13 +17,16 @@ import re
 
 DECLARED = re.compile(r"档位\s*[：:]\s*([^\s，,。．.；;、（(）)]*)")
 DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
-# 「被…取代」「以…为准」中间只许写是哪一行，别的字一个都不许有（#539 审查 P0-01：原来整句里有日期、有「为准」就算，
-# 「首页改成彩色，以 #488 为准」「不用问，以 AI 判断为准」都能混过去）
-SAYS = re.compile(r"取代|为准")
-POINTER = re.compile(r"(?:被|以)\s*(?P<where>(?:「[^」]*」|[^「」，。；;、以被])+?)\s*(?:取代|为准)")
-WHERE = re.compile(r"(?P<date>\d{4}-\d{2}-\d{2}|同日)?\s*的?\s*(?P<num>#\d+)?\s*(?:「(?P<title>[^」]+)」)?\s*"
-                   r"(?:(?P<which>[那这]一?|[上下]一|各|[两三四五])[行条])?\s*(?P<word>[A-Za-z][\w ]{0,20})?")
-DENIED = re.compile(r"[不没未非别无][^，。；;、]{0,3}$")
+# 补的每个分句只有这两种写法，整句对上才算（#539 审查 P0-01：只查有没有日期和「为准」，「首页改成彩色，以 #488 为准」混得过去；
+# 只查指向是不是真的，后面跟一句「以后可以直接改，不用问」也混得过去）
+POINTER = re.compile(r"(?P<part>.*?)(?:已经?)?(?:被(?P<by>(?:「[^」]*」|[^「」被])+?)取代(?:了(?P<rest>.+))?|以(?P<per>(?:「[^」]*」|[^「」以])+?)为准)")
+REMAIN = re.compile(r"(?P<part>.+?)(?:都|也)?(?:仍然?有效|仍?保留|不变|照旧)")
+WHERE = re.compile(r"(?P<date>\d{4}-\d{2}-\d{2}|同日)? ?的? ?(?P<num>#\d+)? ?(?:「(?P<title>[^」]{2,})」)? ?"
+                   r"(?:(?P<which>[那这]一?|[上下]一|各|[两三四五])[行条])? ?(?P<word>[A-Za-z][\w ]{0,20})?")
+# 「哪部分」里只该有名目。带这些字的多半在说新做法，除非旧行里本来就有这一截
+PLAIN = re.compile(r"禁用词|用法|用户|类别|别名|作用|作者")      # 带这些字、但只是名目的词
+SAYS = re.compile(r"[改换放用做写叫为是不没未别勿免可能须要应该问许准授批删撤废弃停由归算]|常浩|直接|随时|自行|自动|自己|会话|决定|随意|任意|任何")
+FROM = re.compile(r"(?:\d{4}-\d{2}-\d{2} ?起|其中|但|其余)? ?")
 ITEM = re.compile(r"\s*(?:[-*+]|\d+\.)\s")
 # git 和 GitHub 只认换行符；别的分隔符、控制符、改文字方向的字符，看着是一行、读出来是另一回事
 ODD = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\x85\u2028\u2029\u200e\u200f\u202a-\u202e\u2060-\u2069]|\r(?!$)")
@@ -36,7 +40,8 @@ def cells(line):
 
 
 def _entries(lines):
-    """登记表里能被指到的每一条：{行下标: (日期, 全文)}。表格行看第一格的日期；分节写的，条目带上它那一节标题的日期。"""
+    """登记表里能被指到的每一条：{行下标: (日期, 全文)}。表格行看第一格的日期；分节写的，条目带上它那一节标题的日期。
+    代码块里的也算：PAIOS 的登记表有真行写在示例的代码块里。"""
     out, title = {}, ""
     for i, line in enumerate(lines):
         row = cells(line)
@@ -67,16 +72,43 @@ def _found(where, at, rows):
                and all(flat(m[w]) in flat(text) for w in ("title", "word") if m[w]) for k, (day, text) in rows.items())
 
 
-def is_pointer(tail, at, rows):
-    """第 at 行补的这句 tail 是不是在说「被哪行取代、以哪行为准」：每一处「取代」「为准」都指到新版里真有的一行，
-    前面没有「不」。带档位说法的不算：那是在改这一行的档位。rows 见 _entries。"""
-    t = tail.strip()
+def _clauses(t):
+    """按，。；切成分句；「」和括号里的不切。"""
+    out, deep = [""], 0
+    for ch in t:
+        deep += (ch in "「（(") - (ch in "」）)")
+        if ch in "，。；;" and deep <= 0:
+            out.append("")
+        else:
+            out[-1] += ch
+    return [c.strip() for c in out if c.strip()]
+
+
+def _names(part, old):
+    """「哪部分」是不是只在列名目：按、和顿开的每一截，要么旧行里原样就有，要么不带说新做法的字、字母数字也都是旧行里有的。"""
+    part = part[FROM.match(part).end():]
+    return all(x in old or (not SAYS.search(PLAIN.sub("", x)) and all(w in old for w in re.findall(r"[A-Za-z0-9]+", x)))
+               for x in (x.strip("「」` ") for x in re.split(r"[、和与及（）()]", part)) if x)
+
+
+def is_pointer(tail, at, rows, old):
+    """第 at 行的旧内容 old 后面补的这句 tail，是不是只在说「哪部分被哪行取代、以哪行为准」，外加「哪部分仍有效」：每个分句都要
+    对上，至少一处指向，指到的行新版里真有。带档位说法的不算：那是在改这一行的档位。rows 见 _entries。"""
+    t = re.sub(r"\s+", " ", tail).strip()
     if not 0 < len(t) <= NOTE_MAX or "档位" in t or "|" in t:
         return False
-    said = list(POINTER.finditer(t))
-    bare = re.sub(r"「[^」]*」", "", t)                                   # 标题里的「取代」「为准」不算说法
-    return (bool(said) and len(said) == len(SAYS.findall(bare))
-            and all(_found(m["where"].strip(), at, rows) and not DENIED.search(re.sub(r"「[^」]*」", "」", t[:m.start()])) for m in said))
+    if re.fullmatch(r"（[^（）]*）", t):
+        t = t[1:-1]
+    pointed = False
+    for c in _clauses(t):
+        m = POINTER.fullmatch(c)
+        if m:
+            if not (_found((m["by"] or m["per"]).strip(), at, rows) and _names(m["part"], old) and _names(m["rest"] or "", old)):
+                return False
+            pointed = True
+        elif not ((m := REMAIN.fullmatch(c)) and _names(m["part"], old)):
+            return False
+    return pointed
 
 
 def _tail(old, new):
@@ -126,7 +158,7 @@ def _kept(old, new, note, at, rows):
     else:
         diff = [(x, y) for x, y in zip(a, b) if x != y]
         tail = _tail(*diff[0]) if len(diff) == 1 else None
-    return f"补了指向：{name} → {tail.strip()}" if tail and is_pointer(tail, at, rows) else None
+    return f"补了指向：{name} → {tail.strip()}" if tail and is_pointer(tail, at, rows, old) else None
 
 
 def problems(old, new):

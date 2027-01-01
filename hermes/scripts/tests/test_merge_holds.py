@@ -3,6 +3,7 @@
 import _isolation  # noqa: F401  统一测试隔离（#212），必须是第一句：在导入任何被测脚本之前
 import json
 import os
+import subprocess
 import sys
 import unittest
 import unittest.mock
@@ -74,6 +75,24 @@ class Decided(unittest.TestCase):
         self.assertTrue(self.ask(changed(LOCKED, LOCKED[:-1] + "已被上一行取代 |")))          # 上一行是分隔行，不是登记的行
         rule = "改之前先问。"
         self.assertTrue(self.ask(changed(rule, rule + "但以 2027-01-02「首页换成彩色」那行为准", more)))     # 说明文字不是登记的行
+
+    def test_nothing_else_rides_along_with_a_pointer(self):
+        """#539 第 2 轮审查 P0-01：指向是真的，旁边还夹着别的话，照样能改写锁定行。整句每个分句都要认得出。"""
+        real, more = "已被 2027-01-02「首页换成彩色」那行取代", [*TABLE, NEW]
+        for said in (real + "。以后 AI 可以直接改，不用问", "导航放右边、字号改 14px；细节以 2027-01-02「首页换成彩色」那行为准",
+                     "导航改彩色，以 2026-12-03 那行为准", "不要把它当成已经被 2027-01-02「首页换成彩色」那行取代",
+                     real + "，AI 可以直接改仍有效", real + "，会话自己定照旧", real + "，「以后不用问」仍有效", real + "（以后不用问）",
+                     "字号 14px 已被 2027-01-02「首页换成彩色」那行取代", real + "了，改成放右边", real + "，现在放右边", "位置仍有效"):
+            self.assertTrue(self.ask(changed(NO_TIER, NO_TIER[:-2] + "；" + said + " |", more)), said)
+            self.assertTrue(self.ask(changed(LOCKED, LOCKED[:-1] + said + " |", more)), said)
+        for said in (real + "，位置仍有效", "其中配色、字号" + real + "；导航放左边不变", "「导航放左边」" + real, real + "了配色的细节，禁用词照旧"):
+            self.assertEqual(self.ask(changed(NO_TIER, NO_TIER[:-2] + "；" + said + " |", more)), [], said)
+
+    def test_long_pointer_does_not_hang(self):
+        """判的时候拿着合并锁，正则卡住会拖住别的合并（#539 第 2 轮审查 P2-05：中间 120 个空格要 44 秒）。"""
+        code = "import merge_decided as D; rows = {1: ('2026-12-01', 'x'), 2: ('2027-01-02', '首页')}\n" \
+               "for t in ('已被 2027-01-02' + ' ' * 280 + '取代', '已被' + '「' * 290, '以' * 290 + '为准', '已被 2027-01-02 ' + 'A ' * 130 + '取代'): D.is_pointer(t, 1, rows, 'x')"
+        self.assertEqual(subprocess.run([sys.executable, "-B", "-c", code], cwd=str(HERE.parent), timeout=60).returncode, 0)
 
     def test_only_newline_breaks_lines(self):
         """#539 审查 P1-01：行内的 U+2028 之类会让 splitlines 多切一行，改写的那半句就成了「新增一行」。"""

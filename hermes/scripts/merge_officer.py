@@ -243,7 +243,8 @@ def exception_reasons(f, rules):
               and why.get(p) != []]
     if edited:
         rows = [f"「{x}」" for p in edited for x in why.get(p) or []]
-        ask.append("改了或删了已定内容登记表里原有的内容（只新增条目才不问）：" + "、".join(edited[:5])
+        free = "不问的只有新增条目，和旧行末尾只补「哪部分已被 <日期>「<标题>」那行取代，哪部分仍有效」" if rows else "只新增条目才不问"
+        ask.append(f"改了或删了已定内容登记表里原有的内容（{free}）：" + "、".join(edited[:5])
                    + (f"，锁定或没写档位的旧行：{'、'.join(rows[:3])}" + (f" 等 {len(rows)} 行" if len(rows) > 3 else "") if rows else ""))
     total, seen = f.get("files_total"), f.get("files_seen", len(paths))     # files_seen：翻页读全的，paths 里多出改名的原路径
     if "files_total" in f and total is None:
