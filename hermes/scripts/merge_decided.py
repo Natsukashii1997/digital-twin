@@ -24,8 +24,9 @@ REMAIN = re.compile(r"(?P<part>.+?)(?:都|也)?(?:仍然?有效|仍?保留|不�
 WHERE = re.compile(r"(?P<date>\d{4}-\d{2}-\d{2}|同日)? ?的? ?(?P<num>#\d+)? ?(?:「(?P<title>[^」]{2,})」)? ?"
                    r"(?:(?P<which>[那这]一?|[上下]一|各|[两三四五])[行条])? ?(?P<word>[A-Za-z][\w ]{0,20})?")
 # 「哪部分」里只该有名目。带这些字的多半在说新做法，除非旧行里本来就有这一截
-PLAIN = re.compile(r"禁用词|用法|用户|类别|别名|作用|作者")      # 带这些字、但只是名目的词
+PLAIN = re.compile(r"禁用词|用法|叫法|用户|类别|别名|作用|作者")      # 带这些字、但只是名目的词
 SAYS = re.compile(r"[改换放用做写叫为是不没未别勿免可能须要应该问许准授批删撤废弃停由归算无需罢随凭拍零〇百千万]|常浩|直接|随时|自行|自动|自己|会话|决定|任意|任何|[一二两三四五六七八九十]{2,}")
+QUOTED = re.compile(r"「[^「」]+」(?=的)")                          # 「某某」的……：某某是旧行里带引号的原文时，它的字不算说新做法（#542）
 FROM = re.compile(r"(?:\d{4}-\d{2}-\d{2} ?起|其中|但|其余)? ?")
 ITEM = re.compile(r"\s*(?:[-*+]|\d+\.)\s")
 # git 和 GitHub 只认换行符；别的分隔符、控制符、改文字方向的字符，看着是一行、读出来是另一回事
@@ -73,22 +74,36 @@ def _found(where, at, rows):
 
 
 def _clauses(t):
-    """按，。；切成分句；「」和括号里的不切。"""
-    out, deep = [""], 0
+    """按，。；切成分句：[(分句, 后面是哪个符号)]，空的也留着；「」和括号里的不切。"""
+    out, deep = [["", ""]], 0
     for ch in t:
         deep += (ch in "「（(") - (ch in "」）)")
         if ch in "，。；;" and deep <= 0:
-            out.append("")
+            out[-1][1] = ch
+            out.append(["", ""])
         else:
-            out[-1] += ch
-    return [c.strip() for c in out if c.strip()]
+            out[-1][0] += ch
+    return [(c.strip(), end) for c, end in out]
 
 
-def _names(part, old):
-    """「哪部分」是不是只在列名目：按、和顿开的每一截，要么旧行里原样就有，要么不带说新做法的字、字母数字也都是旧行里有的。"""
+def _names(part, old, gone=False):
+    """「哪部分」是不是只在列名目：按、和顿开的每一截，要么旧行里原样就有，要么不带说新做法的字、字母数字也都是旧行里有的。
+    gone：这部分说的是已被取代，开头「某某」的「某某」是旧行里带引号的原文就不查它。说仍有效、以谁为准的不行：「不用问」的导航仍有效，是在放权。"""
     part = part[FROM.match(part).end():]
-    return all(x in old or (not SAYS.search(PLAIN.sub("", x)) and all(w in old for w in re.findall(r"[A-Za-z0-9]+", x)))
-               for x in (x.strip("「」` ") for x in re.split(r"[、和与及（）()]", part)) if x)
+    for x in re.split(r"[、和与及（）()]", part):
+        quoted = QUOTED.match(x.strip()) if gone else None
+        if quoted and quoted.group() in old:
+            x = x.strip()[quoted.end():]
+        x = x.strip("「」` ")
+        if x and x not in old and (SAYS.search(PLAIN.sub("", x)) or any(w not in old for w in re.findall(r"[A-Za-z0-9]+", x))):
+            return False
+    return True
+
+
+def _replaced_next(clause, end, after, old):
+    """这个分句只列了名目，一个逗号后面紧接「已被哪行取代」：和不写逗号一样判（#542）。后面那句自己还要再过一遍。"""
+    m = POINTER.fullmatch(after) if end == "，" and after.startswith("已") else None
+    return bool(m and m["by"] and not m["part"]) and _names(clause, old, gone=True)
 
 
 def is_pointer(tail, at, rows, old):
@@ -100,13 +115,17 @@ def is_pointer(tail, at, rows, old):
     if re.fullmatch(r"（[^（）]*）", t):
         t = t[1:-1]
     pointed = False
-    for c in _clauses(t):
+    clauses = _clauses(t)
+    for (c, end), (after, _) in zip(clauses, [*clauses[1:], ("", "")]):
+        if not c:
+            continue
         m = POINTER.fullmatch(c)
         if m:
-            if not (_found((m["by"] or m["per"]).strip(), at, rows) and _names(m["part"], old) and _names(m["rest"] or "", old)):
+            if not (_found((m["by"] or m["per"]).strip(), at, rows) and _names(m["part"], old, gone=bool(m["by"]))
+                    and _names(m["rest"] or "", old)):
                 return False
             pointed = True
-        elif not ((m := REMAIN.fullmatch(c)) and _names(m["part"], old)):
+        elif not ((m := REMAIN.fullmatch(c)) and _names(m["part"], old)) and not _replaced_next(c, end, after, old):
             return False
     return pointed
 

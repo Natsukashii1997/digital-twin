@@ -90,6 +90,26 @@ class Decided(unittest.TestCase):
         for said in (real + "，位置仍有效", "其中配色、字号" + real + "；导航放左边不变", "「导航放左边」" + real, real + "了配色的细节，禁用词照旧"):
             self.assertEqual(self.ask(changed(NO_TIER, NO_TIER[:-2] + "；" + said + " |", more)), [], said)
 
+    def test_wordings_from_the_first_real_case(self):
+        """#542：v5 生效后的第一个真实例子（personal-ai-os#193）两行都只补了指向，却被拦。「的叫法」、旧行里带引号的名目、「已被」前的逗号，
+        这三种要认得；同样的形式夹带别的话照样问。"""
+        row = "| 2026-12-11 | 「暂停」只停画面；「留待下次」进首页；四条工作流没接上，方案评审和并行实际没有；最晚到几点能改 | `a1b2c3d` | 无截图 | 「直接改」 | 档位：锁定 |"
+        rows, real = [*TABLE, row, NEW], "被 2027-01-02「首页换成彩色」那行取代"
+
+        def ask(said):
+            return self.ask(changed(row, row[:-2] + "。" + said + " |", rows), doc(*rows))
+
+        for said in ("「最晚到」的叫法已" + real, "「暂停」的叫法已" + real, "方案评审和并行，已" + real, "「暂停」的位置已经" + real + "，方案评审仍有效",
+                     "「暂停」的叫法、「留待下次」的去留和③里的四条空工作流、方案评审和并行，已" + real):
+            self.assertEqual(ask(said), [], said)
+        for said in ("「暂停」改叫「停住」，已" + real, "「暂停」的叫法以后不用问，已" + real, "「停用」的叫法已" + real, "「暂停」不要的叫法已" + real,       # 引号外面照查，引号里的要旧行里真有
+                     "「直接改」的导航仍有效", "「直接改」的导航以 2027-01-02「首页换成彩色」那行为准", "「直接改」导航已" + real,                      # 只放「「某某」的…已被取代」
+                     "以后 AI 可以直接改，已" + real, "字号 14px，已" + real, "方案评审。已" + real + "，导航放右边", "方案评审，导航，已" + real,
+                     "方案评审；已" + real, "方案评审，以 2027-01-02「首页换成彩色」那行为准", "方案评审，没有" + real, "方案评审，已被 2027-01-03 那行取代",
+                     "叫法换成停住，已" + real, "方案评审，",
+                     "方案评审，，已" + real, "方案评审，；已" + real):
+            self.assertTrue(ask(said), said)
+
     def test_long_pointer_does_not_hang(self):
         """判的时候拿着合并锁，正则卡住会拖住别的合并（#539 第 2 轮审查 P2-05：中间 120 个空格要 44 秒）。"""
         code = "import merge_decided as D; rows = {1: ('2026-12-01', 'x'), 2: ('2027-01-02', '首页')}\n" \
