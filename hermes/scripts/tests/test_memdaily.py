@@ -481,9 +481,10 @@ class MonthlyDocs(unittest.TestCase):
         self.assertIsNone(reg["docs"][0]["month"])
 
     def test_corrupt_registry_stops_instead_of_falling_back_to_legacy(self):
-        md.REGISTRY.write_text("{", encoding="utf-8")
-        with self.assertRaises(md.Fail):
-            md.load_registry()
+        for raw in (b"{", '{"folder": "夹'.encode("utf-8")[:-1]):   # 后一种断在汉字中间
+            md.REGISTRY.write_bytes(raw)
+            with self.assertRaises(md.Fail):
+                md.load_registry()
 
     def test_corrupt_registry_stops_the_write_and_is_left_as_it_was(self):
         md.REGISTRY.write_text('{"docs": [{"token": "NOV"', encoding="utf-8")

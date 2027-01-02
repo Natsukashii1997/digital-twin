@@ -84,14 +84,14 @@ def load_registry():
 
     没有登记文件 = 只有旧汇总文档（month 为 None）。文件在、但读不了或格式不对就报 Fail：当成没登记会新建文档并覆盖原登记（#541）。"""
     try:
-        text = REGISTRY.read_text(encoding="utf-8")
+        raw = REGISTRY.read_bytes()
     except FileNotFoundError:
         return {"folder": "", "docs": [legacy()]}
     except OSError as e:
         raise Fail(f"文档登记读不了：{REGISTRY}（{e.strerror or type(e).__name__}）") from e
     try:
-        reg = json.loads(text)
-    except ValueError as e:
+        reg = json.loads(raw.decode("utf-8"))
+    except ValueError as e:   # 含断在汉字中间的 UnicodeDecodeError
         raise Fail(f"文档登记格式不对：{REGISTRY}") from e
     if (not isinstance(reg, dict) or not isinstance(reg.get("docs"), list)
             or any(not isinstance(x, dict) or not isinstance(x.get("token"), str) or not x["token"]
