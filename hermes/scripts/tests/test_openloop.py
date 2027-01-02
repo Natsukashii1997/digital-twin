@@ -518,6 +518,38 @@ class Ledger(Base):
             self.assertEqual(set(r) >= {"id", "what", "state", "owner", "evidence", "next", "check_at", "blocked", "done_when", "links", "since"}, True)
             self.assertEqual(r["since"], "2026-11-20T16:00:00+08:00")
 
+    def test_concurrent_writes_do_not_share_a_temporary_file(self):
+        """重叠扫描同时落账时，两次写入都应完成，最终文件应是完整 JSON。"""
+        import threading
+
+        barrier = threading.Barrier(2)
+        replace = ol.os.replace
+
+        def synchronized_replace(src, dst):
+            if Path(dst).name == "ledger.json":
+                barrier.wait(timeout=5)
+            return replace(src, dst)
+
+        errors = []
+        with mock.patch.object(ol.os, "replace", side_effect=synchronized_replace):
+            threads = [threading.Thread(target=self._write_concurrently,
+                                        args=(errors, {"generated_at": "2026-11-20T16:00:00+08:00", "writer": writer}))
+                       for writer in ("a", "b")]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=10)
+
+        self.assertTrue(all(not thread.is_alive() for thread in threads), "写入线程应结束")
+        self.assertEqual(errors, [])
+        self.assertIn(json.loads((self.out / "ledger.json").read_text(encoding="utf-8"))["writer"], {"a", "b"})
+
+    def _write_concurrently(self, errors, ledger):
+        try:
+            ol.write(ledger, self.out)
+        except Exception as exc:  # pragma: no cover - regression capture
+            errors.append(exc)
+
     def test_since_survives_and_closed_prs_leave(self):
         self.scan(Hub(prs={"o/dt": self.prs}))
         later = NOW + dt.timedelta(hours=3)

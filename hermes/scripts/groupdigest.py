@@ -1082,6 +1082,7 @@ def main(argv=None):
         err = send(day.isoformat(), a.force)
         if err:
             print(f"⚠️ 今天的 AI 前沿群学习报告没发好：{err}。详情在 DigitalTwin/groupdigest/{day}.delivery.json")
+            return 1
         return 0
     try:
         if a.cmd == "collect":

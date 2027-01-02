@@ -244,6 +244,20 @@ class FollowupReceiptTests(unittest.TestCase):
         self.assertEqual(self.receipt.read_bytes(), self.original)
         self.assertEqual(list(self.out.iterdir()), [self.receipt])
 
+    def test_worker_start_failure_marks_order_failed_and_preserves_followup_receipt(self):
+        self.worker.side_effect = FileNotFoundError("worker 脚本不存在")
+
+        result = self.invoke(success=False)
+
+        order = json.loads(self.order_file.read_bytes())
+        self.assertEqual(order["status"], "failed")
+        self.assertNotEqual(order["status"], "running")
+        self.assertEqual(order["exit_code"], 127)
+        self.assertIn("启动车间失败", result["msg"])
+        self.assertIn("worker 脚本不存在", result["msg"])
+        self.assertEqual(self.receipt.read_bytes(), self.original)
+        self.assertEqual((self.out / "receipt-1.json").read_bytes(), self.original)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

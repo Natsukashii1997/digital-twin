@@ -392,7 +392,12 @@ def cmd_run(a):
            "--chosen-by", o.get("tool_source") or "未记录"]
     if resume:
         cmd += ["--resume", resume]
-    r = subprocess.run(cmd, capture_output=True, text=True, start_new_session=True)   # 车间自成进程组，取消时只停它
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, start_new_session=True)   # 车间自成进程组，取消时只停它
+    except OSError as e:
+        o.update(status="failed", exit_code=127, worker_start_error=str(e))
+        save(o)
+        done(False, f"{a.no} 启动车间失败：{e}", exit_code=127)
     o["status"] = {0: "done", 2: "guard"}.get(r.returncode, "failed")
     o["exit_code"] = r.returncode
     save(o)

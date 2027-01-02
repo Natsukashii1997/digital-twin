@@ -336,6 +336,12 @@ class Send(Base):
     def sends(self):
         return [a for a in self.calls() if "+messages-send" in a]
 
+    def test_发送失败时命令行返回失败退出码(self):
+        with mock.patch.object(gd, "send", return_value="卡片已发，但回读对不上标题"), \
+                mock.patch("builtins.print") as output:
+            self.assertEqual(gd.main(["send", "--date", DAY]), 1)
+        self.assertIn("回读对不上标题", output.call_args.args[0])
+
     def test_建文档_发卡片到私聊_回读_同一天只发一次(self):
         self.assertIsNone(gd.send(DAY))
         doc = next(a for a in self.calls() if a[2:4] == ["docs", "+create"])
