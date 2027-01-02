@@ -826,19 +826,23 @@ class Bind(Base):
                 result["err"] = str(e)
         t1 = threading.Thread(target=deliver)
         t1.start()
-        self.addCleanup(t1.join, 5)
-        self.addCleanup(go.set)
-        self.assertTrue(holding.wait(5))
-        with mock.patch.object(R, "read", lambda: snap):
-            t2 = threading.Thread(target=confirm)
-            t2.start()
-            self.addCleanup(t2.join, 5)
-            self.addCleanup(go.set)
-            t2.join(0.5)
-            self.assertTrue(t2.is_alive())                              # 等发卡那边放锁
+        try:
+            self.assertTrue(holding.wait(5))
+            with mock.patch.object(R, "read", lambda: snap):
+                t2 = threading.Thread(target=confirm)
+                t2.start()
+                try:
+                    t2.join(0.5)
+                    self.assertTrue(t2.is_alive())                      # 等发卡那边放锁
+                finally:
+                    go.set()
+                    t1.join(5)
+                    t2.join(5)
+        finally:
             go.set()
             t1.join(5)
-            t2.join(5)
+        self.assertFalse(t1.is_alive())
+        self.assertFalse(t2.is_alive())
         self.assertIn("没答完", result.get("err", ""), result)
         self.assertEqual(G.binding()["open_id"], OWNER)
 
@@ -1005,35 +1009,69 @@ class SharedLoop(unittest.TestCase):
         self.assertTrue(any("OSError" in o for o in out))               # ready 出错不弄死线程
 
     def test_gate_exits_when_card_thread_dies(self):
-        """领卡或派单卡线程任意一个停了，run 都以退出码 3 退出；两边都打桩并在退出后回收，不向后续测试泄漏后台线程（#482）。"""
+        """领卡或派单卡线程任意一个停了，run 都以退出码 3 退出；存活线程只由清理事件释放，不向后续测试泄漏后台线程（#482）。"""
         old = F.BOT
         self.addCleanup(F.use, old)
         for dead in ("gate-cards", "gate-grants"):
             with self.subTest(dead=dead):
+                alive = "gate-grants" if dead == "gate-cards" else "gate-cards"
                 stop = threading.Event()
+                abort = threading.Event()
+                self.addCleanup(abort.set)
                 self.addCleanup(stop.set)
-                cards_fn = (lambda ready=None: None) if dead == "gate-cards" else (lambda ready=None: stop.wait(5))
-                grants_fn = (lambda: None) if dead == "gate-grants" else (lambda: stop.wait(5))
+                cards_fn = (lambda ready=None: None) if dead == "gate-cards" else (lambda ready=None: stop.wait())
+                grants_fn = (lambda: None) if dead == "gate-grants" else (lambda: stop.wait())
+                got = {}
+                calls = []
+                deadline = time.monotonic() + 5.0
 
                 def consume():
+                    if abort.is_set() or time.monotonic() > deadline:
+                        raise RuntimeError(f"{dead} 退出后 G.run() 超时未退出")
                     for t in threading.enumerate():
                         if t.name == dead:
                             t.join(5)
+                    if calls:
+                        raise RuntimeError(f"{dead} 已退出但 G.run() 未在下一轮退出")
+                    calls.append(1)
                     return 0
-                try:
-                    with mock.patch.object(F, "run", cards_fn), mock.patch.object(G, "grant_loop", grants_fn), \
-                            mock.patch.object(G, "consume_once", consume), mock.patch.object(G, "launch_ok", lambda: None), \
-                            mock.patch.object(G, "cards_trusted", lambda: None), \
-                            mock.patch.object(G, "bus_sock", lambda: "/x/bus.sock"), \
-                            mock.patch.object(G.time, "sleep", lambda s: None), mock.patch("builtins.print"):
-                        with self.assertRaises(SystemExit) as cm:
-                            G.run()
-                finally:
-                    stop.set()
-                    for t in threading.enumerate():
-                        if t.name in ("gate-cards", "gate-grants"):
-                            t.join(5)
-                self.assertEqual(cm.exception.code, 3)
+
+                def fake_sleep(s):
+                    if abort.is_set() or time.monotonic() > deadline:
+                        raise RuntimeError(f"{dead} 退出后 G.run() 超时未退出")
+
+                def run_gate():
+                    try:
+                        G.run()
+                    except SystemExit as e:
+                        got["exit"] = e.code
+                    except BaseException as e:
+                        got["err"] = f"{type(e).__name__}: {e}"
+
+                with mock.patch.object(F, "run", cards_fn), mock.patch.object(G, "grant_loop", grants_fn), \
+                        mock.patch.object(G, "consume_once", consume), mock.patch.object(G, "launch_ok", lambda: None), \
+                        mock.patch.object(G, "cards_trusted", lambda: None), \
+                        mock.patch.object(G, "bus_sock", lambda: "/x/bus.sock"), \
+                        mock.patch.object(G.time, "sleep", fake_sleep), mock.patch("builtins.print"):
+                    runner = threading.Thread(target=run_gate, daemon=True)
+                    runner.start()
+                    try:
+                        runner.join(5)
+                        timed_out = runner.is_alive()
+                        alive_before_stop = [t.name for t in threading.enumerate()
+                                             if t.name == alive and t.is_alive()]
+                    finally:
+                        abort.set()
+                        stop.set()
+                        runner.join(5)
+                        for t in threading.enumerate():
+                            if t.name in ("gate-cards", "gate-grants"):
+                                t.join(5)
+                self.assertFalse(timed_out, f"{dead} 退出后 G.run() 超时未退出")
+                self.assertFalse(runner.is_alive())
+                self.assertNotIn("err", got, got.get("err"))
+                self.assertEqual(got.get("exit"), 3, got)
+                self.assertEqual(alive_before_stop, [alive])
                 self.assertEqual([t.name for t in threading.enumerate()
                                   if t.name in ("gate-cards", "gate-grants") and t.is_alive()], [])
 
