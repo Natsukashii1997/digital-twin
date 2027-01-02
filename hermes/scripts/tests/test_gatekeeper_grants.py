@@ -344,13 +344,20 @@ class Clicking(Base):
                 gate, out = threading.Barrier(2), {}
 
                 def go(choice, eid):
-                    gate.wait()
+                    gate.wait(5)
                     out[eid] = AG.decide(token, choice, mid, eid)
                 ts = [threading.Thread(target=go, args=a) for a in (("ok", f"a-{second}"), (second, f"b-{second}"))]
-                for t in ts:
-                    t.start()
-                for t in ts:
-                    t.join()
+                try:
+                    for t in ts:
+                        t.start()
+                    for t in ts:
+                        t.join(5)
+                finally:
+                    gate.abort()
+                    for t in ts:
+                        if t.is_alive():
+                            t.join(5)
+                self.assertEqual([t.name for t in ts if t.is_alive()], [])
                 first, other = sorted(out.values(), key=lambda r: bool(r.get("already")))
                 self.assertTrue(other["already"])
                 self.assertEqual(other["decision"], first["decision"])
@@ -381,10 +388,16 @@ class Clicking(Base):
                 self.hub_rules = {**self.hub_rules, "rules": [*self.hub_rules["rules"], spy]}   # 放锁前中台载入新规则
         t = threading.Thread(target=install)
         t.start()
+        self.addCleanup(t.join, 5)
+        self.addCleanup(release.set)
         held.wait(5)
-        threading.Timer(0.3, release.set).start()               # install 0.3 秒后做完放锁
+        timer = threading.Timer(0.3, release.set)               # install 0.3 秒后做完放锁
+        self.addCleanup(timer.join, 5)
+        self.addCleanup(timer.cancel)
+        timer.start()
         rec = self.click(token, mid)
-        t.join()
+        t.join(5)
+        timer.join(5)
         self.assertEqual(rec["decision"], "void")
         self.assertIn("别的规则也接 dispatch.dt-sandbox.claude.write：custom-watch", self.row(code)["decided_note"])
         self.assertEqual((AG.show(), self.posted), ([], []))
@@ -394,11 +407,13 @@ class Clicking(Base):
         held.clear(), release.clear()
         t = threading.Thread(target=install)
         t.start()
+        self.addCleanup(t.join, 5)
+        self.addCleanup(release.set)
         held.wait(5)
         with mock.patch.object(C, "LOCK_WAIT", 0.2):
             rec = self.click(token, mid, eid="busy")
         release.set()
-        t.join()
+        t.join(5)
         self.assertFalse(rec["ok"])
         self.assertIn("中台配置正在变更", self.lark.texts()[-1])
         self.assertIsNone(self.row(code)["decision"])           # 没定结果，卡还开着，可以再点
@@ -470,6 +485,70 @@ class Clicking(Base):
         (closed,) = G.grant_cards_once()
         self.assertEqual(closed["closed"], "approved")
         self.assertEqual(AG.cards_to_close(), [])
+
+
+class CrossModuleIsolation(unittest.TestCase):
+    """#482 回归：SharedLoop 与 Sending 同进程连跑时，不能泄漏 gate-grants 线程干扰后续发卡。
+    （test_all.py 按测试类分进程跑，单独加这一条钉住跨模块同进程顺序与失败路径回收。）"""
+
+    def test_shared_loop_does_not_leak_gate_grants_into_sending(self):
+        orig_once = G.grant_cards_once
+        allow_bg, bg_wrote_settle, bg_done, stop_bg = (threading.Event() for _ in range(4))
+        main_calls, leaked_flag = [0], [False]
+
+        def reap_bg():
+            stop_bg.set()
+            allow_bg.set()
+            bg_done.set()
+            for t in threading.enumerate():
+                if t.name == "gate-grants" and t.is_alive():
+                    t.join(5)
+            alive = [t.name for t in threading.enumerate() if t.name == "gate-grants" and t.is_alive()]
+            self.assertEqual(alive, [], f"gate-grants 未回收: {alive}")
+
+        def hooked_once():
+            if threading.current_thread().name == "gate-grants":
+                if stop_bg.is_set():
+                    raise SystemExit
+                allow_bg.wait()
+                if stop_bg.is_set():
+                    raise SystemExit
+                try:
+                    orig_once()
+                    if any(k.startswith("settle-") for k in G._GRANT_TRIED):
+                        bg_wrote_settle.set()
+                finally:
+                    bg_done.wait()
+                    raise SystemExit
+            main_calls[0] += 1
+            if main_calls[0] == 3 and leaked_flag[0]:
+                allow_bg.set()
+                self.assertTrue(bg_wrote_settle.wait(5))
+            return orig_once()
+
+        with mock.patch.object(G, "grant_cards_once", hooked_once):
+            try:
+                r1 = unittest.TestResult()
+                TG.SharedLoop("test_gate_exits_when_card_thread_dies").run(r1)
+                self.assertTrue(r1.wasSuccessful(), (r1.errors, r1.failures))
+                leaked = [t.name for t in threading.enumerate() if t.name == "gate-grants" and t.is_alive()]
+                leaked_flag[0] = bool(leaked)
+                case = Sending("test_unsure_card_after_expiry_waits_and_unreconciled_is_told_once")
+                orig_cleanups = case.doCleanups
+
+                def cleanups_with_reap():
+                    try:
+                        reap_bg()
+                    finally:
+                        orig_cleanups()
+
+                case.doCleanups = cleanups_with_reap
+                r2 = unittest.TestResult()
+                case.run(r2)
+                self.assertEqual(leaked, [])
+                self.assertTrue(r2.wasSuccessful(), (r2.errors, r2.failures))
+            finally:
+                reap_bg()
 
 
 def _fake_row():
