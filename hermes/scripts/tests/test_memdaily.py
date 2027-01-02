@@ -480,6 +480,19 @@ class MonthlyDocs(unittest.TestCase):
         self.assertEqual([x["token"] for x in reg["docs"]], [md.DOC])
         self.assertIsNone(reg["docs"][0]["month"])
 
+    def test_corrupt_registry_stops_instead_of_falling_back_to_legacy(self):
+        md.REGISTRY.write_text("{", encoding="utf-8")
+        with self.assertRaises(md.Fail):
+            md.load_registry()
+
+    def test_corrupt_registry_stops_the_write_and_is_left_as_it_was(self):
+        md.REGISTRY.write_text('{"docs": [{"token": "NOV"', encoding="utf-8")
+        run = Docs(docs={md.DOC: {"md": "", "xml": ""}})
+        with self.assertRaises(md.Fail):
+            mp.write("2026-11-16", run=run)
+        self.assertEqual(md.REGISTRY.read_text(encoding="utf-8"), '{"docs": [{"token": "NOV"')
+        self.assertEqual(run.docs.keys(), {md.DOC}, "登记坏了不许新建文档")
+
     def test_first_write_of_month_opens_new_doc_and_leaves_legacy_alone(self):
         run = Docs(docs={md.DOC: {"md": "", "xml": "<h2>📅 2026-11-13（周五）</h2>"}})
         self.assertEqual(mp.write("2026-11-16", run=run), "written")

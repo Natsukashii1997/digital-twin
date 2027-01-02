@@ -44,6 +44,7 @@ import re
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -1681,9 +1682,16 @@ def write(ledger, folder=None):
     (folder / "history").mkdir(parents=True, exist_ok=True)
     text = json.dumps(ledger, ensure_ascii=False, indent=1) + "\n"
     for path in (folder / "ledger.json", folder / "history" / f"{ledger['generated_at'][:10]}.json"):
-        tmp = path.with_name(path.name + ".tmp")
-        tmp.write_text(text, encoding="utf-8")
-        os.replace(tmp, path)
+        tmp = None
+        try:
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=folder,
+                                             prefix=f".{path.name}.", suffix=".tmp", delete=False) as stream:
+                tmp = Path(stream.name)
+                stream.write(text)
+            os.replace(tmp, path)
+        finally:
+            if tmp is not None:
+                tmp.unlink(missing_ok=True)
     return folder / "ledger.json"
 
 
