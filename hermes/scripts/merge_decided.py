@@ -26,7 +26,8 @@ WHERE = re.compile(r"(?P<date>\d{4}-\d{2}-\d{2}|同日)? ?的? ?(?P<num>#\d+)? ?
 # 「哪部分」里只该有名目。带这些字的多半在说新做法，除非旧行里本来就有这一截
 PLAIN = re.compile(r"禁用词|用法|叫法|用户|类别|别名|作用|作者")      # 带这些字、但只是名目的词
 SAYS = re.compile(r"[改换放用做写叫为是不没未别勿免可能须要应该问许准授批删撤废弃停由归算无需罢随凭拍零〇百千万]|常浩|直接|随时|自行|自动|自己|会话|决定|任意|任何|[一二两三四五六七八九十]{2,}")
-QUOTED = re.compile(r"「[^「」]+」(?=的)")                          # 「某某」的……：某某是旧行里带引号的原文时，它的字不算说新做法（#542）
+# 「某某」的叫法：「某某」是旧行里带引号的原文时，它的字不算说新做法（#542）。后面只认这几个名目，别的都能接成放权的话（#543 审查 P1-02）
+QUOTED = re.compile(r"(「[^「」]+」)的(?:叫法|用法|说法|名字|位置|样子|去留)")
 FROM = re.compile(r"(?:\d{4}-\d{2}-\d{2} ?起|其中|但|其余)? ?")
 ITEM = re.compile(r"\s*(?:[-*+]|\d+\.)\s")
 # git 和 GitHub 只认换行符；别的分隔符、控制符、改文字方向的字符，看着是一行、读出来是另一回事
@@ -88,12 +89,12 @@ def _clauses(t):
 
 def _names(part, old, gone=False):
     """「哪部分」是不是只在列名目：按、和顿开的每一截，要么旧行里原样就有，要么不带说新做法的字、字母数字也都是旧行里有的。
-    gone：这部分说的是已被取代，开头「某某」的「某某」是旧行里带引号的原文就不查它。说仍有效、以谁为准的不行：「不用问」的导航仍有效，是在放权。"""
+    gone：这部分说的是已被取代，整截就是「某某」的叫法、位置这类（QUOTED）、「某某」又是旧行里带引号的原文，就不查它的字。"""
     part = part[FROM.match(part).end():]
     for x in re.split(r"[、和与及（）()]", part):
-        quoted = QUOTED.match(x.strip()) if gone else None
-        if quoted and quoted.group() in old:
-            x = x.strip()[quoted.end():]
+        quoted = QUOTED.fullmatch(x.strip()) if gone else None
+        if quoted and quoted[1] in old:
+            continue
         x = x.strip("「」` ")
         if x and x not in old and (SAYS.search(PLAIN.sub("", x)) or any(w not in old for w in re.findall(r"[A-Za-z0-9]+", x))):
             return False
@@ -101,9 +102,11 @@ def _names(part, old, gone=False):
 
 
 def _replaced_next(clause, end, after, old):
-    """这个分句只列了名目，一个逗号后面紧接「已被哪行取代」：和不写逗号一样判（#542）。后面那句自己还要再过一遍。"""
+    """这个分句只列了名目，一个逗号后面紧接「已被哪行取代」（#542）。后面那句自己还要再过一遍。
+    比不写逗号严一点：引号外面带说新做法的字就不行，旧行里原样有也不行。「不用问，已被……取代」读起来是两句话，前一句在放权。"""
     m = POINTER.fullmatch(after) if end == "，" and after.startswith("已") else None
-    return bool(m and m["by"] and not m["part"]) and _names(clause, old, gone=True)
+    return (bool(m and m["by"] and not m["part"]) and not SAYS.search(PLAIN.sub("", re.sub(r"「[^「」]*」", "", clause)))
+            and _names(clause, old, gone=True))
 
 
 def is_pointer(tail, at, rows, old):
