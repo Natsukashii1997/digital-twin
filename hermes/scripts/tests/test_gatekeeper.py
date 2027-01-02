@@ -4,6 +4,7 @@ import _isolation  # noqa: F401  统一测试隔离（#212），必须是第一�
 import json
 import os
 import re
+import signal
 import stat
 import subprocess
 import sys
@@ -94,6 +95,8 @@ class TenantToken(unittest.TestCase):
         skip_code_trust(self)
         G.drop_tenant_token()
         self.addCleanup(G.drop_tenant_token)
+        G._DIRS_OK.clear()
+        self.addCleanup(G._DIRS_OK.clear)
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         t = Path(self.tmp.name)
@@ -177,10 +180,22 @@ class Base(unittest.TestCase):
     def setUp(self):
         skip_code_trust(self)
         fake_tat(self)
-        G._BUS.clear()
-        self.addCleanup(G._BUS.clear)
+
+        def reset_bus():
+            for b in G._BUS:
+                b.close()
+            G._BUS.clear()
+        reset_bus()
+        self.addCleanup(reset_bus)
         G._OFFLINE[0] = None
         self.addCleanup(G._OFFLINE.__setitem__, 0, None)
+        G._NOTICE_AT[0] = 0.0
+        self.addCleanup(G._NOTICE_AT.__setitem__, 0, 0.0)
+        G.LISTENING.clear()
+        self.addCleanup(G.LISTENING.clear)
+        for cache in (G._DIRS_OK, G._LARK_OK, G._GRANT_TRIED):
+            cache.clear()
+            self.addCleanup(cache.clear)
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         t = Path(self.tmp.name)
@@ -533,6 +548,9 @@ class RealCommand(unittest.TestCase):
     def setUp(self):
         skip_code_trust(self)
         fake_tat(self)
+        for cache in (G._DIRS_OK, G._LARK_OK):
+            cache.clear()
+            self.addCleanup(cache.clear)
 
     def test_env_carries_only_credentials_and_bot_identity(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -808,10 +826,14 @@ class Bind(Base):
                 result["err"] = str(e)
         t1 = threading.Thread(target=deliver)
         t1.start()
+        self.addCleanup(t1.join, 5)
+        self.addCleanup(go.set)
         self.assertTrue(holding.wait(5))
         with mock.patch.object(R, "read", lambda: snap):
             t2 = threading.Thread(target=confirm)
             t2.start()
+            self.addCleanup(t2.join, 5)
+            self.addCleanup(go.set)
             t2.join(0.5)
             self.assertTrue(t2.is_alive())                              # 等发卡那边放锁
             go.set()
@@ -983,19 +1005,37 @@ class SharedLoop(unittest.TestCase):
         self.assertTrue(any("OSError" in o for o in out))               # ready 出错不弄死线程
 
     def test_gate_exits_when_card_thread_dies(self):
-        def consume():
-            for t in threading.enumerate():
-                if t.name == "gate-cards":
-                    t.join(5)
-            return 0
-        with mock.patch.object(F, "run", lambda ready=None: None), mock.patch.object(G, "consume_once", consume), \
-                mock.patch.object(G, "launch_ok", lambda: None), mock.patch.object(G, "cards_trusted", lambda: None), \
-                mock.patch.object(G, "bus_sock", lambda: "/x/bus.sock"), \
-                mock.patch.object(G.time, "sleep", lambda s: None), mock.patch("builtins.print"):
-            with self.assertRaises(SystemExit) as cm:
-                G.run()
-        self.assertEqual(cm.exception.code, 3)
-        F.use(F.Bot())
+        """领卡或派单卡线程任意一个停了，run 都以退出码 3 退出；两边都打桩并在退出后回收，不向后续测试泄漏后台线程（#482）。"""
+        old = F.BOT
+        self.addCleanup(F.use, old)
+        for dead in ("gate-cards", "gate-grants"):
+            with self.subTest(dead=dead):
+                stop = threading.Event()
+                self.addCleanup(stop.set)
+                cards_fn = (lambda ready=None: None) if dead == "gate-cards" else (lambda ready=None: stop.wait(5))
+                grants_fn = (lambda: None) if dead == "gate-grants" else (lambda: stop.wait(5))
+
+                def consume():
+                    for t in threading.enumerate():
+                        if t.name == dead:
+                            t.join(5)
+                    return 0
+                try:
+                    with mock.patch.object(F, "run", cards_fn), mock.patch.object(G, "grant_loop", grants_fn), \
+                            mock.patch.object(G, "consume_once", consume), mock.patch.object(G, "launch_ok", lambda: None), \
+                            mock.patch.object(G, "cards_trusted", lambda: None), \
+                            mock.patch.object(G, "bus_sock", lambda: "/x/bus.sock"), \
+                            mock.patch.object(G.time, "sleep", lambda s: None), mock.patch("builtins.print"):
+                        with self.assertRaises(SystemExit) as cm:
+                            G.run()
+                finally:
+                    stop.set()
+                    for t in threading.enumerate():
+                        if t.name in ("gate-cards", "gate-grants"):
+                            t.join(5)
+                self.assertEqual(cm.exception.code, 3)
+                self.assertEqual([t.name for t in threading.enumerate()
+                                  if t.name in ("gate-cards", "gate-grants") and t.is_alive()], [])
 
 
 class Consume(Base):
@@ -1389,12 +1429,26 @@ READY = "[event] ready event_key=card.action.trigger"
 
     def test_child_holding_the_pipe_does_not_hang_after_exit(self):
         """复核 P2-2：lark-cli 退了，但它起的子进程还占着 stdout：不能卡住、就绪要撤。"""
-        exe = self.fake_cli("""\
+        pid_file = Path(self.tmp.name) / "sleeper.pid"
+        exe = self.fake_cli(f"""\
             err(READY)
-            subprocess.Popen(["/bin/sleep", "60"])
+            p = subprocess.Popen(["/bin/sleep", "60"])
+            with open({str(pid_file)!r}, "w") as f:
+                f.write(str(p.pid))
             time.sleep(0.5)
             sys.exit(4)
             """)
+        before = {t.ident for t in threading.enumerate()}
+
+        def cleanup_sleeper():
+            try:
+                os.kill(int(pid_file.read_text().strip()), signal.SIGTERM)
+            except (OSError, ValueError):
+                pass
+            for t in threading.enumerate():
+                if t.ident not in before:
+                    t.join(5)
+        self.addCleanup(cleanup_sleeper)
         import time as _t
         t0 = _t.monotonic()
         seen, told, logs, code = self.consume(exe)
